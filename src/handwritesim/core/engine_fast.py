@@ -35,6 +35,57 @@ except Exception:  # 导入失败时降级为空实现
 # 4-连通邻域结构
 _CONNECTIVITY = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
 
+# 掩码用 8 位灰度保存**覆盖率**（0=没墨、255=实心），不再用二值：
+# 二值掩码的笔画边缘只有"有/无"两态，放大或打印时锯齿非常明显。
+_INK = 255
+
+# 覆盖率低于该值的边缘像素直接丢弃，避免整页浮一层极淡的灰雾
+_MIN_COVERAGE = 8
+
+
+def _coverage_values(mask: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """取掩码在给定坐标处的覆盖率（0..255）；二值掩码按"完全覆盖"换算。"""
+    values = mask[ys, xs]
+    if values.dtype == np.bool_:
+        return values.astype(np.uint8) * _INK
+    return values.astype(np.uint8)
+
+
+def _stamp_coverage(
+    canvas: np.ndarray, ys: np.ndarray, xs: np.ndarray, coverage: np.ndarray
+) -> None:
+    """把行带覆盖率并入页面掩码：重叠处取较大值（保持实心笔画不被削弱）。"""
+    if ys.size == 0:
+        return
+    if coverage.dtype == np.bool_:
+        coverage = coverage.astype(np.uint8) * _INK
+    current = canvas[ys, xs]
+    canvas[ys, xs] = np.maximum(current, coverage)
+
+
+def _blend_ink(
+    canvas: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    coverage: np.ndarray,
+    fill: tuple[int, int, int],
+) -> None:
+    """按覆盖率把墨色混合进画布（就地修改，反锯齿）。
+
+    ``coverage`` 是 0..255 的覆盖率：实心像素 alpha=1（直接覆盖成墨色），
+    笔画边缘按覆盖率与底色混合，这就是抗锯齿的来源。
+    """
+    if ys.size == 0:
+        return
+    if coverage.dtype == np.bool_:
+        # 兼容二值掩码（外部调用仍可能传 bool）：视为完全覆盖
+        alpha = np.ones(ys.size, dtype=np.float32)
+    else:
+        alpha = coverage.astype(np.float32) / float(_INK)
+    src = np.asarray(fill, dtype=np.float32)[None, :]
+    dst = canvas[ys, xs].astype(np.float32)
+    canvas[ys, xs] = np.rint(dst + (src - dst) * alpha[:, None]).astype(np.uint8)
+
 # 错字候选常用汉字表（与 Rust 版 layout.rs 一致）
 _COMMON_CHINESE_CHARS = (
     "的一是在了不和有大这主中人国为以我分们行"
@@ -68,6 +119,49 @@ def _char_offset(
     offset = font.getbbox(ch)[2] - font.getbbox(ch)[0]
     offset_cache[key] = offset
     return offset
+
+
+def _shift_mask_bottom(mask: np.ndarray, height: int) -> np.ndarray:
+    """把区域掩码整体下移，使框内墨迹底边贴住框底。
+
+    「横线」区域是「框底 = 书写基线」的语义：引擎默认把首行贴在框顶，
+    直接合成会让字浮在基线上方小半行，看起来和画的线对不上。
+    """
+    if height <= 0 or not mask.size:
+        return mask
+    rows = np.where(mask[:height].any(axis=1))[0]
+    if rows.size == 0:
+        return mask
+    shift = (height - 1) - int(rows.max())
+    if shift <= 0:
+        return mask
+    out = np.zeros_like(mask)
+    out[shift:] = mask[:-shift]
+    return out
+
+
+def _page_top_margin(params: HandwritingParams, page_index: int) -> float:
+    """该页的排版上边距：``page_top_margins`` 有值就覆盖 ``top_margin``。
+
+    多页模板的首页常带页眉（标题 / 班级姓名栏），格线起点比后面几页低一两行；
+    只用一个全局上边距会让首页的文字压到页眉上，因此按页取。
+    """
+    tops = params.page_top_margins or []
+    if 0 <= page_index < len(tops):
+        return float(tops[page_index])
+    return float(params.top_margin)
+
+
+def _advance_step(params: HandwritingParams, offset: float) -> float:
+    """字符推进量：等距落格时用固定步进，否则按「字宽 + 字距」。
+
+    ``fixed_advance`` 由方格纸「校准排版」写入（= 格宽），让每个字正好占一格；
+    标点等窄字不再把后续字符提前，宽字也不会把行尾推出格线。
+    """
+    fixed = int(getattr(params, "fixed_advance", 0) or 0)
+    if fixed > 0:
+        return float(fixed)
+    return float(params.word_spacing) + float(offset)
 
 
 def _wrong_char(ch: str, rand: random.Random) -> str:
@@ -121,7 +215,7 @@ def _bezier_strike(draw: ImageDraw.ImageDraw, rng: random.Random, x0: float, y0:
         mt = 1.0 - t
         points.append((mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1,
                        mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1))
-    draw.line(points, fill=1, width=thickness)
+    draw.line(points, fill=_INK, width=thickness)
 
 
 def _draw_strikeout(draw: ImageDraw.ImageDraw, rng: random.Random, x: float, y_top: float,
@@ -206,7 +300,7 @@ def _paste_thickened_char(draw: ImageDraw.ImageDraw, x: float, y: float, text: s
     """
     radius = (_stroke_width(full_font) - _stroke_width(small_font)) / 2.0
     if radius < 0.5:
-        draw.text((round(x), round(y)), text, fill=1, font=small_font)
+        draw.text((round(x), round(y)), text, fill=_INK, font=small_font)
         return
     r = round(radius)
     pad = r + 4
@@ -219,7 +313,7 @@ def _paste_thickened_char(draw: ImageDraw.ImageDraw, x: float, y: float, text: s
     ys, xs = np.indices((2 * r + 1, 2 * r + 1)) - r
     structure = np.abs(ys) + np.abs(xs) <= r
     arr = ndimage.binary_dilation(np.asarray(temp, dtype=bool), structure=structure)
-    draw.bitmap((round(x) - pad, round(y) - pad), Image.fromarray(arr), fill=1)
+    draw.bitmap((round(x) - pad, round(y) - pad), Image.fromarray(arr), fill=_INK)
 
 
 def _draw_miswrite(draw: ImageDraw.ImageDraw, rng: random.Random, x: float, y_top: float,
@@ -249,6 +343,7 @@ def _layout_text(
     width: int,
     height: int,
     force_first_line: bool = False,
+    top: float | None = None,
 ) -> Tuple[np.ndarray, int]:
     """在 width×height 画布内排版文字，返回前景掩码与消费的字符数。
 
@@ -257,10 +352,10 @@ def _layout_text(
     页面路径传背景尺寸，区域路径传框选矩形的宽高；
     区域路径传 force_first_line=True，矩形再矮也至少排一行。
     """
-    page = Image.new("1", (width, height), 0)
+    page = Image.new("L", (width, height), 0)
     # 纯背景预览（无文字）时不加载字体，允许 font_path 为空
     if start >= len(text):
-        return np.asarray(page, dtype=bool), start
+        return np.asarray(page), start
     draw = ImageDraw.Draw(page)
     base_font = ImageFont.truetype(params.font_path, size=int(params.font_size))
     # 按字号缓存字体与字符宽度，避免每次扰动都重建字体/重新测量
@@ -273,7 +368,9 @@ def _layout_text(
     line_spacing = float(params.line_spacing) + float(params.font_size)
     end_chars = params.end_chars
     start_chars = params.start_chars
-    top, bottom = params.top_margin, params.bottom_margin
+    # top 可被逐页覆盖（多页模板首页带页眉时格线起点更低）
+    top = float(params.top_margin) if top is None else float(top)
+    bottom = params.bottom_margin
     left, right = params.left_margin, params.right_margin
     text_len = len(text)
 
@@ -308,7 +405,7 @@ def _layout_text(
         x = left
         while True:
             if i >= text_len:
-                return np.asarray(page, dtype=bool), i
+                return np.asarray(page), i
             ch = text[i]
             if ch == "\n":
                 i += 1
@@ -334,10 +431,10 @@ def _layout_text(
                 angle = rand.gauss(0, 0.15)
                 local_seed = rand.getrandbits(64)
             drawn_ch = wrong_ch if miswrite else ch
-            draw.text((round(x), yj), drawn_ch, fill=1, font=font)
+            draw.text((round(x), yj), drawn_ch, fill=_INK, font=font)
             offset = _char_offset(offset_cache, size, drawn_ch, font)
             char_x = x
-            x += params.word_spacing + offset + word_noise
+            x += _advance_step(params, offset) + word_noise
             if miswrite:
                 local = random.Random(local_seed)
                 _draw_miswrite(
@@ -346,14 +443,14 @@ def _layout_text(
                     resolve_font, offset_cache,
                 )
                 if mode == "rewrite":
-                    draw.text((round(x), yj), ch, fill=1, font=font)
-                    x += _char_offset(offset_cache, size, ch, font) + params.word_spacing
+                    draw.text((round(x), yj), ch, fill=_INK, font=font)
+                    x += _advance_step(params, _char_offset(offset_cache, size, ch, font))
 
             i += 1
             if i >= text_len:
-                return np.asarray(page, dtype=bool), i
+                return np.asarray(page), i
         y += line_spacing
-    return np.asarray(page, dtype=bool), i
+    return np.asarray(page), i
 
 
 def _split_text_rows(rows: np.ndarray) -> list[tuple[int, int]]:
@@ -482,13 +579,13 @@ def _layout_paragraph_plain(
                 local_seed = rand.getrandbits(64)
             font = resolve_font(size) if size != font_size_int else base_font
             offset = _char_offset(offset_cache, size, wrong_ch, font)
-            x_next = x + params.word_spacing + offset + word_noise
+            x_next = x + _advance_step(params, offset) + word_noise
             rewrite_x = x_next if (miswrite and mode == "rewrite") else 0.0
             chars.append((wrong_ch, ch, x, yj, size, len(line_ys) - 1,
                           miswrite, angle, local_seed, rewrite_x))
             x = x_next
             if miswrite and mode == "rewrite":
-                x += _char_offset(offset_cache, size, ch, font) + params.word_spacing
+                x += _advance_step(params, _char_offset(offset_cache, size, ch, font))
             i += 1
         line_x_ends.append(x)
         y += line_spacing
@@ -527,7 +624,7 @@ def _layout_paragraph_plain(
 
     # 阶段二：按段落实际高度创建画布并绘制（不被页高裁剪）
     canvas_h = max(int(y + float(params.font_size) + 4 * float(params.line_spacing_sigma) + 4), 1)
-    page = Image.new("1", (width, canvas_h), 0)
+    page = Image.new("L", (width, canvas_h), 0)
     draw = ImageDraw.Draw(page)
     for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x in chars:
         font = base_font if size == font_size_int else resolve_font(size)
@@ -537,7 +634,7 @@ def _layout_paragraph_plain(
         elif center_shifts is not None:
             shift = center_shifts[li]
         dx = cx + shift
-        draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+        draw.text((round(dx), cy), wrong_ch, fill=_INK, font=font)
         if miswrite:
             local = random.Random(local_seed)
             wrong_advance = _char_offset(offset_cache, size, wrong_ch, font)
@@ -547,9 +644,9 @@ def _layout_paragraph_plain(
                 resolve_font, offset_cache,
             )
             if mode == "rewrite":
-                draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+                draw.text((round(rewrite_x + shift), cy), correct_ch, fill=_INK, font=font)
 
-    mask = np.asarray(page, dtype=bool)
+    mask = np.asarray(page)
 
     # 按行提取墨迹：先用连通行带分出每行墨迹组（行间距大于墨迹高度时
     # 每行自成一带），再按顺序归属到各非空行，避免固定中点切分裁掉墨迹。
@@ -749,14 +846,14 @@ def _layout_paragraph_mixed(
             offset = char_offset_for(run_idx, size, wrong_ch)
             if is_bold:
                 offset += 1
-            x_next = x + params.word_spacing + offset + word_noise
+            x_next = x + _advance_step(params, offset) + word_noise
             rewrite_x = x_next if (miswrite and mode == "rewrite") else 0.0
             chars.append((wrong_ch, ch, x, yj, size, len(line_ys)-1, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold))
             x = x_next
             if miswrite and mode == "rewrite":
                 # 重写字的宽度额外推进（加粗同样 +1）
                 extra = 1 if is_bold else 0
-                x += char_offset_for(run_idx, size, ch) + extra + params.word_spacing
+                x += _advance_step(params, char_offset_for(run_idx, size, ch) + extra)
             pos += 1
             # 若刚填满一行且下一个字符会导致超宽，外层循环会换行；这里继续直到 pos 满行条件在下一迭代触发
         line_x_ends.append(x)
@@ -800,7 +897,7 @@ def _layout_paragraph_mixed(
     key_to_draw: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
     for rid, col in distinct_keys:
         key = (rid, col)
-        img = Image.new("1", (width, canvas_h), 0)
+        img = Image.new("L", (width, canvas_h), 0)
         key_to_image[key] = img
         key_to_draw[key] = ImageDraw.Draw(img)
     # 额外颜色/角色可能在绘制时动态出现（如标签新色），兜底
@@ -808,7 +905,7 @@ def _layout_paragraph_mixed(
         rid = run_bases[run_idx][7]
         key = (rid, col)
         if key not in key_to_image:
-            img = Image.new("1", (width, canvas_h), 0)
+            img = Image.new("L", (width, canvas_h), 0)
             key_to_image[key] = img
             key_to_draw[key] = ImageDraw.Draw(img)
         font = char_font_and_size(run_idx, size)
@@ -822,12 +919,12 @@ def _layout_paragraph_mixed(
         # 加粗：打印体 bold 用描边模拟（兼容 1-bit 模式）
         if is_bold:
             try:
-                draw.text((round(dx), cy), wrong_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
+                draw.text((round(dx), cy), wrong_ch, fill=_INK, font=font, stroke_width=1, stroke_fill=_INK)
             except TypeError:
-                draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
-                draw.text((round(dx)+1, cy), wrong_ch, fill=1, font=font)
+                draw.text((round(dx), cy), wrong_ch, fill=_INK, font=font)
+                draw.text((round(dx)+1, cy), wrong_ch, fill=_INK, font=font)
         else:
-            draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+            draw.text((round(dx), cy), wrong_ch, fill=_INK, font=font)
         if miswrite:
             local = random.Random(local_seed)
             wrong_advance = char_offset_for(run_idx, size, wrong_ch) + (1 if is_bold else 0)
@@ -841,22 +938,22 @@ def _layout_paragraph_mixed(
             if mode == "rewrite":
                 if is_bold:
                     try:
-                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
+                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=_INK, font=font, stroke_width=1, stroke_fill=_INK)
                     except TypeError:
-                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
-                        draw.text((round(rewrite_x + shift)+1, cy), correct_ch, fill=1, font=font)
+                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=_INK, font=font)
+                        draw.text((round(rewrite_x + shift)+1, cy), correct_ch, fill=_INK, font=font)
                 else:
-                    draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+                    draw.text((round(rewrite_x + shift), cy), correct_ch, fill=_INK, font=font)
 
     # 转为 numpy 并求并集用于行带切分
-    key_to_mask: dict[tuple[int, str], np.ndarray] = {k: np.asarray(img, dtype=bool) for k, img in key_to_image.items()}
+    key_to_mask: dict[tuple[int, str], np.ndarray] = {k: np.asarray(img) for k, img in key_to_image.items()}
     # union
     if key_to_mask:
-        union = np.zeros((canvas_h, width), dtype=bool)
+        union = np.zeros((canvas_h, width), dtype=np.uint8)
         for m in key_to_mask.values():
-            union |= m
+            np.maximum(union, m, out=union)
     else:
-        union = np.zeros((canvas_h, width), dtype=bool)
+        union = np.zeros((canvas_h, width), dtype=np.uint8)
     rows = np.any(union, axis=1)
     bands = _split_text_rows(rows)
     lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
@@ -928,7 +1025,7 @@ def _perturbed_positions(
     height, width = mask.shape
     if not mask.any():
         empty = np.zeros(0, dtype=np.int64)
-        return empty, empty.copy()
+        return empty, empty.copy(), np.zeros(0, dtype=np.uint8)
 
     labels, n_strokes = ndimage.label(mask, structure=_CONNECTIVITY)
 
@@ -947,6 +1044,7 @@ def _perturbed_positions(
             centers[i, 1] = (sl[0].start + sl[0].stop) / 2.0
 
     ys, xs = np.nonzero(labels > 0)
+    coverage = _coverage_values(mask, ys, xs)  # 源像素覆盖率（抗锯齿用）
     lbl = labels[ys, xs] - 1  # 0 基标签
     cx = centers[lbl, 0]
     cy = centers[lbl, 1]
@@ -962,7 +1060,7 @@ def _perturbed_positions(
     nx = np.rint(fx + dx).astype(np.int64)
     ny = np.rint(fy + dy).astype(np.int64)
     valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
-    return ny[valid], nx[valid]
+    return ny[valid], nx[valid], coverage[valid]
 
 
 def _perturbed_positions_with_sigmas(
@@ -976,10 +1074,10 @@ def _perturbed_positions_with_sigmas(
     height, width = mask.shape
     if not mask.any():
         empty = np.zeros(0, dtype=np.int64)
-        return empty, empty.copy()
+        return empty, empty.copy(), np.zeros(0, dtype=np.uint8)
     if perturb_x_sigma == 0 and perturb_y_sigma == 0 and perturb_theta_sigma == 0.0:
         ys, xs = np.nonzero(mask)
-        return ys, xs
+        return ys, xs, _coverage_values(mask, ys, xs)
     labels, n_strokes = ndimage.label(mask, structure=_CONNECTIVITY)
     dxs = rng.normal(0, perturb_x_sigma, n_strokes)
     dys = rng.normal(0, perturb_y_sigma, n_strokes)
@@ -991,6 +1089,7 @@ def _perturbed_positions_with_sigmas(
             centers[i, 0] = (sl[1].start + sl[1].stop) / 2.0
             centers[i, 1] = (sl[0].start + sl[0].stop) / 2.0
     ys, xs = np.nonzero(labels > 0)
+    coverage = _coverage_values(mask, ys, xs)
     lbl = labels[ys, xs] - 1
     cx = centers[lbl, 0]
     cy = centers[lbl, 1]
@@ -1004,7 +1103,7 @@ def _perturbed_positions_with_sigmas(
     nx = np.rint(fx + dx).astype(np.int64)
     ny = np.rint(fy + dy).astype(np.int64)
     valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
-    return ny[valid], nx[valid]
+    return ny[valid], nx[valid], coverage[valid]
 
 
 def _perturb_mask(
@@ -1015,8 +1114,8 @@ def _perturb_mask(
 ) -> np.ndarray:
     """对前景掩码按笔画做独立随机扰动并写回画布。返回 RGB 画布（H, W, 3）。"""
     canvas = background.copy()
-    ny, nx = _perturbed_positions(mask, params, rng)
-    canvas[ny, nx] = np.array(params.fill, dtype=np.uint8)
+    ny, nx, coverage = _perturbed_positions(mask, params, rng)
+    _blend_ink(canvas, ny, nx, coverage, params.fill)
     return canvas
 
 
@@ -1060,8 +1159,8 @@ def _perturb_mask_colored(
             fill = parse_color(col_hex)
         except ValueError:
             fill = params.fill
-        ny, nx = _perturbed_positions_with_sigmas(mask, px, py, pt, rng)
-        canvas[ny, nx] = np.array(fill, dtype=np.uint8)
+        ny, nx, coverage = _perturbed_positions_with_sigmas(mask, px, py, pt, rng)
+        _blend_ink(canvas, ny, nx, coverage, fill)
     return canvas
 
 
@@ -1092,6 +1191,12 @@ class FastEngine:
         else:
             path = params.background_path
         return np.asarray(Image.open(path).convert("RGB"))
+
+    def page_background(self, params: HandwritingParams, index: int) -> np.ndarray:
+        """第 index 页的底图（RGB，尺寸以首页为准），用于导出时提取墨迹层。"""
+        background = self._first_background(params)
+        height, width = background.shape[:2]
+        return self._page_background(params, index, (width, height))
 
     def _page_background(
         self, params: HandwritingParams, index: int, size: tuple[int, int]
@@ -1136,6 +1241,8 @@ class FastEngine:
         rp.left_margin = region.margin_left or 0
         rp.right_margin = region.margin_right or 0
         rp.top_margin = region.margin_top or 0
+        # 区域以自身矩形为界，不能继承整页的逐页上边距（否则框内文字被推下去）
+        rp.page_top_margins = None
         rp.bottom_margin = region.margin_bottom or 0
 
         is_printed = region.printed
@@ -1310,9 +1417,19 @@ class FastEngine:
         rand = self._new_rand()
         masks: list[np.ndarray] = []
         start = 0
+        page_index = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height)
+            mask, start = _layout_text(
+                params,
+                rand,
+                params.text,
+                start,
+                width,
+                height,
+                top=_page_top_margin(params, page_index),
+            )
             masks.append(mask)
+            page_index += 1
             if start >= len(params.text):
                 break
         return masks
@@ -1367,17 +1484,19 @@ class FastEngine:
                         # 若需保留分色，需重构 entries 为 dict，但此为罕见路径（区域内再混排），先 union
                         union = None
                         for v in mm.values():
-                            union = v.copy() if union is None else (union | v)
+                            union = v.copy() if union is None else np.maximum(union, v)
                         mask = union
                     else:
-                        mask = np.zeros((layout_h, rw), dtype=bool)
+                        mask = np.zeros((layout_h, rw), dtype=np.uint8)
                 else:
                     masks = list(self._paragraph_page_masks(rp, rw, layout_h, rand=rand))
-                    mask = masks[0] if masks else np.zeros((layout_h, rw), dtype=bool)
+                    mask = masks[0] if masks else np.zeros((layout_h, rw), dtype=np.uint8)
             else:
                 mask, _ = _layout_text(
                     rp, rand, region.text, 0, rw, layout_h, force_first_line=True
                 )
+            if getattr(region, "valign", "top") == "bottom":
+                mask = _shift_mask_bottom(mask, rh)
             target_page = max(1, int(region.page)) - 1
             entries.append((rp, ox, oy, rw, rh, mask, target_page))
 
@@ -1393,13 +1512,13 @@ class FastEngine:
             for rp, ox, oy, rw, rh, mask, target_page in entries:
                 if page_index != target_page or not mask.any():
                     continue
-                ys, xs = _perturbed_positions(mask, rp, self._rng)
+                ys, xs, coverage = _perturbed_positions(mask, rp, self._rng)
                 # 排版画布给了 4 倍盒高：把墨迹裁剪回区域框内（对齐 Rust 版
                 # to_combined_mask 的盒高裁剪语义）
                 keep = ys < rh
-                ys, xs = ys[keep], xs[keep]
+                ys, xs, coverage = ys[keep], xs[keep], coverage[keep]
                 if ys.size:
-                    canvas[oy + ys, ox + xs] = np.array(rp.fill, dtype=np.uint8)
+                    _blend_ink(canvas, oy + ys, ox + xs, coverage, rp.fill)
             if page_index < len(main_masks):
                 mm = main_masks[page_index]
                 if isinstance(mm, dict):
@@ -1452,7 +1571,9 @@ class FastEngine:
         line_spacing = float(params.line_spacing) + float(params.font_size)
         lead = line_spacing - float(params.font_size)
         # 预览降采样会使边距为浮点，这里取整以保证 numpy 索引为整数
-        top, bottom = int(params.top_margin), int(params.bottom_margin)
+        bottom = int(params.bottom_margin)
+        page_no = 0
+        top = int(_page_top_margin(params, page_no))
         # 与纯文本路径 _layout_page 的换页条件一致
         limit = height - bottom - float(params.font_size)
 
@@ -1466,7 +1587,7 @@ class FastEngine:
                 if isinstance(band, dict):
                     # 混排行中取 union 作为降级（不应进入此分支）
                     if band:
-                        union = np.zeros(next(iter(band.values())).shape, dtype=bool)
+                        union = np.zeros(next(iter(band.values())).shape, dtype=np.uint8)
                         for v in band.values():
                             # band 形状已是行裁剪后，无法直接 union 需重构，此路径仅兜底
                             pass
@@ -1479,7 +1600,7 @@ class FastEngine:
                 filtered = [(None, 0.0)]  # 空段保留一行空行
             all_lines.extend(filtered)
 
-        page_canvas = np.zeros((height, width), dtype=bool)
+        page_canvas = np.zeros((height, width), dtype=np.uint8)
         yielded = False
         draw_y = float(top) + lead
         for band, off in all_lines:
@@ -1487,7 +1608,9 @@ class FastEngine:
             if draw_y > limit and page_canvas.any():
                 yield page_canvas
                 yielded = True
-                page_canvas = np.zeros((height, width), dtype=bool)
+                page_no += 1
+                top = int(_page_top_margin(params, page_no))
+                page_canvas = np.zeros((height, width), dtype=np.uint8)
                 draw_y = float(top) + lead
             if band is not None:
                 row0 = int(round(draw_y + off))
@@ -1495,7 +1618,7 @@ class FastEngine:
                 rows = row0 + ys
                 # 裁掉越界行（负索引会回绕到页底产生鬼影）
                 valid = (rows >= 0) & (rows < height)
-                page_canvas[rows[valid], xs[valid]] = True
+                _stamp_coverage(page_canvas, rows[valid], xs[valid], band[ys, xs][valid])
             draw_y += line_spacing
         if page_canvas.any() or not yielded:
             yield page_canvas
@@ -1508,7 +1631,9 @@ class FastEngine:
             rand = self._new_rand()
         line_spacing = float(params.line_spacing) + float(params.font_size)
         lead = line_spacing - float(params.font_size)
-        top, bottom = int(params.top_margin), int(params.bottom_margin)
+        bottom = int(params.bottom_margin)
+        page_no = 0
+        top = int(_page_top_margin(params, page_no))
         limit = height - bottom - float(params.font_size)
 
         all_lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
@@ -1544,26 +1669,30 @@ class FastEngine:
         if not all_keys:
             all_keys.add((0, params.color.lower()))
 
-        page_dict: dict[tuple[int, str], np.ndarray] = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
+        page_dict: dict[tuple[int, str], np.ndarray] = {k: np.zeros((height, width), dtype=np.uint8) for k in all_keys}
         yielded = False
         draw_y = float(top) + lead
         for band_dict, off in all_lines:
             if draw_y > limit and any(v.any() for v in page_dict.values()):
                 yield page_dict
                 yielded = True
-                page_dict = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
+                page_no += 1
+                top = int(_page_top_margin(params, page_no))
+                page_dict = {k: np.zeros((height, width), dtype=np.uint8) for k in all_keys}
                 draw_y = float(top) + lead
             if band_dict is not None:
                 for key in list(band_dict.keys()):
                     if key not in page_dict:
-                        page_dict[key] = np.zeros((height, width), dtype=bool)
+                        page_dict[key] = np.zeros((height, width), dtype=np.uint8)
                         all_keys.add(key)
                 row0 = int(round(draw_y + off))
                 for key, band in band_dict.items():
                     ys, xs = np.nonzero(band)
                     rows = row0 + ys
                     valid = (rows >= 0) & (rows < height)
-                    page_dict[key][rows[valid], xs[valid]] = True
+                    _stamp_coverage(
+                        page_dict[key], rows[valid], xs[valid], band[ys, xs][valid]
+                    )
             draw_y += line_spacing
         if any(v.any() for v in page_dict.values()) or not yielded:
             yield page_dict
@@ -1593,7 +1722,15 @@ class FastEngine:
         start = 0
         page_index = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height)
+            mask, start = _layout_text(
+                params,
+                rand,
+                params.text,
+                start,
+                width,
+                height,
+                top=_page_top_margin(params, page_index),
+            )
             canvas = _perturb_mask(
                 mask, params, self._rng,
                 self._page_background(params, page_index, (width, height)),

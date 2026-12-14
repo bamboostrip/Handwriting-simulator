@@ -19,6 +19,7 @@ from .core.engine import HandwritingEngine
 from .core.models import HandwritingParams
 from .core import presets
 from .core.docx_io import load_paragraphs
+from .param_spec import add_cli_arguments, apply_cli_args
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -38,21 +39,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-only", action="store_true", help="仅预览第一张并保存")
     parser.add_argument("--pdf", default="", help="导出 PDF 到指定文件（替代图片导出）")
 
-    # 排版
-    parser.add_argument("--font-size", type=int, default=None)
-    parser.add_argument("--word-spacing", type=int, default=None)
-    parser.add_argument("--line-spacing", type=int, default=None)
-    parser.add_argument("--left-margin", type=int, default=None)
-    parser.add_argument("--right-margin", type=int, default=None)
-    parser.add_argument("--top-margin", type=int, default=None)
-    parser.add_argument("--bottom-margin", type=int, default=None)
-    # 扰动
-    parser.add_argument("--word-spacing-sigma", type=int, default=None)
-    parser.add_argument("--line-spacing-sigma", type=int, default=None)
-    parser.add_argument("--font-size-sigma", type=int, default=None)
-    parser.add_argument("--perturb-x-sigma", type=int, default=None)
-    parser.add_argument("--perturb-y-sigma", type=int, default=None)
-    parser.add_argument("--perturb-theta-sigma", type=float, default=None)
+    # 排版 / 扰动 / 边距：参数定义与 GUI 共用同一份 spec（gui/params.py）
+    add_cli_arguments(parser)
     # 颜色
     parser.add_argument("--red", type=int, default=None)
     parser.add_argument("--green", type=int, default=None)
@@ -75,22 +63,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         params = HandwritingParams()
 
-    # 命令行显式覆盖（仅当非 None 时覆盖）
+    # 排版 / 扰动 / 边距覆盖（spec 驱动，与 GUI 同一份定义）
+    apply_cli_args(params, args)
+
+    # 其余显式覆盖（仅当非 None 时覆盖）
     explicit = {
         "font_path": args.font,
-        "font_size": args.font_size,
-        "word_spacing": args.word_spacing,
-        "line_spacing": args.line_spacing,
-        "left_margin": args.left_margin,
-        "right_margin": args.right_margin,
-        "top_margin": args.top_margin,
-        "bottom_margin": args.bottom_margin,
-        "word_spacing_sigma": args.word_spacing_sigma,
-        "line_spacing_sigma": args.line_spacing_sigma,
-        "font_size_sigma": args.font_size_sigma,
-        "perturb_x_sigma": args.perturb_x_sigma,
-        "perturb_y_sigma": args.perturb_y_sigma,
-        "perturb_theta_sigma": args.perturb_theta_sigma,
         "red": args.red,
         "green": args.green,
         "blue": args.blue,

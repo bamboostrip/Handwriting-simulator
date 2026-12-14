@@ -87,7 +87,7 @@ def test_theme_preference_overrides_system(app, tmp_path, monkeypatch) -> None:
     """主题三态偏好：持久化、循环顺序，且手动偏好优先于系统判定。"""
     from PyQt6.QtCore import QSettings
 
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
     from handwritesim.gui.ui import (
         cycle_theme_preference,
         effective_dark,
@@ -100,7 +100,7 @@ def test_theme_preference_overrides_system(app, tmp_path, monkeypatch) -> None:
     # 偏好 QSettings 指向临时 INI，避免污染真实注册表
     ini = tmp_path / "theme.ini"
     monkeypatch.setattr(
-        ui_module,
+        theme_module,
         "_panel_settings",
         lambda: QSettings(str(ini), QSettings.Format.IniFormat),
     )

@@ -56,6 +56,7 @@ class RenderWorker(QThread):
         parent=None,
         bounds: tuple[int, int, int] | None = None,
         seed: object | None = None,
+        pdf_template: tuple[str, list[int]] | None = None,
     ) -> None:
         super().__init__(parent)
         self._params = params
@@ -64,6 +65,7 @@ class RenderWorker(QThread):
         self._out_pdf = out_pdf
         self._bounds = bounds
         self._seed = seed
+        self._pdf_template = pdf_template
 
     def run(self) -> None:  # noqa: D102
         # 每次渲染都新建引擎并注入 seed：预览与导出只要 seed 相同，
@@ -82,7 +84,13 @@ class RenderWorker(QThread):
                 self.preview_ready.emit(images)
                 self.succeeded.emit([])
             elif self._mode == "pdf":
-                files = [str(engine.save_pdf(self._params, self._out_pdf))]
+                files = [
+                    str(
+                        engine.save_pdf(
+                            self._params, self._out_pdf, template=self._pdf_template
+                        )
+                    )
+                ]
                 self.succeeded.emit(files)
             else:
                 files = engine.save_all(self._params, self._out_dir)

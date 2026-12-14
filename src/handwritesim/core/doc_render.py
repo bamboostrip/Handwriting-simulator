@@ -98,7 +98,8 @@ def _highlight_mask(arr: np.ndarray) -> np.ndarray:
     diff = mx - mn
     with np.errstate(divide="ignore", invalid="ignore"):
         sat = np.where(mx > 0, diff / np.maximum(mx, 1), 0.0)
-    return (diff >= 30) & (mx >= 90) & (sat >= 0.20)
+    # 亮度下限 120：荧光笔底色都是浅色，深蓝/深红的插画（如 logo 描边）不该命中
+    return (diff >= 30) & (mx >= 120) & (sat >= 0.20)
 
 
 # ---------------------------------------------------------------------------
@@ -139,8 +140,44 @@ class BoundingBox:
         )
 
 
-def detect_highlight_boxes(img: Image.Image | np.ndarray) -> list[BoundingBox]:
-    """检测图像中的高亮区域包围盒（8 邻域连通 + 噪声过滤 + 相邻合并）。"""
+def detect_highlight_boxes(
+    img: Image.Image | np.ndarray,
+    text_boxes: Sequence[tuple[float, float, float, float]] | None = None,
+) -> list[BoundingBox]:
+    """检测图像中的高亮区域包围盒（8 邻域连通 + 噪声过滤 + 相邻合并）。
+
+    ``text_boxes`` 给出页面上文字字符的矩形 (x0, y0, x1, y1) 时，只保留**盖住了
+    至少一个字符**的高亮块：荧光笔的作用是标记文字，而版面里的金色 logo、
+    彩色插图（校徽、印章）同样是高饱和色块，只靠颜色无法区分——实测这些图案
+    会被当成高亮整块擦白，导致导出的 PDF 里图案凭空消失。
+    """
+    boxes = _detect_highlight_boxes_raw(img)
+    arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+    page_height = arr.shape[0]
+    padded = [
+        (x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0) for x0, y0, x1, y1 in (text_boxes or [])
+    ]
+    kept: list[BoundingBox] = []
+    for box in boxes:
+        # 1) 盖住了文字：荧光笔的本职用法
+        if any(
+            box.min_x <= x1 and box.max_x >= x0 and box.min_y <= y1 and box.max_y >= y0
+            for x0, y0, x1, y1 in padded
+        ):
+            kept.append(box)
+            continue
+        # 2) 没盖住文字，但形状是**一条行带**（空白处的高亮标记）：
+        #    宽高比 ≥2.8 且高度不超过页高 15%。logo / 徽标 / 插图是紧凑色块
+        #    （实测 87×47、65×26，宽高比 1.4~2.5），用这条排除。
+        width = box.width()
+        height = box.height()
+        if height > 0 and width / height >= 2.8 and height <= page_height * 0.15:
+            kept.append(box)
+    return kept
+
+
+def _detect_highlight_boxes_raw(img: Image.Image | np.ndarray) -> list[BoundingBox]:
+    """纯颜色/形状检测（不做文字覆盖判定），供内部与测试使用。"""
     arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     height, width = arr.shape[:2]
     if width == 0 or height == 0:
@@ -177,7 +214,11 @@ def detect_highlight_boxes(img: Image.Image | np.ndarray) -> list[BoundingBox]:
         bw = max_x - min_x + 1
         bh = max_y - min_y + 1
         # 过滤噪声：最小宽度 >= 15，最小高度 >= 8，像素数 >= 30
-        if bw >= 15 and bh >= 8 and count >= 30:
+        # 再用**填充率**排除彩色的版面图形：荧光笔是整条色带（实测 0.9 以上，
+        # 覆盖文字后仍 ≥0.85），而金色 logo、彩色插图这类图形填充率只有 0.2~0.3，
+        # 否则「提取填空框」会把论文抬头 / 校徽之类的彩色图案当高亮擦白。
+        fill_ratio = count / float(bw * bh)
+        if bw >= 15 and bh >= 8 and count >= 30 and fill_ratio >= 0.55:
             avg = chan_sums[label_idx] / max(count, 1)
             color_name = classify_highlight_color(int(avg[0]), int(avg[1]), int(avg[2]))
             raw_boxes.append(BoundingBox(min_x, min_y, max_x, max_y, color_name))
@@ -320,14 +361,27 @@ def _is_wrap_pair(a: BoundingBox, b: BoundingBox, chars: list[ExtractedChar]) ->
     return not any(in_band(c, lower) and c.max_x < lower_left for c in chars)
 
 
-def erase_highlight_boxes(img: Image.Image | np.ndarray, boxes: list[BoundingBox]) -> None:
+def erase_highlight_boxes(
+    img: Image.Image | np.ndarray,
+    boxes: list[BoundingBox],
+    *,
+    scope_boxes: list[BoundingBox] | None = None,
+) -> None:
     """在图像上将高亮矩形区域及残留高亮像素抹白为纯白 #FFFFFF（就地修改）。
+
+    ``boxes`` 整框抹白；``scope_boxes`` 只用来限定「残留像素清理」的范围
+    （默认同 ``boxes``）。表格内的高亮不整框擦白（保表格线），但需要清理残留，
+    所以调用方会把它单独传进 ``scope_boxes``。
+
+    残留清理必须限定在检测框附近：早期实现是全页扫描同色像素，结果把版面里
+    同色系的正常图形（金色 logo、彩色插图、校徽）一起抹白——导出 PDF 时
+    这些图案会凭空消失。
 
     接受 PIL Image（就地 putpixel 等价修改）或 numpy 数组（就地切片赋值）。
     """
     if isinstance(img, Image.Image):
         arr = np.asarray(img.convert("RGB")).copy()
-        erase_highlight_boxes(arr, boxes)
+        erase_highlight_boxes(arr, boxes, scope_boxes=scope_boxes)
         img.paste(Image.fromarray(arr), (0, 0))
         return
 
@@ -339,8 +393,20 @@ def erase_highlight_boxes(img: Image.Image | np.ndarray, boxes: list[BoundingBox
         y0 = min(b.min_y, height - 1)
         y1 = min(b.max_y, height - 1)
         arr[y0:y1 + 1, x0:x1 + 1] = 255
-    # 整页残留高亮像素也抹白（消除边缘溢色）
-    residual = _highlight_mask(arr)
+
+    scope = boxes if scope_boxes is None else scope_boxes
+    if not scope:
+        return
+    # 只在检测框外扩几像素的范围内清理残留高亮（消除边缘溢色）
+    near = np.zeros((height, width), dtype=bool)
+    pad = 4
+    for b in scope:
+        y0 = max(0, b.min_y - pad)
+        y1 = min(height - 1, b.max_y + pad)
+        x0 = max(0, b.min_x - pad)
+        x1 = min(width - 1, b.max_x + pad)
+        near[y0:y1 + 1, x0:x1 + 1] = True
+    residual = _highlight_mask(arr) & near
     arr[residual] = 255
 
 
@@ -1233,14 +1299,17 @@ def pdf_to_images_with_regions(
             #    行尾/行首签名，若先合并会逃逸表格分流、整框擦白时抹掉表格线；
             #    而两个都不被表格包含的框其并集必不被包含，故对纯表外合并而言
             #    两种顺序等价。
-            highlight_boxes = detect_highlight_boxes(arr)
+            highlight_boxes = detect_highlight_boxes(
+                arr,
+                [(c.min_x, c.min_y, c.max_x, c.max_y) for c in page_chars],
+            )
             _in_table, normal_boxes = _partition_highlight_boxes(
                 highlight_boxes, table_result.outer_rects
             )
             # 换行签名合并：规则 3 要求水平重叠 ≥40%，「句子从行中开始、下一行
             # 行首结束」的两行条纹零重叠会被切成上下两块，这里按行尾/行首签名补合
             normal_boxes = merge_wrap_line_boxes(normal_boxes, page_chars)
-            erase_highlight_boxes(arr, normal_boxes)
+            erase_highlight_boxes(arr, normal_boxes, scope_boxes=highlight_boxes)
 
             # 5. 表外高亮框 → 区域（原逻辑不变），表格区域按行主序排在前面
             page_regions = combine_page_regions_with_role_map(
@@ -1275,6 +1344,45 @@ def pdf_to_images(
     """把 PDF 逐页栅格化为 PNG，返回按页序排列的文件路径列表。"""
     paths, _ = pdf_to_images_with_regions(pdf_path, out_dir, dpi=dpi, prefix=prefix)
     return paths
+
+
+def render_pages(
+    path: str | Path, out_dir: str | Path, dpi: int = 200, prefix: str = "tpl"
+) -> list[Path]:
+    """只逐页栅格化（不做高亮 / 表格分析），供「页面模板」选择与格线识别使用。
+
+    与 :func:`document_to_page_images_with_regions` 的区别：本函数不解析字符、
+    不擦除高亮、不生成区域，速度只受 pdfium 渲染限制，适合在对话框里
+    快速拿到一叠页面缩略图；真正导入时若选「提取填空框」仍走原分析流程。
+    """
+    path = Path(path)
+    suffix = path.suffix.lower()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if suffix == ".docx":
+        pdf_path = docx_to_pdf(path, out_dir)
+    elif suffix == ".pdf":
+        pdf_path = path
+    else:
+        raise ValueError(f"不支持的文档类型：{path.suffix}（支持 .pdf / .docx）")
+
+    import pypdfium2 as pdfium
+
+    _clear_stale_pages(out_dir, prefix)
+    doc = pdfium.PdfDocument(str(pdf_path))
+    try:
+        scale = dpi / 72.0
+        pages: list[Path] = []
+        for index, page in enumerate(doc):
+            image = page.render(scale=scale).to_pil().convert("RGB")
+            target = out_dir / f"{prefix}_{index}.png"
+            image.save(target)
+            pages.append(target)
+    finally:
+        doc.close()
+    if not pages:
+        raise RuntimeError(f"文档没有可渲染的页面：{path.name}")
+    return pages
 
 
 def _soffice_candidates() -> list[Path]:

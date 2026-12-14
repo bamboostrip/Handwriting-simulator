@@ -6,6 +6,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from .. import __version__
+from ..core import updater as updater_module
 from ..core.updater import (
     GITHUB_REPO_URL,
     RUST_REPO_URL,
@@ -55,14 +56,20 @@ class AboutDialog(QtWidgets.QDialog):
         lbl_icon = QtWidgets.QLabel(self)
         icon_pm = QtGui.QPixmap(resource_path("ui", "3d.ico"))
         if not icon_pm.isNull():
-            lbl_icon.setPixmap(
-                icon_pm.scaled(
-                    54,
-                    54,
-                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                    QtCore.Qt.TransformationMode.SmoothTransformation,
-                )
+            # 按设备像素缩放并标记 DPR：Retina 上图标不会被放大模糊
+            screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
+            dpr = screen.devicePixelRatio() if screen is not None else 1.0
+            dpr = dpr if dpr > 0 else 1.0
+            size = round(54 * dpr)
+            icon_pm = icon_pm.scaled(
+                size,
+                size,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
             )
+            icon_pm.setDevicePixelRatio(dpr)
+            lbl_icon.setPixmap(icon_pm)
+            lbl_icon.setFixedSize(54, 54)
         row_head.addWidget(lbl_icon)
 
         v_head = QtWidgets.QVBoxLayout()
@@ -170,11 +177,11 @@ class AboutDialog(QtWidgets.QDialog):
         self.btn_check_update.setEnabled(True)
         if info is None:
             self.lbl_update_status.setText("❌ 查询失败，请检查网络连接")
-            QtWidgets.QMessageBox.warning(
-                self,
-                "检查更新失败",
-                "无法连接至 GitHub 获取版本信息，请检查网络连接或稍后重试。",
-            )
+            detail = updater_module.last_error
+            message = "无法连接至 GitHub 获取版本信息，请检查网络连接或稍后重试。"
+            if detail:
+                message += f"\n\n原因：{detail}"
+            QtWidgets.QMessageBox.warning(self, "检查更新失败", message)
             return
 
         from ..core.updater import compare_versions

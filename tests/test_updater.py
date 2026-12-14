@@ -94,7 +94,7 @@ def test_check_for_updates_mocked(monkeypatch) -> None:
         def read(self):
             return json.dumps(mock_payload).encode("utf-8")
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5.0: MockResponse())
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5.0, **kwargs: MockResponse())
 
     # 当前版本 0.3.1，查询到 0.3.2 应返回更新
     info = check_for_updates("0.3.1")
@@ -138,7 +138,7 @@ def test_check_for_updates_ignores_zip_only(monkeypatch) -> None:
         def read(self):
             return json.dumps(mock_payload).encode("utf-8")
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5.0: MockResponse())
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5.0, **kwargs: MockResponse())
 
     info = check_for_updates("0.3.1")
     assert info is not None
@@ -184,7 +184,7 @@ def test_check_for_updates_fallback_to_atom_on_api_403(monkeypatch) -> None:
         def geturl(self):
             return self._url
 
-    def fake_urlopen(req, timeout=5.0):
+    def fake_urlopen(req, timeout=5.0, **kwargs):
         url = req.full_url if hasattr(req, "full_url") else str(req)
         if "api.github.com" in url:
             # 模拟 403 Rate Limit Exceeded
@@ -228,7 +228,7 @@ def test_check_for_updates_fallback_to_redirect_when_atom_fails(monkeypatch) -> 
         def geturl(self):
             return self._url
 
-    def fake_urlopen(req, timeout=5.0):
+    def fake_urlopen(req, timeout=5.0, **kwargs):
         url = req.full_url if hasattr(req, "full_url") else str(req)
         if "api.github.com" in url:
             raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)

@@ -1,0 +1,247 @@
+/* 主题 QSS 模板：颜色一律写成占位符，由 theme.build_qss() 按主题填充。
+   这里只放结构与局部配色；页面底色、正文文字色等基础色交给 QPalette
+   （见 theme.build_palette()），避免同一份颜色在 QSS 与调色板里各写一遍。 */
+
+/* 字体栈：由 theme._FONT_STACK 按平台给出（Windows「楷体」/ macOS「Kaiti SC」），
+   缺失字体会被系统回退成宋体，界面笔画变细且与设计不符。 */
+QWidget {
+    font-family: ${font_stack};
+    font-size: 10pt;
+}
+QWidget#central, QWidget#panel, QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
+    background: ${bg};
+}
+QScrollArea {
+    border: none;
+}
+QLabel {
+    background: transparent;
+}
+QLabel[hint="true"] {
+    color: ${text_muted};
+    font-size: 11px;
+}
+QLabel[accent="true"] {
+    color: ${accent_text};
+    font-weight: bold;
+    border: none;
+    background: transparent;
+}
+QCheckBox, QRadioButton {
+    background: transparent;
+    color: ${text};
+}
+QTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox {
+    background: ${field_bg};
+    border: 1px solid ${border};
+    border-radius: 4px;
+    padding: 2px 6px;
+    color: ${field_fg};
+    selection-background-color: ${accent};
+    selection-color: ${sel_fg};
+}
+QTextEdit:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border-color: ${accent_border};
+}
+/* 仅扩大数字框上下按钮的点击热区（宽度 20px），其余外观保持系统默认 */
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 20px;
+}
+QComboBox {
+    background: ${field_bg};
+    border: 1px solid ${border};
+    border-radius: 4px;
+    padding: 2px 24px 2px 6px;
+    color: ${field_fg};
+}
+QComboBox:focus {
+    border-color: ${accent_border};
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 20px;
+    border-left: 1px solid ${border};
+}
+QComboBox::down-arrow {
+    image: url("${arrow_down}");
+    width: 12px;
+    height: 12px;
+}
+QComboBox QAbstractItemView {
+    background: ${field_bg};
+    border: 1px solid ${border};
+    selection-background-color: ${accent};
+    selection-color: ${sel_fg};
+    color: ${field_fg};
+    padding: 2px;
+}
+QComboBox QAbstractItemView::item {
+    min-height: 22px;
+    padding: 2px 4px;
+}
+QListWidget {
+    background: ${field_bg};
+    border: 1px solid ${border};
+    border-radius: 4px;
+    color: ${field_fg};
+    selection-background-color: ${accent};
+    selection-color: ${sel_fg};
+}
+QPushButton {
+    background: ${btn_bg};
+    border: 1px solid ${btn_border};
+    border-radius: 4px;
+    padding: 4px 12px;
+    color: ${text};
+}
+QPushButton:hover { background: ${btn_hover}; }
+QPushButton:pressed { background: ${btn_pressed}; }
+QPushButton:checked {
+    background: ${btn_checked};
+    border-color: ${accent_border};
+    color: ${checked_fg};
+}
+QPushButton[primary="true"] {
+    background: ${primary_bg};
+    border: 1px solid ${primary_border};
+    font-weight: bold;
+    color: ${primary_fg};
+}
+QPushButton[primary="true"]:hover { background: ${primary_hover}; }
+QPushButton[primary="true"]:pressed { background: ${primary_pressed}; }
+QPushButton[collapsible="true"] {
+    text-align: left;
+    font-weight: bold;
+    background: ${collapsible_bg};
+    border: 1px solid ${collapsible_border};
+    color: ${collapsible_fg};
+}
+/* 状态栏文字入口（版本 / 关于与更新、主题切换）：链接风格 */
+QPushButton[link="true"] {
+    background: transparent;
+    border: none;
+    padding: 2px 6px;
+    color: ${link};
+}
+QPushButton[link="true"]:hover {
+    color: ${link_hover};
+}
+QPushButton[link="true"]:pressed {
+    background: transparent;
+    color: ${link_hover};
+}
+QGroupBox {
+    background: ${bg};
+    border: 1px solid ${border_soft};
+    border-radius: 6px;
+    margin-top: 12px;
+    padding: 14px 8px 8px 8px;
+    font-weight: bold;
+    color: ${text};
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+    background: ${bg};
+    color: ${group_title_fg};
+}
+PreviewLabel {
+    background: ${preview_bg};
+    border: 1px solid ${border_soft};
+    border-radius: 6px;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: ${border_soft};
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: ${slider_fill};
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: ${slider_handle};
+    width: 14px;
+    margin-top: -4px;
+    margin-bottom: -4px;
+    border-radius: 7px;
+}
+QScrollBar:vertical { width: 10px; background: transparent; }
+QScrollBar::handle:vertical { background: ${scrollbar_handle}; border-radius: 5px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { height: 10px; background: transparent; }
+QScrollBar::handle:horizontal { background: ${scrollbar_handle}; border-radius: 5px; min-width: 24px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QToolTip {
+    background: ${field_bg};
+    color: ${field_fg};
+    border: 1px solid ${border};
+    padding: 4px 8px;
+    border-radius: 4px;
+}
+QMenuBar {
+    background: transparent;
+    color: ${text};
+    font-family: ${font_stack};
+    font-size: 10pt;
+}
+QMenuBar::item {
+    background: transparent;
+    padding: 4px 8px;
+    border-radius: 4px;
+}
+QMenuBar::item:selected {
+    background: ${btn_bg};
+}
+QMenu {
+    background: ${field_bg};
+    color: ${field_fg};
+    border: 1px solid ${border};
+    border-radius: 6px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 4px 20px 4px 20px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background: ${accent};
+    color: ${sel_fg};
+}
+QMenu::separator {
+    height: 1px;
+    background: ${separator};
+    margin: 4px 6px;
+}
+QTextBrowser {
+    background: ${field_bg};
+    border: 1px solid ${border};
+    border-radius: 4px;
+    padding: 4px 8px;
+    color: ${field_fg};
+}
+QLabel a, QTextBrowser a {
+    color: ${link};
+    text-decoration: underline;
+}
+QProgressBar {
+    background: ${progress_bg};
+    border: 1px solid ${border};
+    border-radius: 4px;
+    text-align: center;
+    color: ${field_fg};
+    height: 16px;
+}
+QProgressBar::chunk {
+    background: ${progress_fill};
+    border-radius: 3px;
+}
