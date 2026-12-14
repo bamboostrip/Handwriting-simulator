@@ -10,1067 +10,45 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from ..core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
-from .collapsible import CollapsibleSection
-from .resources import resource_path
-
-_ARROW_LIGHT = resource_path("ui", "arrow_down.svg").replace("\\", "/")
-_ARROW_DARK = resource_path("ui", "arrow_down_dark.svg").replace("\\", "/")
-
 # ----------------------------------------------------------------------
-# QSettings 键：与 updater.py 共用同一组织/应用名，界面偏好集中存放
+# 主题 / 自定义控件 / 参数面板：实现已拆到同名子包，这里按原路径重新导出，
+# main_window 与既有测试的 `from .ui import ...` 保持不变：
+#   theme   —— 语义色 token + QSS 模板 + QPalette + 主题偏好持久化
+#   widgets —— 禁滚轮输入框、预览区、折叠分组（几何算法可单测）
+#   params  —— 参数面板的声明式描述（界面 / 读写 / CLI 共用一份 spec）
 # ----------------------------------------------------------------------
-_KEY_THEME_PREFERENCE = "theme/preference"
-_KEY_PANEL_COLLAPSE = "panel/collapse"
+from ..param_spec import read_into, write_into  # noqa: F401
+from .params import build_layout_group, build_perturb_group  # noqa: F401
+from .resources import resource_path  # noqa: F401
+from .theme import (  # noqa: F401
+    _DARK_QSS,
+    _LIGHT_QSS,
+    PANEL_GROUPS,
+    THEME_PREFERENCES,
+    apply_theme,
+    cycle_theme_preference,
+    effective_dark,
+    get_theme_preference,
+    get_theme_qss,
+    is_dark_mode,
+    load_panel_collapse_state,
+    repolish,
+    save_panel_collapse_state,
+    set_dynamic_property,
+    set_theme_preference,
+    theme_preference_label,
+)
+from .widgets import (  # noqa: F401
+    CollapsibleSection,
+    NoWheelComboBox,
+    NoWheelDoubleSpinBox,
+    NoWheelSpinBox,
+    PreviewLabel,
+)
 
-# 六组的固定顺序与 QSettings 中的键（JSON，true = 折叠）
-PANEL_GROUPS: tuple[str, ...] = ("text", "regions", "roles", "import", "sim", "preset")
 
-# 主题三态：auto（跟随系统）/ light / dark
-THEME_PREFERENCES: tuple[str, ...] = ("auto", "light", "dark")
-_THEME_LABELS = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}
-
-_LIGHT_QSS = """
-QMainWindow, QDialog, QMessageBox {
-    background: #f4f7f4;
-}
-QWidget {
-    color: #2b3430;
-    font: 10pt "楷体";
-}
-QWidget#central, QWidget#panel, QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
-    background: #f4f7f4;
-}
-QScrollArea {
-    border: none;
-}
-QLabel {
-    background: transparent;
-    color: #2b3430;
-}
-QLabel[hint="true"] {
-    color: #6b7a70;
-    font-size: 11px;
-}
-QCheckBox, QRadioButton {
-    background: transparent;
-    color: #2b3430;
-}
-QTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox {
-    background: #ffffff;
-    border: 1px solid #c9d6cd;
-    border-radius: 4px;
-    padding: 2px 6px;
-    color: #2b3430;
-    selection-background-color: #9ddc80;
-    selection-color: #2b3430;
-}
-QTextEdit:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #79c267;
-}
-/* 仅扩大数字框上下按钮的点击热区（宽度 20px），其余外观保持系统默认 */
-QSpinBox::up-button, QDoubleSpinBox::up-button {
-    subcontrol-origin: border;
-    subcontrol-position: top right;
-    width: 20px;
-}
-QSpinBox::down-button, QDoubleSpinBox::down-button {
-    subcontrol-origin: border;
-    subcontrol-position: bottom right;
-    width: 20px;
-}
-QComboBox {
-    background: #ffffff;
-    border: 1px solid #c9d6cd;
-    border-radius: 4px;
-    padding: 2px 24px 2px 6px;
-    color: #2b3430;
-}
-QComboBox:focus {
-    border-color: #79c267;
-}
-QComboBox::drop-down {
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 20px;
-    border-left: 1px solid #c9d6cd;
-}
-QComboBox::down-arrow {
-    image: url("__ARROW_DOWN_SVG__");
-    width: 12px;
-    height: 12px;
-}
-QComboBox QAbstractItemView {
-    background: #ffffff;
-    border: 1px solid #c9d6cd;
-    selection-background-color: #9ddc80;
-    selection-color: #2b3430;
-    color: #2b3430;
-    padding: 2px;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 22px;
-    padding: 2px 4px;
-}
-QListWidget {
-    background: #ffffff;
-    border: 1px solid #c9d6cd;
-    border-radius: 4px;
-    color: #2b3430;
-    selection-background-color: #9ddc80;
-    selection-color: #2b3430;
-}
-QPushButton {
-    background: #dcf7e6;
-    border: 1px solid #b7e4c9;
-    border-radius: 4px;
-    padding: 4px 12px;
-    color: #2b3430;
-}
-QPushButton:hover { background: #c9f0d8; }
-QPushButton:pressed { background: #b2e5c4; }
-QPushButton:checked {
-    background: #b2e5c4;
-    border-color: #79c267;
-}
-QPushButton[primary="true"] {
-    background: #9ddc80;
-    border: 1px solid #7fc465;
-    font-weight: bold;
-    color: #2b3430;
-}
-QPushButton[primary="true"]:hover { background: #8ed271; }
-QPushButton[collapsible="true"] {
-    text-align: left;
-    font-weight: bold;
-    background: #eef5f0;
-    border: 1px solid #d3ded6;
-}
-/* 状态栏文字入口（版本 / 关于与更新、主题切换）：链接风格 */
-QPushButton[link="true"] {
-    background: transparent;
-    border: none;
-    padding: 2px 6px;
-    color: #2e7d32;
-}
-QPushButton[link="true"]:hover {
-    color: #1b5e20;
-}
-QPushButton[link="true"]:pressed {
-    background: transparent;
-    color: #1b5e20;
-}
-QGroupBox {
-    background: #f4f7f4;
-    border: 1px solid #d3ded6;
-    border-radius: 6px;
-    margin-top: 12px;
-    padding: 14px 8px 8px 8px;
-    font-weight: bold;
-    color: #2b3430;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
-    background: #f4f7f4;
-    color: #2b3430;
-}
-PreviewLabel {
-    background: #c8d0ca;
-    border: 1px solid #d3ded6;
-    border-radius: 6px;
-}
-QSlider::groove:horizontal {
-    height: 6px;
-    background: #d3ded6;
-    border-radius: 3px;
-}
-QSlider::sub-page:horizontal {
-    background: #9ddc80;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #7fc465;
-    width: 14px;
-    margin-top: -4px;
-    margin-bottom: -4px;
-    border-radius: 7px;
-}
-QScrollBar:vertical { width: 10px; background: transparent; }
-QScrollBar::handle:vertical { background: #c3cec6; border-radius: 5px; min-height: 24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { height: 10px; background: transparent; }
-QScrollBar::handle:horizontal { background: #c3cec6; border-radius: 5px; min-width: 24px; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-QToolTip {
-    background: #ffffff;
-    color: #2b3430;
-    border: 1px solid #c9d6cd;
-    padding: 4px 8px;
-    border-radius: 4px;
-}
-QMenuBar {
-    background: transparent;
-    color: #2b3430;
-    font: 10pt "楷体";
-}
-QMenuBar::item {
-    background: transparent;
-    padding: 4px 8px;
-    border-radius: 4px;
-}
-QMenuBar::item:selected {
-    background: #dcf7e6;
-}
-QMenu {
-    background: #ffffff;
-    color: #2b3430;
-    border: 1px solid #c9d6cd;
-    border-radius: 6px;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 4px 20px 4px 20px;
-    border-radius: 4px;
-}
-QMenu::item:selected {
-    background: #9ddc80;
-    color: #2b3430;
-}
-QMenu::separator {
-    height: 1px;
-    background: #d3ded6;
-    margin: 4px 6px;
-}
-QTextBrowser {
-    background: #ffffff;
-    border: 1px solid #c9d6cd;
-    border-radius: 4px;
-    padding: 4px 8px;
-    color: #2b3430;
-}
-QLabel a, QTextBrowser a {
-    color: #2e7d32;
-    text-decoration: underline;
-}
-QProgressBar {
-    background: #e6eee8;
-    border: 1px solid #c9d6cd;
-    border-radius: 4px;
-    text-align: center;
-    color: #2b3430;
-    height: 16px;
-}
-QProgressBar::chunk {
-    background: #9ddc80;
-    border-radius: 3px;
-}
-""".replace("__ARROW_DOWN_SVG__", _ARROW_LIGHT)
-
-_DARK_QSS = """
-QMainWindow, QDialog, QMessageBox {
-    background: #181c19;
-}
-QWidget {
-    color: #dce5df;
-    font: 10pt "楷体";
-}
-QWidget#central, QWidget#panel, QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
-    background: #181c19;
-}
-QScrollArea {
-    border: none;
-}
-QLabel {
-    background: transparent;
-    color: #dce5df;
-}
-QLabel[hint="true"] {
-    color: #8e9e95;
-    font-size: 11px;
-}
-QCheckBox, QRadioButton {
-    background: transparent;
-    color: #dce5df;
-}
-QTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox {
-    background: #232b26;
-    border: 1px solid #38453d;
-    border-radius: 4px;
-    padding: 2px 6px;
-    color: #e8f0eb;
-    selection-background-color: #3d6e35;
-    selection-color: #ffffff;
-}
-QTextEdit:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #5ea84d;
-}
-/* 仅扩大数字框上下按钮的点击热区（宽度 20px），其余外观保持系统默认 */
-QSpinBox::up-button, QDoubleSpinBox::up-button {
-    subcontrol-origin: border;
-    subcontrol-position: top right;
-    width: 20px;
-}
-QSpinBox::down-button, QDoubleSpinBox::down-button {
-    subcontrol-origin: border;
-    subcontrol-position: bottom right;
-    width: 20px;
-}
-QComboBox {
-    background: #232b26;
-    border: 1px solid #38453d;
-    border-radius: 4px;
-    padding: 2px 24px 2px 6px;
-    color: #e8f0eb;
-}
-QComboBox:focus {
-    border-color: #5ea84d;
-}
-QComboBox::drop-down {
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 20px;
-    border-left: 1px solid #38453d;
-}
-QComboBox::down-arrow {
-    image: url("__ARROW_DOWN_DARK_SVG__");
-    width: 12px;
-    height: 12px;
-}
-QComboBox QAbstractItemView {
-    background: #232b26;
-    border: 1px solid #38453d;
-    selection-background-color: #3d6e35;
-    selection-color: #ffffff;
-    color: #e8f0eb;
-    padding: 2px;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 22px;
-    padding: 2px 4px;
-}
-QListWidget {
-    background: #232b26;
-    border: 1px solid #38453d;
-    border-radius: 4px;
-    color: #e8f0eb;
-    selection-background-color: #3d6e35;
-    selection-color: #ffffff;
-}
-QPushButton {
-    background: #26382c;
-    border: 1px solid #3a5441;
-    border-radius: 4px;
-    padding: 4px 12px;
-    color: #dce5df;
-}
-QPushButton:hover { background: #324739; }
-QPushButton:pressed { background: #1c2b21; }
-QPushButton:checked {
-    background: #36543e;
-    border-color: #5ea84d;
-    color: #ffffff;
-}
-QPushButton[primary="true"] {
-    background: #3f7e34;
-    border: 1px solid #4f9c42;
-    font-weight: bold;
-    color: #ffffff;
-}
-QPushButton[primary="true"]:hover { background: #4a913d; }
-QPushButton[primary="true"]:pressed { background: #33662a; }
-QPushButton[collapsible="true"] {
-    text-align: left;
-    font-weight: bold;
-    background: #202923;
-    border: 1px solid #35443a;
-    color: #8ed271;
-}
-/* 状态栏文字入口（版本 / 关于与更新、主题切换）：链接风格 */
-QPushButton[link="true"] {
-    background: transparent;
-    border: none;
-    padding: 2px 6px;
-    color: #8ed271;
-}
-QPushButton[link="true"]:hover {
-    color: #a7e08f;
-}
-QPushButton[link="true"]:pressed {
-    background: transparent;
-    color: #a7e08f;
-}
-QGroupBox {
-    background: #181c19;
-    border: 1px solid #303d34;
-    border-radius: 6px;
-    margin-top: 12px;
-    padding: 14px 8px 8px 8px;
-    font-weight: bold;
-    color: #dce5df;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
-    background: #181c19;
-    color: #8ed271;
-}
-PreviewLabel {
-    background: #242c27;
-    border: 1px solid #303d34;
-    border-radius: 6px;
-}
-QSlider::groove:horizontal {
-    height: 6px;
-    background: #303d34;
-    border-radius: 3px;
-}
-QSlider::sub-page:horizontal {
-    background: #468a3b;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #5ea84d;
-    width: 14px;
-    margin-top: -4px;
-    margin-bottom: -4px;
-    border-radius: 7px;
-}
-QScrollBar:vertical { width: 10px; background: transparent; }
-QScrollBar::handle:vertical { background: #38453d; border-radius: 5px; min-height: 24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { height: 10px; background: transparent; }
-QScrollBar::handle:horizontal { background: #38453d; border-radius: 5px; min-width: 24px; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-QToolTip {
-    background: #232b26;
-    color: #e8f0eb;
-    border: 1px solid #38453d;
-    padding: 4px 8px;
-    border-radius: 4px;
-}
-QMenuBar {
-    background: transparent;
-    color: #dce5df;
-    font: 10pt "楷体";
-}
-QMenuBar::item {
-    background: transparent;
-    padding: 4px 8px;
-    border-radius: 4px;
-}
-QMenuBar::item:selected {
-    background: #26382c;
-}
-QMenu {
-    background: #232b26;
-    color: #e8f0eb;
-    border: 1px solid #38453d;
-    border-radius: 6px;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 4px 20px 4px 20px;
-    border-radius: 4px;
-}
-QMenu::item:selected {
-    background: #3d6e35;
-    color: #ffffff;
-}
-QMenu::separator {
-    height: 1px;
-    background: #38453d;
-    margin: 4px 6px;
-}
-QTextBrowser {
-    background: #232b26;
-    border: 1px solid #38453d;
-    border-radius: 4px;
-    padding: 4px 8px;
-    color: #e8f0eb;
-}
-QLabel a, QTextBrowser a {
-    color: #8ed271;
-    text-decoration: underline;
-}
-QProgressBar {
-    background: #1e2621;
-    border: 1px solid #38453d;
-    border-radius: 4px;
-    text-align: center;
-    color: #e8f0eb;
-    height: 16px;
-}
-QProgressBar::chunk {
-    background: #3f7e34;
-    border-radius: 3px;
-}
-""".replace("__ARROW_DOWN_DARK_SVG__", _ARROW_DARK)
-
-
-def is_dark_mode() -> bool:
-    """判断当前系统环境是否处于深色模式（只看系统，不看用户偏好）。"""
-    try:
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            scheme = app.styleHints().colorScheme()
-            if scheme == QtCore.Qt.ColorScheme.Dark:
-                return True
-            if scheme == QtCore.Qt.ColorScheme.Light:
-                return False
-            # 回退：检查系统调色板背景亮度
-            window_color = app.palette().color(QtGui.QPalette.ColorRole.Window)
-            return window_color.lightness() < 128
-    except Exception:
-        pass
-    return False
-
-
-# ----------------------------------------------------------------------
-# 界面偏好：主题三态 + 右栏折叠状态（QSettings 持久化）
-# ----------------------------------------------------------------------
-def _panel_settings() -> QtCore.QSettings:
-    """构造界面偏好的 QSettings。
-
-    组织名 / 应用名沿用 updater.py 的 ``_SETTINGS_ORGANIZATION`` /
-    ``_SETTINGS_APPLICATION``，与更新检查共用同一配置位置。
-    测试可 monkeypatch 本函数，把配置写到临时 INI 文件。
-    """
-    return QtCore.QSettings(_SETTINGS_ORGANIZATION, _SETTINGS_APPLICATION)
-
-
-def get_theme_preference() -> str:
-    """读取主题偏好："auto"（跟随系统）/ "light" / "dark"；非法值退回 auto。"""
-    try:
-        raw = _panel_settings().value(_KEY_THEME_PREFERENCE, "auto")
-    except Exception:  # noqa: BLE001 - 配置后端异常不应阻塞界面
-        return "auto"
-    pref = str(raw or "auto").strip().lower()
-    return pref if pref in THEME_PREFERENCES else "auto"
-
-
-def set_theme_preference(pref: str) -> str:
-    """写入主题偏好并返回规范化后的值（非法值按 auto 处理）。"""
-    normalized = str(pref or "").strip().lower()
-    if normalized not in THEME_PREFERENCES:
-        normalized = "auto"
-    try:
-        settings = _panel_settings()
-        settings.setValue(_KEY_THEME_PREFERENCE, normalized)
-        settings.sync()
-    except Exception:  # noqa: BLE001
-        pass
-    return normalized
-
-
-def cycle_theme_preference() -> str:
-    """按 跟随系统 → 浅色 → 深色 → 跟随系统 循环并持久化，返回新偏好。"""
-    idx = THEME_PREFERENCES.index(get_theme_preference())
-    return set_theme_preference(THEME_PREFERENCES[(idx + 1) % len(THEME_PREFERENCES)])
-
-
-def theme_preference_label(pref: str | None = None) -> str:
-    """主题偏好的中文文案（跟随系统 / 浅色 / 深色）。"""
-    key = pref if pref in _THEME_LABELS else get_theme_preference()
-    return _THEME_LABELS[key]
-
-
-def effective_dark() -> bool:
-    """当前实际生效的深色与否：手动偏好优先，auto 时跟随系统。"""
-    pref = get_theme_preference()
-    if pref == "dark":
-        return True
-    if pref == "light":
-        return False
-    return is_dark_mode()
-
-
-# ----------------------------------------------------------------------
-# 右栏折叠状态：QSettings 键 panel/collapse，JSON，true = 折叠
-# ----------------------------------------------------------------------
-def load_panel_collapse_state() -> dict[str, bool]:
-    """读取六组折叠状态；无记录或内容异常时返回空字典（调用方取默认值）。"""
-    try:
-        raw = _panel_settings().value(_KEY_PANEL_COLLAPSE, "")
-    except Exception:  # noqa: BLE001
-        return {}
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8", "ignore")
-    if not raw:
-        return {}
-    try:
-        data = json.loads(str(raw))
-    except (TypeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    state: dict[str, bool] = {}
-    for key in PANEL_GROUPS:
-        value = data.get(key)
-        if isinstance(value, bool):
-            state[key] = value
-        elif isinstance(value, (int, float)):
-            state[key] = bool(value)
-    return state
-
-
-def save_panel_collapse_state(state: Mapping[str, bool]) -> None:
-    """把六组折叠状态写入 QSettings（JSON；缺省组按展开处理）。"""
-    payload = json.dumps(
-        {key: bool(state.get(key, False)) for key in PANEL_GROUPS},
-        ensure_ascii=False,
-    )
-    try:
-        settings = _panel_settings()
-        settings.setValue(_KEY_PANEL_COLLAPSE, payload)
-        settings.sync()
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def get_theme_qss(dark: bool | None = None) -> str:
-    """获取指定或当前生效模式（含手动偏好）的主题 QSS。"""
-    if dark is None:
-        dark = effective_dark()
-    return _DARK_QSS if dark else _LIGHT_QSS
-
-
-def apply_theme(
-    app_or_widget: QtWidgets.QWidget | QtWidgets.QApplication | None = None,
-    dark: bool | None = None,
-) -> None:
-    """应用深色或浅色主题；未显式指定时优先用户偏好，其次系统。"""
-    if dark is None:
-        dark = effective_dark()
-    qss = get_theme_qss(dark)
-    app = QtWidgets.QApplication.instance()
-    if app is not None:
-        app.setStyleSheet(qss)
-    if app_or_widget is not None and app_or_widget is not app:
-        app_or_widget.setStyleSheet(qss)
-
-
-class NoWheelSpinBox(QtWidgets.QSpinBox):
-    """禁用鼠标滚轮改值的整数输入框，避免与滚动面板冲突。"""
-
-    def wheelEvent(self, event) -> None:
-        event.ignore()
-
-
-class NoWheelDoubleSpinBox(QtWidgets.QDoubleSpinBox):
-    """禁用鼠标滚轮改值的浮点输入框，避免与滚动面板冲突。"""
-
-    def wheelEvent(self, event) -> None:
-        event.ignore()
-
-
-class NoWheelComboBox(QtWidgets.QComboBox):
-    """禁用鼠标滚轮切换的下拉框，避免滚动面板时误切换选项。"""
-
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setView(QtWidgets.QListView(self))
-
-    def wheelEvent(self, event) -> None:
-        event.ignore()
-
-
-class PreviewLabel(QtWidgets.QLabel):
-    """预览区：保持宽高比缩放，随窗口尺寸自适应；支持框选文字区域。
-
-    框选模式下按住鼠标拖出矩形，松开后发出 region_selected 信号；
-    set_region_rects 用于临时高亮（如悬浮区域列表项时），
-    坐标均为预览图像素坐标（调用方负责与原始背景坐标互转）。
-    坐标换算以实际显示位图的逻辑尺寸为基准，兼容系统 DPI 缩放。
-    """
-
-    region_selected = QtCore.pyqtSignal(object)  # QtCore.QRect（预览图坐标）
-    region_geometry_changed = QtCore.pyqtSignal(object)  # 调整后的新矩形（预览图坐标）
-    region_edit_cancelled = QtCore.pyqtSignal()  # 编辑态被取消（Esc/点击框外）
-
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._source: QtGui.QPixmap | None = None
-        self._disp: QtGui.QPixmap | None = None  # 缩放后实际显示的位图
-        self._rects: list[QtCore.QRect] = []     # 临时高亮的矩形（预览图坐标）
-        self._region_mode = False
-        self._rubber: QtWidgets.QRubberBand | None = None
-        self._origin: QtCore.QPoint | None = None      # 新建拖拽起点（控件坐标）
-        self._edit_rect: QtCore.QRect | None = None    # 调整中区域（预览图坐标）
-        self._adjust: str | None = None                # move / tl / tr / bl / br / l / r / t / b
-        self._press_pos: QtCore.QPoint | None = None   # 按下位置（控件坐标）
-        self._press_rect: QtCore.QRect | None = None   # 按下时编辑框（控件坐标）
-        # 无按键移动也接收 move 事件，用于边缘/四角的光标提示
-        self.setMouseTracking(True)
-        # 允许点击聚焦以接收 Esc 退出调整
-        self.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
-        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-    # ---- 区域框选 ----
-    def set_region_mode(self, on: bool) -> None:
-        """开关框选模式；开启时光标变为十字，并结束进行中的区域调整。"""
-        if on and self._edit_rect is not None:
-            self._finish_edit(emit=True)
-        self._region_mode = on
-        if on:
-            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-        else:
-            self.unsetCursor()
-            if self._rubber is not None:
-                self._rubber.hide()
-
-    def set_region_rects(self, rects: list[QtCore.QRect]) -> None:
-        """设置临时高亮的区域矩形（预览图坐标），立即重绘；空列表清除。"""
-        self._rects = list(rects)
-        self._rescale()
-
-    # ---- 区域调整（点击列表项进入）----
-    def _ensure_rubber(self) -> None:
-        if self._rubber is None:
-            self._rubber = QtWidgets.QRubberBand(
-                QtWidgets.QRubberBand.Shape.Rectangle, self
-            )
-
-    def _display_area(self) -> QtCore.QRect:
-        """显示位图在控件内的矩形区域（用于把调整限制在图纸范围内）。"""
-        geo = self._display_geometry()
-        if geo is None:
-            return self.rect()
-        dw, dh, ox, oy = geo
-        return QtCore.QRect(
-            round(ox), round(oy), max(1, round(dw)), max(1, round(dh))
-        )
-
-    def _rect_to_widget(self, source_rect: QtCore.QRect) -> QtCore.QRect:
-        """预览图坐标矩形 -> 控件坐标矩形。"""
-        geo = self._display_geometry()
-        if geo is None or self._source is None or self._source.isNull():
-            return QtCore.QRect(source_rect)
-        k = geo[0] / max(1, self._source.width())
-        return QtCore.QRect(
-            round(geo[2] + source_rect.x() * k),
-            round(geo[3] + source_rect.y() * k),
-            max(1, round(source_rect.width() * k)),
-            max(1, round(source_rect.height() * k)),
-        )
-
-    def begin_region_edit(self, source_rect: QtCore.QRect) -> None:
-        """进入调整模式：按预览图坐标显示可拖动/缩放的编辑框。"""
-        if self._source is None or self._source.isNull():
-            return
-        self._ensure_rubber()
-        self._edit_rect = QtCore.QRect(source_rect)
-        self._rubber.setGeometry(self._rect_to_widget(self._edit_rect))
-        self._rubber.show()
-
-    def end_region_edit(self) -> None:
-        """静默退出调整模式（窗口主动调用，不发取消信号）。"""
-        self._finish_edit(emit=False)
-
-    def is_editing(self) -> bool:
-        return self._edit_rect is not None
-
-    def _finish_edit(self, emit: bool) -> None:
-        had = self._edit_rect is not None
-        self._edit_rect = None
-        self._adjust = None
-        self._press_pos = None
-        self._press_rect = None
-        # 新建拖拽与编辑共用橡皮带：仅当没有进行中的新建拖拽时才隐藏
-        if self._origin is None and self._rubber is not None:
-            self._rubber.hide()
-        self.unsetCursor()
-        if emit and had:
-            self.region_edit_cancelled.emit()
-
-    def _hit_zone(self, pos: QtCore.QPoint) -> str:
-        """判断控件坐标命中编辑框的部位：角/边/内部/外部。"""
-        if self._rubber is None or not self._rubber.isVisible():
-            return "outside"
-        r = self._rubber.geometry()
-        m = 8  # 边缘命中容差（逻辑像素）
-        near_l = abs(pos.x() - r.left()) <= m
-        near_r = abs(pos.x() - r.right()) <= m
-        near_t = abs(pos.y() - r.top()) <= m
-        near_b = abs(pos.y() - r.bottom()) <= m
-        in_v = r.top() <= pos.y() <= r.bottom()
-        in_h = r.left() <= pos.x() <= r.right()
-        if near_l and near_t:
-            return "tl"
-        if near_r and near_t:
-            return "tr"
-        if near_l and near_b:
-            return "bl"
-        if near_r and near_b:
-            return "br"
-        if near_l and in_v:
-            return "l"
-        if near_r and in_v:
-            return "r"
-        if near_t and in_h:
-            return "t"
-        if near_b and in_h:
-            return "b"
-        if r.contains(pos):
-            return "move"
-        return "outside"
-
-    _ZONE_CURSORS = {
-        "tl": QtCore.Qt.CursorShape.SizeFDiagCursor,
-        "br": QtCore.Qt.CursorShape.SizeFDiagCursor,
-        "tr": QtCore.Qt.CursorShape.SizeBDiagCursor,
-        "bl": QtCore.Qt.CursorShape.SizeBDiagCursor,
-        "l": QtCore.Qt.CursorShape.SizeHorCursor,
-        "r": QtCore.Qt.CursorShape.SizeHorCursor,
-        "t": QtCore.Qt.CursorShape.SizeVerCursor,
-        "b": QtCore.Qt.CursorShape.SizeVerCursor,
-        "move": QtCore.Qt.CursorShape.SizeAllCursor,
-    }
-
-    def _update_cursor(self, zone: str) -> None:
-        if zone == "outside":
-            if self._region_mode:
-                self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-            else:
-                self.unsetCursor()
-        else:
-            self.setCursor(self._ZONE_CURSORS[zone])
-
-    def _begin_adjust(self, zone: str, pos: QtCore.QPoint) -> None:
-        self._adjust = zone
-        self._press_pos = QtCore.QPoint(pos)
-        self._press_rect = QtCore.QRect(self._rubber.geometry())
-        self.setCursor(self._ZONE_CURSORS[zone])
-
-    def _apply_adjust(self, pos: QtCore.QPoint) -> None:
-        """按当前调整部位更新编辑框几何（限制在显示区内）。"""
-        if self._rubber is None or self._press_rect is None or self._press_pos is None:
-            return
-        area = self._display_area()
-        p = QtCore.QPoint(
-            max(area.left(), min(pos.x(), area.right())),
-            max(area.top(), min(pos.y(), area.bottom())),
-        )
-        if self._adjust == "move":
-            dx = p.x() - self._press_pos.x()
-            dy = p.y() - self._press_pos.y()
-            r = QtCore.QRect(self._press_rect)
-            r.translate(dx, dy)
-            r.moveLeft(max(area.left(), min(r.left(), area.right() - r.width() + 1)))
-            r.moveTop(max(area.top(), min(r.top(), area.bottom() - r.height() + 1)))
-            self._rubber.setGeometry(r)
-            return
-        l = self._press_rect.left()
-        t = self._press_rect.top()
-        rr = self._press_rect.right()
-        b = self._press_rect.bottom()
-        if "l" in self._adjust:
-            l = p.x()
-        if "r" in self._adjust:
-            rr = p.x()
-        if "t" in self._adjust:
-            t = p.y()
-        if "b" in self._adjust:
-            b = p.y()
-        new = QtCore.QRect(
-            QtCore.QPoint(min(l, rr), min(t, b)),
-            QtCore.QPoint(max(l, rr), max(t, b)),
-        )
-        # 过小的增量直接忽略，保持上一几何
-        if new.width() >= 4 and new.height() >= 4:
-            self._rubber.setGeometry(new)
-
-    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
-        if event.key() == QtCore.Qt.Key.Key_Escape and self._edit_rect is not None:
-            self._finish_edit(emit=True)
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def _display_geometry(self) -> tuple[float, float, float, float] | None:
-        """显示位图的逻辑几何 (宽, 高, x偏移, y偏移)；尚未就绪返回 None。"""
-        if self._disp is None or self._disp.isNull():
-            return None
-        dpr = self._disp.devicePixelRatio()
-        if dpr <= 0:
-            dpr = 1.0
-        dw = self._disp.width() / dpr
-        dh = self._disp.height() / dpr
-        return dw, dh, (self.width() - dw) / 2.0, (self.height() - dh) / 2.0
-
-    def _map_to_source(self, pos: QtCore.QPoint) -> QtCore.QPoint:
-        """控件坐标 -> 预览图像素坐标（钳制在图内）。
-
-        按实际显示位图的逻辑尺寸线性换算：显示位图与源位图的
-        devicePixelRatio 相同，直接用原始像素宽高相除即可，
-        系统缩放（DPR ≠ 1）不会引入偏差。
-        """
-        if self._source is None or self._source.isNull():
-            return QtCore.QPoint(0, 0)
-        geo = self._display_geometry()
-        if geo is None:
-            # 尚未完成首次缩放：退化为整控件映射
-            lw = max(1, self.width())
-            lh = max(1, self.height())
-            x = round(pos.x() * self._source.width() / lw)
-            y = round(pos.y() * self._source.height() / lh)
-        else:
-            dw, dh, ox, oy = geo
-            x = round((pos.x() - ox) * self._source.width() / dw)
-            y = round((pos.y() - oy) * self._source.height() / dh)
-        x = max(0, min(x, self._source.width() - 1))
-        y = max(0, min(y, self._source.height() - 1))
-        return QtCore.QPoint(x, y)
-
-    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        if self._source is None or self._source.isNull():
-            super().mousePressEvent(event)
-            return
-        if event.button() != QtCore.Qt.MouseButton.LeftButton:
-            super().mousePressEvent(event)
-            return
-        pos = event.position().toPoint()
-        # 已有编辑框优先命中：抓取移动/缩放（即使处于新建模式）
-        if self._edit_rect is not None:
-            zone = self._hit_zone(pos)
-            if zone != "outside":
-                self._begin_adjust(zone, pos)
-                event.accept()
-                return
-        if self._region_mode:
-            # 新建框选拖拽；若处于编辑态先退出
-            if self._edit_rect is not None:
-                self._finish_edit(emit=True)
-            self._origin = QtCore.QPoint(pos)
-            self._ensure_rubber()
-            self._rubber.setGeometry(QtCore.QRect(self._origin, QtCore.QSize()))
-            self._rubber.show()
-            event.accept()
-            return
-        if self._edit_rect is not None:
-            # 非新建模式下点击框外：结束调整
-            self._finish_edit(emit=True)
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        pos = event.position().toPoint()
-        if self._adjust is not None:
-            self._apply_adjust(pos)
-            event.accept()
-            return
-        if (
-            self._region_mode
-            and self._origin is not None
-            and self._rubber is not None
-            and self._rubber.isVisible()
-        ):
-            self._rubber.setGeometry(
-                QtCore.QRect(self._origin, pos).normalized()
-            )
-            event.accept()
-            return
-        if self._edit_rect is not None:
-            self._update_cursor(self._hit_zone(pos))
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
-        if self._adjust is not None:
-            rect = self._rubber.geometry() if self._rubber is not None else None
-            press_rect = self._press_rect
-            self._adjust = None
-            self._press_pos = None
-            self._press_rect = None
-            self._update_cursor(self._hit_zone(event.position().toPoint()))
-            if rect is not None and press_rect is not None and rect != press_rect:
-                tl = self._map_to_source(rect.topLeft())
-                br = self._map_to_source(rect.bottomRight())
-                self._edit_rect = QtCore.QRect(tl, br).normalized()
-                self.region_geometry_changed.emit(QtCore.QRect(self._edit_rect))
-            event.accept()
-            return
-        if (
-            self._region_mode
-            and self._origin is not None
-            and self._rubber is not None
-            and self._rubber.isVisible()
-        ):
-            self._rubber.hide()
-            rect = self._rubber.geometry()
-            self._origin = None
-            # 过滤误触：按控件坐标判断拖动距离（与用户感知一致，
-            # 源坐标会随背景分辨率放大，不适合作为阈值）。
-            # QRect 宽高含端点：移动 2px 的橡皮带宽为 3，阈值取 4
-            if rect.width() < 4 or rect.height() < 4:
-                return
-            tl = self._map_to_source(rect.topLeft())
-            br = self._map_to_source(rect.bottomRight())
-            source_rect = QtCore.QRect(tl, br).normalized()
-            if source_rect.width() >= 4 and source_rect.height() >= 4:
-                self.region_selected.emit(source_rect)
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def setPixmap(self, pixmap: QtGui.QPixmap | None) -> None:  # type: ignore[override]
-        self._source = pixmap
-        self._rescale()
-
-    def pixmap(self) -> QtGui.QPixmap | None:  # type: ignore[override]
-        return self._source
-
-    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._rescale()
-
-    def _rescale(self) -> None:
-        if self._source is None or self._source.isNull():
-            return
-        self._disp = self._source.scaled(
-            self.size(),
-            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-            QtCore.Qt.TransformationMode.SmoothTransformation,
-        )
-        pm = self._disp
-        if self._rects:
-            pm = self._draw_rect_overlays(pm)
-        super().setPixmap(pm)
-        # 编辑中的调整框跟随新的显示几何重新定位（预览重渲染/窗口缩放后）
-        if (
-            self._edit_rect is not None
-            and self._origin is None
-            and self._adjust is None
-            and self._rubber is not None
-        ):
-            self._rubber.setGeometry(self._rect_to_widget(self._edit_rect))
-            self._rubber.show()
-
-    def _draw_rect_overlays(self, pm: QtGui.QPixmap) -> QtGui.QPixmap:
-        """把高亮矩形画到缩放后的位图上（虚线框 + 浅色填充）。
-
-        位图内部没有留白偏移，源坐标按原始像素宽高等比缩放即可；
-        先对 painter 做 scale，再直接用源坐标绘制，兼容 DPR ≠ 1。
-        """
-        if self._source is None or self._source.isNull():
-            return pm
-        k = pm.width() / max(1, self._source.width())
-        painter = QtGui.QPainter(pm)
-        pen = QtGui.QPen(
-            QtGui.QColor("#e5484d"), max(1, round(2 / k)), QtCore.Qt.PenStyle.DashLine
-        )
-        painter.setPen(pen)
-        painter.setBrush(QtGui.QColor(229, 72, 77, 28))
-        painter.scale(k, k)
-        for r in self._rects:
-            painter.drawRect(r)
-        painter.end()
-        return pm
 
 
 def _hint_label(parent: QtWidgets.QWidget, text: str) -> QtWidgets.QLabel:
@@ -1086,9 +64,9 @@ class Ui_Form(object):
         Form.setObjectName("Form")
         Form.resize(1040, 680)
         Form.setMinimumSize(QtCore.QSize(960, 640))
-        icon = QtGui.QIcon()
-        icon.addPixmap(QtGui.QPixmap(resource_path("ui", "3d.ico")), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
-        Form.setWindowIcon(icon)
+        # 直接按路径构造 QIcon：ICO 内含 16~256 多档位图，Qt 会按屏幕
+        # DPR 挑选最合适的一档（addPixmap 只喂一张 256，Retina 上会发虚）
+        Form.setWindowIcon(QtGui.QIcon(resource_path("ui", "3d.ico")))
         Form.setWindowOpacity(0.98)
 
         central = QtWidgets.QWidget(Form)
@@ -1297,51 +275,45 @@ class Ui_Form(object):
             _hint_label(panel, "导入为待处理文本，保留文档中的高亮 / 角色标记")
         )
 
-        # (2) 文档底图 / (3) 背景图片 / (4) 字体：标签 + 路径框 + 选择按钮 + 一句说明
+        # (2) 背景 / 底图（图片、多页图片、PDF·Word 文档、内置素材、空白纸张统一入口）
+        #     (3) 字体：标签 + 路径框 + 选择按钮 + 一句说明
         grid_file = QtWidgets.QGridLayout()
         grid_file.setColumnStretch(1, 1)
         grid_file.setHorizontalSpacing(6)
         grid_file.setVerticalSpacing(4)
-        # 文档底图：PDF / Word 打印预览作为多页背景
-        self.label_doc = QtWidgets.QLabel(panel)
-        grid_file.addWidget(self.label_doc, 0, 0)
+        # 背景 / 底图：一个按钮打开「背景与底图」二级窗口，按文件类型自动分流
+        self.label_bg = QtWidgets.QLabel(panel)
+        self.label_bg.setObjectName("label_bg")
+        grid_file.addWidget(self.label_bg, 0, 0)
+        self.lineEdit_2 = QtWidgets.QLineEdit(panel)
+        self.lineEdit_2.setObjectName("lineEdit_2")
+        self.lineEdit_2.setPlaceholderText("点右侧按钮选择背景，或粘贴图片路径")
+        grid_file.addWidget(self.lineEdit_2, 0, 1)
+        self.pushButton_2 = QtWidgets.QPushButton(panel)
+        self.pushButton_2.setObjectName("pushButton_2")
+        grid_file.addWidget(self.pushButton_2, 0, 2)
+        grid_file.addWidget(
+            _hint_label(panel, "图片 / 多页图片 / PDF·Word 文档 / 内置素材 / 空白纸张"),
+            1, 1, 1, 2,
+        )
+        # 当前背景摘要（只读）：文件名 · 尺寸 / 页数，由主窗口维护
         self.lineEdit_14 = QtWidgets.QLineEdit(panel)
         self.lineEdit_14.setObjectName("lineEdit_14")
         self.lineEdit_14.setReadOnly(True)
-        self.lineEdit_14.setPlaceholderText("可选：导入 PDF / Word 作为打印底图")
-        grid_file.addWidget(self.lineEdit_14, 0, 1)
-        self.pushButton_8 = QtWidgets.QPushButton(panel)
-        self.pushButton_8.setObjectName("pushButton_8")
-        grid_file.addWidget(self.pushButton_8, 0, 2)
-        grid_file.addWidget(
-            _hint_label(panel, "逐页作为背景打印底图，可选「识别高亮填空」或「纯底图」"),
-            1, 1, 1, 2,
-        )
-        # 背景图片
-        self.label_bg = QtWidgets.QLabel(panel)
-        grid_file.addWidget(self.label_bg, 2, 0)
-        self.lineEdit_2 = QtWidgets.QLineEdit(panel)
-        self.lineEdit_2.setObjectName("lineEdit_2")
-        grid_file.addWidget(self.lineEdit_2, 2, 1)
-        self.pushButton_2 = QtWidgets.QPushButton(panel)
-        self.pushButton_2.setObjectName("pushButton_2")
-        grid_file.addWidget(self.pushButton_2, 2, 2)
-        grid_file.addWidget(
-            _hint_label(panel, "手写所依托的背景图片（png/jpg/webp/bmp）"),
-            3, 1, 1, 2,
-        )
+        self.lineEdit_14.setPlaceholderText("当前背景：未选择")
+        grid_file.addWidget(self.lineEdit_14, 2, 1, 1, 2)
         # 字体
         self.label_font = QtWidgets.QLabel(panel)
-        grid_file.addWidget(self.label_font, 4, 0)
+        grid_file.addWidget(self.label_font, 3, 0)
         self.lineEdit = QtWidgets.QLineEdit(panel)
         self.lineEdit.setObjectName("lineEdit")
-        grid_file.addWidget(self.lineEdit, 4, 1)
+        grid_file.addWidget(self.lineEdit, 3, 1)
         self.pushButton = QtWidgets.QPushButton(panel)
         self.pushButton.setObjectName("pushButton")
-        grid_file.addWidget(self.pushButton, 4, 2)
+        grid_file.addWidget(self.pushButton, 3, 2)
         grid_file.addWidget(
             _hint_label(panel, "手写字体文件（.ttf/.ttc/.otf），留空则使用系统字体"),
-            5, 1, 1, 2,
+            4, 1, 1, 2,
         )
         body_import.addLayout(grid_file)
 
@@ -1360,74 +332,12 @@ class Ui_Form(object):
         row_color.addStretch(1)
         body_sim.addLayout(row_color)
 
-        # 排版参数
-        self.group_layout = QtWidgets.QGroupBox(panel)
-        gl = QtWidgets.QGridLayout(self.group_layout)
-        self.label_head_val = QtWidgets.QLabel(self.group_layout)
-        self.label_head_val.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        gl.addWidget(self.label_head_val, 0, 1)
-        self.label_head_sigma = QtWidgets.QLabel(self.group_layout)
-        self.label_head_sigma.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        gl.addWidget(self.label_head_sigma, 0, 3)
-        self.label_word_spacing = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_word_spacing, 1, 0)
-        self.lineEdit_7 = QtWidgets.QLineEdit(self.group_layout)
-        self.lineEdit_7.setObjectName("lineEdit_7")
-        self.lineEdit_7.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        gl.addWidget(self.lineEdit_7, 1, 1)
-        self.label_sigma_1 = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_sigma_1, 1, 2)
-        self.spinBox = NoWheelSpinBox(self.group_layout)
-        self.spinBox.setObjectName("spinBox")
-        gl.addWidget(self.spinBox, 1, 3)
-        self.label_line_spacing = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_line_spacing, 2, 0)
-        self.lineEdit_8 = QtWidgets.QLineEdit(self.group_layout)
-        self.lineEdit_8.setObjectName("lineEdit_8")
-        self.lineEdit_8.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        gl.addWidget(self.lineEdit_8, 2, 1)
-        self.label_sigma_2 = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_sigma_2, 2, 2)
-        self.spinBox_2 = NoWheelSpinBox(self.group_layout)
-        self.spinBox_2.setObjectName("spinBox_2")
-        gl.addWidget(self.spinBox_2, 2, 3)
-        self.label_font_size = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_font_size, 3, 0)
-        self.lineEdit_9 = QtWidgets.QLineEdit(self.group_layout)
-        self.lineEdit_9.setObjectName("lineEdit_9")
-        self.lineEdit_9.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        gl.addWidget(self.lineEdit_9, 3, 1)
-        self.label_sigma_3 = QtWidgets.QLabel(self.group_layout)
-        gl.addWidget(self.label_sigma_3, 3, 2)
-        self.spinBox_3 = NoWheelSpinBox(self.group_layout)
-        self.spinBox_3.setObjectName("spinBox_3")
-        gl.addWidget(self.spinBox_3, 3, 3)
-        gl.setColumnStretch(1, 1)
+        # 排版参数（行定义见 params.LAYOUT_ROWS：值 + 扰动 σ 成对）
+        self.group_layout = build_layout_group(self, panel)
         body_sim.addWidget(self.group_layout)
 
-        # 笔画扰动
-        self.group_perturb = QtWidgets.QGroupBox(panel)
-        gp = QtWidgets.QGridLayout(self.group_perturb)
-        self.label_perturb_x = QtWidgets.QLabel(self.group_perturb)
-        gp.addWidget(self.label_perturb_x, 0, 0)
-        self.spinBox_5 = NoWheelSpinBox(self.group_perturb)
-        self.spinBox_5.setObjectName("spinBox_5")
-        self.spinBox_5.setProperty("value", 4)
-        gp.addWidget(self.spinBox_5, 0, 1)
-        self.label_perturb_y = QtWidgets.QLabel(self.group_perturb)
-        gp.addWidget(self.label_perturb_y, 1, 0)
-        self.spinBox_4 = NoWheelSpinBox(self.group_perturb)
-        self.spinBox_4.setObjectName("spinBox_4")
-        self.spinBox_4.setProperty("value", 4)
-        gp.addWidget(self.spinBox_4, 1, 1)
-        self.label_perturb_theta = QtWidgets.QLabel(self.group_perturb)
-        gp.addWidget(self.label_perturb_theta, 2, 0)
-        self.doubleSpinBox_6 = NoWheelDoubleSpinBox(self.group_perturb)
-        self.doubleSpinBox_6.setObjectName("doubleSpinBox_6")
-        self.doubleSpinBox_6.setSingleStep(0.01)
-        self.doubleSpinBox_6.setProperty("value", 0.05)
-        gp.addWidget(self.doubleSpinBox_6, 2, 1)
-        gp.setColumnStretch(1, 1)
+        # 笔画扰动（行定义见 params.PERTURB_ROWS）
+        self.group_perturb = build_perturb_group(self, panel)
         body_sim.addWidget(self.group_perturb)
 
         # 写错字：错字率（0~30%）+ 重写方式 + 涂改方式
@@ -1478,9 +388,8 @@ class Ui_Form(object):
         self.label_margin_center = QtWidgets.QLabel(self.group_margin)
         self.label_margin_center.setObjectName("label_margin_center")
         self.label_margin_center.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.label_margin_center.setStyleSheet(
-            "color: #4ca6a6; font-weight: bold; border: none; background: transparent;"
-        )
+        # 用动态属性交给 QSS（原先内联 #4ca6a6 会压过主题，深色下也不跟随）
+        self.label_margin_center.setProperty("accent", True)
         gm.addWidget(self.lineEdit_3, 0, 1)
         gm.addWidget(self.lineEdit_5, 1, 0)
         gm.addWidget(self.label_margin_center, 1, 1)
@@ -1603,13 +512,11 @@ class Ui_Form(object):
         ))
         self.label_font.setText(_translate("Form", "字体"))
         self.pushButton.setText(_translate("Form", "选择"))
-        self.label_bg.setText(_translate("Form", "背景"))
-        self.pushButton_2.setText(_translate("Form", "选择"))
-        self.label_doc.setText(_translate("Form", "文档底图"))
-        self.pushButton_8.setText(_translate("Form", "导入"))
-        self.pushButton_8.setToolTip(
-            "把 PDF / Word 文档的打印预览逐页作为背景（替换当前背景图片），"
-            "然后在预览上框选需要手写填写的位置"
+        self.label_bg.setText(_translate("Form", "背景 / 底图"))
+        self.pushButton_2.setText(_translate("Form", "选择背景…"))
+        self.pushButton_2.setToolTip(
+            "打开「背景与底图」窗口：可以选图片、多页图片、PDF / Word 文档底图、\n"
+            "内置素材，或自定义空白纸张（尺寸 / 底色 / 横线方格纹路）"
         )
         self.label_color.setText(_translate("Form", "文字颜色"))
         self.lineEdit_10.setText("#000000")
@@ -1627,6 +534,8 @@ class Ui_Form(object):
         self.lineEdit_8.setPlaceholderText("48")
         self.label_sigma_2.setText("σ")
         self.label_font_size.setText(_translate("Form", "字体大小"))
+        self.checkBox_fixed_advance.setText(_translate("Form", "等距落格"))
+        self.label_fixed_advance.setText(_translate("Form", "步进"))
         self.lineEdit_9.setPlaceholderText("36")
         self.label_sigma_3.setText("σ")
         self.group_perturb.setTitle(_translate("Form", "笔画扰动"))

@@ -1,0 +1,411 @@
+"""主题层：语义色 token + QSS 模板 + 调色板 + 主题偏好持久化。
+
+设计目标（替代原先两份各 236 行的 ``_LIGHT_QSS`` / ``_DARK_QSS``）：
+
+- **单一来源**：颜色只在 ``TOKENS`` 里定义一次，QSS 模板（``base.qss.tmpl``）
+  与 ``QPalette`` 都从同一份 token 取值，改一处两侧同步。
+- **结构只写一遍**：两套主题的结构差异只有 5 行（深色箭头、一条 pressed 规则、
+  两处文字色），统一成一份模板 + 占位符，不再整块复制。
+- **基础色交给 QPalette**：页面底色、正文/输入框文字色由调色板下发，
+  QSS 只保留圆角、边框、局部配色与控件状态；``QMenu`` / ``QToolTip`` /
+  ``QFileDialog`` 这类原生控件因此也能跟随主题，不必逐条补 QSS。
+- **可校验**：``TOKENS`` 两主题键集合必须一致、模板引用的 token 必须存在，
+  由 ``tests/test_theme_tokens.py`` 守着，避免"只改了一边"。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Mapping
+from functools import lru_cache
+from pathlib import Path
+from string import Template
+
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+from ...core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
+from ..resources import resource_path
+
+# ----------------------------------------------------------------------
+# QSettings 键：与 updater.py 共用同一组织/应用名，界面偏好集中存放
+# ----------------------------------------------------------------------
+_KEY_THEME_PREFERENCE = "theme/preference"
+_KEY_PANEL_COLLAPSE = "panel/collapse"
+
+# 六组的固定顺序与 QSettings 中的键（JSON，true = 折叠）
+PANEL_GROUPS: tuple[str, ...] = ("text", "regions", "roles", "import", "sim", "preset")
+
+# 主题三态：auto（跟随系统）/ light / dark
+THEME_PREFERENCES: tuple[str, ...] = ("auto", "light", "dark")
+_THEME_LABELS = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}
+
+# ----------------------------------------------------------------------
+# 界面字体栈：把平台已有的字体放在最前，避免 Qt 为缺失字体做别名回退
+# ——「楷体」是 Windows 字体名，macOS 上对应 Kaiti SC / STKaiti；
+# 若把缺失的「楷体」放首位，macOS 会落到宋体（笔画细、与设计不符），
+# 且启动时多花 ~100ms 建立字体别名表。栈里只列各平台自带的字体。
+# ----------------------------------------------------------------------
+if sys.platform == "darwin":
+    _FONT_STACK = '"Kaiti SC", "STKaiti", "PingFang SC"'
+elif sys.platform == "win32":
+    _FONT_STACK = '"楷体", "Microsoft YaHei"'
+else:
+    _FONT_STACK = '"Noto Sans CJK SC", "WenQuanYi Micro Hei", "楷体", "PingFang SC"'
+
+# ----------------------------------------------------------------------
+# 语义色 token：两套主题必须键集合完全一致（见 test_theme_tokens）
+# ----------------------------------------------------------------------
+TOKENS: dict[str, dict[str, str]] = {
+    "light": {
+        "bg": "#f4f7f4",
+        "text": "#2b3430",
+        "text_muted": "#6b7a70",
+        "field_bg": "#ffffff",
+        "field_fg": "#2b3430",
+        "border": "#c9d6cd",
+        "border_soft": "#d3ded6",
+        "separator": "#d3ded6",
+        "accent": "#9ddc80",
+        "accent_border": "#79c267",
+        "sel_fg": "#2b3430",
+        "btn_bg": "#dcf7e6",
+        "btn_border": "#b7e4c9",
+        "btn_hover": "#c9f0d8",
+        "btn_pressed": "#b2e5c4",
+        "btn_checked": "#b2e5c4",
+        "checked_fg": "#2b3430",
+        "primary_bg": "#9ddc80",
+        "primary_border": "#7fc465",
+        "primary_hover": "#8ed271",
+        "primary_pressed": "#8ed271",
+        "primary_fg": "#2b3430",
+        "collapsible_bg": "#eef5f0",
+        "collapsible_border": "#d3ded6",
+        "collapsible_fg": "#2b3430",
+        "group_title_fg": "#2b3430",
+        "link": "#2e7d32",
+        "link_hover": "#1b5e20",
+        "preview_bg": "#c8d0ca",
+        "scrollbar_handle": "#c3cec6",
+        "progress_bg": "#e6eee8",
+        "progress_fill": "#9ddc80",
+        "slider_fill": "#9ddc80",
+        "slider_handle": "#7fc465",
+        "overlay": "#e5484d",
+        "accent_text": "#4ca6a6",
+        "arrow_down": resource_path("ui", "arrow_down.svg").replace("\\", "/"),
+        "font_stack": _FONT_STACK,
+    },
+    "dark": {
+        "bg": "#181c19",
+        "text": "#dce5df",
+        "text_muted": "#8e9e95",
+        "field_bg": "#232b26",
+        "field_fg": "#e8f0eb",
+        "border": "#38453d",
+        "border_soft": "#303d34",
+        "separator": "#38453d",
+        "accent": "#3d6e35",
+        "accent_border": "#5ea84d",
+        "sel_fg": "#ffffff",
+        "btn_bg": "#26382c",
+        "btn_border": "#3a5441",
+        "btn_hover": "#324739",
+        "btn_pressed": "#1c2b21",
+        "btn_checked": "#36543e",
+        "checked_fg": "#ffffff",
+        "primary_bg": "#3f7e34",
+        "primary_border": "#4f9c42",
+        "primary_hover": "#4a913d",
+        "primary_pressed": "#33662a",
+        "primary_fg": "#ffffff",
+        "collapsible_bg": "#202923",
+        "collapsible_border": "#35443a",
+        "collapsible_fg": "#8ed271",
+        "group_title_fg": "#8ed271",
+        "link": "#8ed271",
+        "link_hover": "#a7e08f",
+        "preview_bg": "#242c27",
+        "scrollbar_handle": "#38453d",
+        "progress_bg": "#1e2621",
+        "progress_fill": "#3f7e34",
+        "slider_fill": "#468a3b",
+        "slider_handle": "#5ea84d",
+        "overlay": "#e5484d",
+        "accent_text": "#4ca6a6",
+        "arrow_down": resource_path("ui", "arrow_down_dark.svg").replace("\\", "/"),
+        "font_stack": _FONT_STACK,
+    },
+}
+
+
+def theme_key(dark: bool) -> str:
+    """bool → TOKENS 的键名。"""
+    return "dark" if dark else "light"
+
+
+def token(name: str, dark: bool | None = None) -> str:
+    """按主题取单个 token（未指定主题时按当前生效主题）。"""
+    if dark is None:
+        dark = effective_dark()
+    return TOKENS[theme_key(dark)][name]
+
+
+# ----------------------------------------------------------------------
+# QSS 模板
+# ----------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def template_text() -> str:
+    """读取 QSS 模板文本（打包后从 _MEIPASS 的包目录读取）。"""
+    try:
+        from importlib import resources
+
+        return resources.files(__package__).joinpath("base.qss.tmpl").read_text("utf-8")
+    except (FileNotFoundError, ModuleNotFoundError):  # pragma: no cover - 兜底
+        return Path(__file__).with_name("base.qss.tmpl").read_text("utf-8")
+
+
+@lru_cache(maxsize=2)
+def build_qss(dark: bool) -> str:
+    """按主题生成 QSS（同一主题的结果被缓存，字符串比较可用于断言）。"""
+    return Template(template_text()).safe_substitute(TOKENS[theme_key(dark)])
+
+
+def template_tokens() -> set[str]:
+    """模板里引用的全部 token 名（供测试校验完整性）。"""
+    import re
+
+    return set(re.findall(r"\$\{(\w+)\}", template_text()))
+
+
+# ----------------------------------------------------------------------
+# 调色板：基础色（页面底、正文、输入框、选中、提示）
+# ----------------------------------------------------------------------
+def build_palette(dark: bool) -> QtGui.QPalette:
+    """构造与 token 一致的 QPalette，供 QSS 未覆盖的原生控件使用。"""
+    t = TOKENS[theme_key(dark)]
+    role = QtGui.QPalette.ColorRole
+    pal = QtGui.QPalette()
+    for name, value in (
+        (role.Window, t["bg"]),
+        (role.WindowText, t["text"]),
+        (role.Base, t["field_bg"]),
+        (role.AlternateBase, t["bg"]),
+        (role.Text, t["field_fg"]),
+        (role.Button, t["btn_bg"]),
+        (role.ButtonText, t["text"]),
+        (role.BrightText, t["sel_fg"]),
+        (role.Highlight, t["accent"]),
+        (role.HighlightedText, t["sel_fg"]),
+        (role.ToolTipBase, t["field_bg"]),
+        (role.ToolTipText, t["field_fg"]),
+        (role.PlaceholderText, t["text_muted"]),
+        (role.Link, t["link"]),
+        (role.LinkVisited, t["link_hover"]),
+        (role.Mid, t["border"]),
+        (role.Midlight, t["border_soft"]),
+        (role.Dark, t["scrollbar_handle"]),
+        (role.Light, t["field_bg"]),
+    ):
+        pal.setColor(name, QtGui.QColor(value))
+    return pal
+
+
+def repolish(widget: QtWidgets.QWidget) -> None:
+    """动态属性（hint / primary / collapsible）改变后重新应用 QSS。
+
+    属性选择器只在样式重算时生效，运行时 ``setProperty`` 后必须
+    unpolish → polish，否则样式不会刷新。
+    """
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+def set_dynamic_property(widget: QtWidgets.QWidget, name: str, value: object) -> None:
+    """设置动态属性并按需 repolish（值未变化时跳过）。"""
+    if widget.property(name) == value:
+        return
+    widget.setProperty(name, value)
+    repolish(widget)
+
+
+# ----------------------------------------------------------------------
+# 系统深色判定
+# ----------------------------------------------------------------------
+def is_dark_mode() -> bool:
+    """判断系统环境是否深色（只看系统，不看用户偏好）。
+
+    回退路径使用 ``QStyle.standardPalette()`` 而不是 ``QApplication.palette()``：
+    后者会被 ``apply_theme`` 写入的主题调色板覆盖，导致"自己判定自己"。
+    """
+    try:
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            scheme = app.styleHints().colorScheme()
+            if scheme == QtCore.Qt.ColorScheme.Dark:
+                return True
+            if scheme == QtCore.Qt.ColorScheme.Light:
+                return False
+            window_color = app.style().standardPalette().color(
+                QtGui.QPalette.ColorRole.Window
+            )
+            return window_color.lightness() < 128
+    except Exception:  # noqa: BLE001 - 环境探测失败不应影响启动
+        pass
+    return False
+
+
+# ----------------------------------------------------------------------
+# 界面偏好：主题三态 + 右栏折叠状态（QSettings 持久化）
+# ----------------------------------------------------------------------
+def _panel_settings() -> QtCore.QSettings:
+    """构造界面偏好的 QSettings。
+
+    组织名 / 应用名沿用 updater.py 的 ``_SETTINGS_ORGANIZATION`` /
+    ``_SETTINGS_APPLICATION``，与更新检查共用同一配置位置。
+    测试可 monkeypatch 本函数，把配置写到临时 INI 文件。
+    """
+    return QtCore.QSettings(_SETTINGS_ORGANIZATION, _SETTINGS_APPLICATION)
+
+
+def get_theme_preference() -> str:
+    """读取主题偏好："auto"（跟随系统）/ "light" / "dark"；非法值退回 auto。"""
+    try:
+        raw = _panel_settings().value(_KEY_THEME_PREFERENCE, "auto")
+    except Exception:  # noqa: BLE001 - 配置后端异常不应阻塞界面
+        return "auto"
+    pref = str(raw or "auto").strip().lower()
+    return pref if pref in THEME_PREFERENCES else "auto"
+
+
+def set_theme_preference(pref: str) -> str:
+    """写入主题偏好并返回规范化后的值（非法值按 auto 处理）。"""
+    normalized = str(pref or "").strip().lower()
+    if normalized not in THEME_PREFERENCES:
+        normalized = "auto"
+    try:
+        settings = _panel_settings()
+        settings.setValue(_KEY_THEME_PREFERENCE, normalized)
+        settings.sync()
+    except Exception:  # noqa: BLE001
+        pass
+    return normalized
+
+
+def cycle_theme_preference() -> str:
+    """按 跟随系统 → 浅色 → 深色 → 跟随系统 循环并持久化，返回新偏好。"""
+    idx = THEME_PREFERENCES.index(get_theme_preference())
+    return set_theme_preference(THEME_PREFERENCES[(idx + 1) % len(THEME_PREFERENCES)])
+
+
+def theme_preference_label(pref: str | None = None) -> str:
+    """主题偏好的中文文案（跟随系统 / 浅色 / 深色）。"""
+    key = pref if pref in _THEME_LABELS else get_theme_preference()
+    return _THEME_LABELS[key]
+
+
+def effective_dark() -> bool:
+    """当前实际生效的深色与否：手动偏好优先，auto 时跟随系统。"""
+    pref = get_theme_preference()
+    if pref == "dark":
+        return True
+    if pref == "light":
+        return False
+    return is_dark_mode()
+
+
+def load_panel_collapse_state() -> dict[str, bool]:
+    """读取六组折叠状态；无记录或内容异常时返回空字典（调用方取默认值）。"""
+    try:
+        raw = _panel_settings().value(_KEY_PANEL_COLLAPSE, "")
+    except Exception:  # noqa: BLE001
+        return {}
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "ignore")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    state: dict[str, bool] = {}
+    for key in PANEL_GROUPS:
+        value = data.get(key)
+        if isinstance(value, bool):
+            state[key] = value
+        elif isinstance(value, (int, float)):
+            state[key] = bool(value)
+    return state
+
+
+def save_panel_collapse_state(state: Mapping[str, bool]) -> None:
+    """把六组折叠状态写入 QSettings（JSON；缺省组按展开处理）。"""
+    payload = json.dumps(
+        {key: bool(state.get(key, False)) for key in PANEL_GROUPS},
+        ensure_ascii=False,
+    )
+    try:
+        settings = _panel_settings()
+        settings.setValue(_KEY_PANEL_COLLAPSE, payload)
+        settings.sync()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def get_theme_qss(dark: bool | None = None) -> str:
+    """获取指定或当前生效模式（含手动偏好）的主题 QSS。"""
+    if dark is None:
+        dark = effective_dark()
+    return build_qss(bool(dark))
+
+
+# 兼容旧调用点与测试：模块级常量即两种主题的成品 QSS
+_LIGHT_QSS = build_qss(False)
+_DARK_QSS = build_qss(True)
+
+
+def apply_theme(
+    app_or_widget: QtWidgets.QWidget | QtWidgets.QApplication | None = None,
+    dark: bool | None = None,
+) -> None:
+    """应用深色或浅色主题（调色板 + QSS）；未指定时优先用户偏好，其次系统。"""
+    if dark is None:
+        dark = effective_dark()
+    dark = bool(dark)
+    qss = build_qss(dark)
+    app = QtWidgets.QApplication.instance()
+    if app is not None:
+        app.setPalette(build_palette(dark))
+        app.setStyleSheet(qss)
+    if app_or_widget is not None and app_or_widget is not app:
+        app_or_widget.setStyleSheet(qss)
+
+
+__all__ = [
+    "PANEL_GROUPS",
+    "THEME_PREFERENCES",
+    "TOKENS",
+    "apply_theme",
+    "build_palette",
+    "build_qss",
+    "cycle_theme_preference",
+    "effective_dark",
+    "get_theme_preference",
+    "get_theme_qss",
+    "is_dark_mode",
+    "load_panel_collapse_state",
+    "repolish",
+    "save_panel_collapse_state",
+    "set_dynamic_property",
+    "set_theme_preference",
+    "template_text",
+    "template_tokens",
+    "theme_key",
+    "theme_preference_label",
+    "token",
+]

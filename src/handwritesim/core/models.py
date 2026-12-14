@@ -119,6 +119,9 @@ class TextRegion:
     font_size: int = 0           # 区域字号；0 = 跟随主设置
     page: int = 1                # 所在页（1 基）；1 = 第一页
     align: str = "left"          # 对齐方式："left" | "center" | "right"
+    # 垂直对齐："top"（贴框顶，默认）| "bottom"（贴框底——横线区域用，
+    # 让文字压在用户画的那条书写基线上，而不是浮在色带顶部）
+    valign: str = "top"
     indent_em: float = 0.0       # 首行缩进（字符数 em；0 = 无）
     paragraphs: list[Paragraph] | None = None  # 区域内各段落排版信息（各段独立对齐与缩进）
 
@@ -213,11 +216,21 @@ class HandwritingParams:
     # ---- 排版 ----
     font_size: int = 36          # 字体大小
     word_spacing: int = 5        # 字间距
+    # 等距落格：>0 时每个字固定推进这么多像素（忽略各字实际宽度）。
+    # 方格纸「校准排版」用它保证每字正好落在一格，0 = 关闭（按字宽 + 字距推进）
+    fixed_advance: int = 0
     line_spacing: int = 48       # 行间距（不含字高）
     left_margin: int = 30
     right_margin: int = 30
     top_margin: int = 30
     bottom_margin: int = 30
+    # 底图的渲染 DPI（文档底图按 200 DPI 栅格化）：位图 PDF 导出时用它算页面物理尺寸，
+    # 否则 200 DPI 的像素按 300 DPI 嵌入，页面会缩成 2/3（A4 变 A5）。0 = 未知
+    background_dpi: float = 0
+    # 逐页上边距覆盖（索引 = 页序号，0 基）：多页模板的首页常带页眉，
+    # 格线起点比后面几页低一两行，只用一个全局上边距会让首页文字压到页眉上。
+    # 由「方格识别 → 校准排版」按页写入；None / 越界时用 top_margin。不进预设。
+    page_top_margins: list[int] | None = None
 
     # ---- 随机扰动 ----
     word_spacing_sigma: int = 2      # 字间距随机扰动
@@ -455,6 +468,7 @@ class HandwritingParams:
         "font_size", "word_spacing", "line_spacing",
         "left_margin", "right_margin", "top_margin", "bottom_margin",
         "word_spacing_sigma", "line_spacing_sigma", "font_size_sigma",
+        "fixed_advance",
         "perturb_x_sigma", "perturb_y_sigma", "perturb_theta_sigma",
         "end_chars", "start_chars",
         "miswrite_rate", "miswrite_rewrite_mode", "miswrite_strikeout_style",

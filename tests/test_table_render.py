@@ -371,10 +371,11 @@ def test_table_highlight_box_is_not_erased_as_whole() -> None:
     assert in_table == [inside], "完整落在表格外包围内的框应分流为表内"
     assert normal == [outside], "越出表格的框应留在表外"
 
-    erase_highlight_boxes(arr, normal)
+    # 生产调用会把「全部高亮框」作为残留清理范围传入（表内框也参与清理）
+    erase_highlight_boxes(arr, normal, scope_boxes=[inside, outside])
 
     assert (arr[120, 95] == 0).all(), "表内表格线必须保留（整框擦白会抹掉它）"
-    assert (arr[110, 45] == 255).all(), "表内高亮像素仍被整页残留过滤清除（与 Rust 一致）"
+    assert (arr[110, 45] == 255).all(), "表内高亮像素按 scope 清理（与 Rust 一致）"
     assert (arr[120, 255] == 255).all(), "表外框整框擦白：框内黑线被抹掉"
 
 

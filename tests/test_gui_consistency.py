@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 from PyQt6.QtCore import QSettings
 from PyQt6.QtGui import QTextCursor
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton
 
 from handwritesim.gui.main_window import MainWindow
 
@@ -41,11 +41,11 @@ def panel_settings(tmp_path: Path, monkeypatch) -> Path:
     右栏折叠状态与主题偏好都写 QSettings（组织/应用名与 updater.py 一致），
     测试必须隔离到临时文件：既不污染开发者真实注册表，默认折叠态也可预期。
     """
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
 
     ini = tmp_path / "panel-settings.ini"
     monkeypatch.setattr(
-        ui_module,
+        theme_module,
         "_panel_settings",
         lambda: QSettings(str(ini), QSettings.Format.IniFormat),
     )
@@ -780,14 +780,17 @@ def test_section_header_counts_track_regions_and_roles(panel_window: MainWindow)
 def test_import_group_controls_reachable_and_connected(
     panel_window: MainWindow, monkeypatch
 ) -> None:
-    """④ 导入素材四项控件可达（默认展开）且信号已连到既有导入逻辑。"""
+    """④ 导入素材三项控件可达（默认展开）且信号已连到既有导入逻辑。
+
+    「背景图片」与「文档底图」两个入口已合并为单个「选择背景…」按钮，
+    点开的是「背景与底图」二级窗口（图片 / 多页 / 文档 / 内置素材 / 空白纸张）。
+    """
     ui = panel_window._ui
     body = ui.sections["import"].body
     for control in (
-        ui.lineEdit_14,   # 文档底图路径
-        ui.pushButton_8,  # 导入打印底图
-        ui.lineEdit_2,    # 背景图片路径
-        ui.pushButton_2,  # 选择背景
+        ui.lineEdit_14,   # 当前背景摘要（文件名 · 尺寸 / 页数）
+        ui.lineEdit_2,    # 背景路径
+        ui.pushButton_2,  # 选择背景…
         ui.lineEdit,      # 字体路径
         ui.pushButton,    # 选择字体
         ui.btn_import_docx,
@@ -797,8 +800,25 @@ def test_import_group_controls_reachable_and_connected(
     # 「导入 docx」已从 ① 对齐按钮行移入 ④，属性名保持不变
     assert not ui.sections["text"].body.isAncestorOf(ui.btn_import_docx)
     assert ui.btn_import_docx.text() == "导入 Word 正文文本 (.docx)"
+    assert ui.pushButton_2.text() == "选择背景…"
 
-    # 四个入口均触发既有文件选择 / 导入逻辑
+    # 背景入口打开二级窗口（不再是裸文件对话框）
+    opened: list[object] = []
+    rejected = QDialog.DialogCode.Rejected
+
+    class _DummyBackgroundDialog:
+        def __init__(self, parent=None, **kwargs) -> None:
+            self.kwargs = kwargs
+            opened.append(self)
+
+        def exec(self) -> int:
+            return int(rejected)
+
+    monkeypatch.setattr(
+        "handwritesim.gui.main_window.BackgroundDialog", _DummyBackgroundDialog
+    )
+
+    # 其余入口仍触发既有文件选择逻辑
     titles: list[str] = []
 
     def fake_get_open(*args, **kwargs):
@@ -806,9 +826,12 @@ def test_import_group_controls_reachable_and_connected(
         return ("", "")
 
     monkeypatch.setattr(QFileDialog, "getOpenFileName", fake_get_open)
-    for control in (ui.btn_import_docx, ui.pushButton_8, ui.pushButton_2, ui.pushButton):
+    for control in (ui.btn_import_docx, ui.pushButton):
         control.click()
-    assert titles == ["导入 docx", "导入 PDF / Word 文档", "选择背景", "选择字体"]
+    ui.pushButton_2.click()
+    assert titles == ["导入 docx", "选择字体"]
+    assert len(opened) == 1
+    assert opened[0].kwargs["current_path"] == ui.lineEdit_2.text().strip()
 
 
 def test_selection_mark_bar_visibility(panel_window: MainWindow) -> None:

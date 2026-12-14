@@ -23,7 +23,12 @@ from typing import Callable
 
 from PyQt6.QtCore import QSettings
 
+from .net import describe_ssl_error, ssl_context
+
 logger = logging.getLogger(__name__)
+
+# 最近一次检查失败的原因（含证书问题的可操作建议），供界面提示使用
+last_error: str | None = None
 
 GITHUB_OWNER = "bamboostrip"
 GITHUB_REPO = "Handwriting-simulator"
@@ -213,6 +218,18 @@ def html_release_body_to_text(raw_html: str) -> str:
     return "\n".join(merged).strip()
 
 
+def _urlopen(req: urllib.request.Request, timeout: float):
+    """统一走 :func:`ssl_context` 的 urlopen（CA 信任与系统一致）。"""
+    return urllib.request.urlopen(req, timeout=timeout, context=ssl_context())
+
+
+def _note_failure(prefix: str, exc: BaseException) -> str:
+    """记录失败原因：证书问题给出可操作建议，其余保留原始信息。"""
+    global last_error
+    last_error = describe_ssl_error(exc) or f"{prefix}：{exc}"
+    return last_error
+
+
 def _attach_expanded_assets(
     repo_url: str,
     tag_name: str,
@@ -222,7 +239,7 @@ def _attach_expanded_assets(
     try:
         url = f"{repo_url}/releases/expanded_assets/{tag_name}"
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             html_text = resp.read().decode("utf-8", errors="replace")
 
         matches = re.findall(
@@ -260,7 +277,7 @@ def _fetch_from_api(
                 "Accept": "application/vnd.github.v3+json",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         tag_name = data.get("tag_name", "")
@@ -293,7 +310,7 @@ def _fetch_from_api(
             asset_size=asset_size,
         )
     except Exception as exc:
-        logger.warning("GitHub REST API 检查更新失败 (%s)，将尝试备用源", exc)
+        logger.warning("GitHub REST API 检查更新失败 (%s)，将尝试备用源", _note_failure("GitHub API 请求失败", exc))
         return None
 
 
@@ -306,7 +323,7 @@ def _fetch_from_atom_feed(
     try:
         atom_url = f"{repo_url}/releases.atom"
         req = urllib.request.Request(atom_url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             xml_text = resp.read().decode("utf-8", errors="replace")
 
         root = ET.fromstring(xml_text)
@@ -349,7 +366,7 @@ def _fetch_from_atom_feed(
 
         return info
     except Exception as exc:
-        logger.warning("Releases Atom 订阅源查询失败 (%s)，将尝试网页重定向探测", exc)
+        logger.warning("Releases Atom 订阅源查询失败 (%s)，将尝试网页重定向探测", _note_failure("Atom 订阅源请求失败", exc))
         return None
 
 
@@ -362,7 +379,7 @@ def _fetch_from_web_redirect(
     try:
         url = f"{repo_url}/releases/latest"
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             final_url = resp.geturl()
 
         if "/releases/tag/" in final_url:
@@ -382,7 +399,7 @@ def _fetch_from_web_redirect(
             info.asset_size = asset_size
             return info
     except Exception as exc:
-        logger.warning("网页重定向探测失败: %s", exc)
+        logger.warning("网页重定向探测失败: %s", _note_failure("网页重定向探测失败", exc))
     return None
 
 
@@ -410,6 +427,8 @@ def check_for_updates(
     Returns:
         若有更新（或 check_all=True）且查询成功返回 UpdateInfo，否则返回 None。
     """
+    global last_error
+    last_error = None
     info = _fetch_from_api(api_url, current_version, timeout)
     if info is None and repo_url:
         info = _fetch_from_atom_feed(repo_url, current_version, timeout)
@@ -456,7 +475,7 @@ def download_file(
             },
         )
 
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _urlopen(req, timeout) as response:
             total_size = int(response.headers.get("Content-Length", 0))
             received = 0
 
@@ -482,9 +501,10 @@ def download_file(
             return True
         return False
 
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 下载失败不抛给界面，记录原因即可
         if "temp_dest" in locals() and temp_dest.exists():
             temp_dest.unlink(missing_ok=True)
+        logger.warning("下载更新包失败：%s", _note_failure("下载更新包失败", exc))
         return False
 
 

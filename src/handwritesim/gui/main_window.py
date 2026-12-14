@@ -35,16 +35,21 @@ from ..core.updater import (
     is_auto_check_enabled,
 )
 from .about_dialog import AboutDialog, CheckUpdateWorker
+from .cursor import busy_cursor
+from .background_dialog import BackgroundDialog, BackgroundRequest
 from .region_dialog import RegionDialog
 from .update_dialog import UpdateDialog
 from .workers import RenderWorker
+from ..param_spec import read_color, read_int
 from .ui import (
     Ui_Form,
     apply_theme,
     cycle_theme_preference,
     effective_dark,
     get_theme_preference,
+    read_into,
     theme_preference_label,
+    write_into,
 )
 
 
@@ -89,7 +94,23 @@ class MainWindow(QMainWindow):
         # 当前正在预览图上拖动/缩放调整的区域行号（None = 非调整态）
         self._editing_row: int | None = None
         # 文档底图：导入的 PDF/DOCX 打印预览逐页 PNG（None = 未使用）
+        # 语义已扩展为「多页背景」：PDF/Word 文档或用户自选的多张逐页图片都存放于此
         self._doc_pages: list[str] | None = None
+        # 模板 PDF 叠加导出：源 PDF + 每页的源页序号（0 基）
+        # 底图未被改写（保留完整底图 / 无填空可提取）时才可用，
+        # 这样导出的 PDF 除手写内容外与模板完全一致
+        self._pdf_template: tuple[str, list[int]] | None = None
+        # 逐页上边距（多页模板首页带页眉时格线起点不同），由「校准排版」按页写入
+        self._page_top_margins: list[int] | None = None
+        self._applied_top_margin: int | None = None
+        # 多页背景的一句话摘要（含「完整底图」等来源信息），显示在背景摘要框
+        self._doc_summary: str | None = None
+        # 文档来源与页面模板（[{path, source}]，source 为源文档页码，可重复），
+        # 供「背景与底图」窗口再次打开时恢复勾选 / 顺序
+        self._doc_source: str | None = None
+        self._doc_template: list[dict] | None = None
+        # 背景尺寸缓存：摘要框每次刷新不必重新解码图片
+        self._bg_size_cache: dict[str, tuple[int, int]] = {}
         # 预览分辨率上限：fast 引擎全分辨率渲染已足够快（约 0.15s/页），
         # 上限设高使常见信纸（如 2480 宽）预览与原始程序一样全分辨率渲染，
         # 避免降采样导致笔画变细碎裂、扰动后发丑；仅对超大背景兜底降采样。
@@ -105,6 +126,7 @@ class MainWindow(QMainWindow):
         self._refresh_preset_combo()
         self._refresh_region_list()   # 初始化 ② 组头计数（文字区域（0））
         self._update_page_nav()
+        self._update_bg_summary()     # 初始化「当前背景」摘要（空）
 
         # 启动时后台异步检查更新（延迟 1.5 秒，避免阻塞启动）
         self._update_check_worker: CheckUpdateWorker | None = None
@@ -159,8 +181,7 @@ class MainWindow(QMainWindow):
         ui.btn_theme.clicked.connect(self._cycle_theme)
         ui.pushButton.clicked.connect(self._choose_font)
         ui.pushButton_2.clicked.connect(self._choose_background)
-        ui.pushButton_8.clicked.connect(self._import_document)
-        # 手动改背景路径时自动失效文档底图状态
+        # 背景路径变化（选图 / 载入预设 / 粘贴路径）后刷新摘要并核对多页底图状态
         ui.lineEdit_2.textChanged.connect(self._sync_doc_state)
         ui.pushButton_3.clicked.connect(self._on_preview)
         ui.pushButton_5.clicked.connect(self._on_export)
@@ -209,6 +230,12 @@ class MainWindow(QMainWindow):
         ui.btn_mark_clear.clicked.connect(lambda: self._mark_selection(0))
         ui.textEdit.selectionChanged.connect(self._update_mark_buttons)
         self._update_mark_buttons()
+        # 等距落格：勾选后按「步进」固定推进（方格纸校准排版自动勾选）
+        ui.checkBox_fixed_advance.toggled.connect(self._on_fixed_advance_toggled)
+        ui.spinBox_fixed_advance.valueChanged.connect(
+            lambda _v: self._preview_timer.start()
+        )
+        self._on_fixed_advance_toggled(ui.checkBox_fixed_advance.isChecked())
         # 段落状态提示行：段数 / 字数 / 选区字数实时刷新
         ui.textEdit.textChanged.connect(self._update_para_status)
         ui.textEdit.selectionChanged.connect(self._update_para_status)
@@ -361,6 +388,12 @@ class MainWindow(QMainWindow):
         self._ui.btn_mark_clear.setEnabled(has)
         self._ui.widget_marks.setVisible(has)
 
+    def _on_fixed_advance_toggled(self, checked: bool) -> None:
+        """等距落格开关：控制步进输入框可用性并触发预览。"""
+        self._ui.spinBox_fixed_advance.setEnabled(checked)
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.start()
+
     def _update_para_status(self) -> None:
         """刷新 ① 文本内容组的段落状态提示行（段数 / 字数 / 选区字数）。"""
         editor = self._ui.textEdit
@@ -432,7 +465,7 @@ class MainWindow(QMainWindow):
 
         cursor = self._ui.textEdit.textCursor()
         fmt = QTextBlockFormat()
-        fmt.setTextIndent(2 * self._int_of(self._ui.lineEdit_9, 36))
+        fmt.setTextIndent(2 * read_int(self._ui.lineEdit_9, 36))
         cursor.mergeBlockFormat(fmt)
         # 段落格式变化后自动预览
         self._preview_timer.start()
@@ -512,7 +545,7 @@ class MainWindow(QMainWindow):
 
         try:
             paras = load_paragraphs_with_runs(
-                path, self._int_of(self._ui.lineEdit_9, 36), ignore_highlights=ignore_hl
+                path, read_int(self._ui.lineEdit_9, 36), ignore_highlights=ignore_hl
             )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "导入失败", str(exc))
@@ -590,7 +623,7 @@ class MainWindow(QMainWindow):
             pass
         dlg = RegionDialog(
             self,
-            main_font_size=self._int_of(self._ui.lineEdit_9, 36),
+            main_font_size=read_int(self._ui.lineEdit_9, 36),
             page=self._preview_index + 1,
             roles=self._roles,
             role_id=0,
@@ -656,6 +689,19 @@ class MainWindow(QMainWindow):
             return f"{base}（{hl_name}）" if hl_name else base
         return "打印" if region.printed else "手写"
 
+    @staticmethod
+    def _region_chip(color: str | None) -> QtGui.QIcon | None:
+        """颜色小方块图标（手动框选的框有自己的墨色，列表里按色区分）。"""
+        if not color:
+            return None
+        pixmap = QtGui.QPixmap(12, 12)
+        pixmap.fill(QtGui.QColor(color))
+        painter = QtGui.QPainter(pixmap)
+        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 60)))
+        painter.drawRect(0, 0, 11, 11)
+        painter.end()
+        return QtGui.QIcon(pixmap)
+
     def _refresh_region_list(self) -> None:
         """刷新区域列表（红框不再常驻，仅悬浮列表项时临时高亮）。"""
         from PyQt6.QtWidgets import QListWidgetItem
@@ -669,10 +715,18 @@ class MainWindow(QMainWindow):
             tag = " [已自定义]" if region.has_overrides() else ""
             # 表格单元格区域前缀「表N·」（对齐 TextRegion.label 与 Rust regionLabel）
             table = f"表{region.table_index}·" if region.table_index is not None else ""
+            preview = region.text.strip().replace("\n", " ")
+            if len(preview) > 12:
+                preview = preview[:12] + "…"
+            body = f"「{preview}」" if preview else f"{len(region.text)}字"
             item = QListWidgetItem(
-                f"{table}{i}. {style}{page} {len(region.text)}字 "
+                f"{table}{i}. {style}{page} {body} "
                 f"({region.x},{region.y} {region.w}×{region.h}){tag}"
             )
+            chip = self._region_chip(region.color)
+            if chip is not None:
+                item.setIcon(chip)
+                item.setToolTip(f"墨色 {region.color}")
             if region.has_overrides():
                 item.setToolTip("包含独立自定义排版/扰动/颜色/边距覆盖项")
             lst.addItem(item)
@@ -842,7 +896,7 @@ class MainWindow(QMainWindow):
             printed=region.printed,
             font_path=region.font_path,
             font_size=region.font_size,
-            main_font_size=self._int_of(self._ui.lineEdit_9, 36),
+            main_font_size=read_int(self._ui.lineEdit_9, 36),
             page=region.page,
             align=region.align,
             indent_em=region.indent_em,
@@ -920,37 +974,186 @@ class MainWindow(QMainWindow):
             self._ui.lineEdit.setText(path)
 
     def _choose_background(self) -> None:
-        # 默认打开 exe 旁的 backgrounds/ 目录
-        start_dir = str(Path(assets_root()) / "backgrounds")
-        path, _ = QFileDialog.getOpenFileName(self, "选择背景", start_dir, "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
-        if path:
+        """打开「背景与底图」二级窗口，统一处理全部背景来源。
+
+        用户在窗口里选什么文件就走什么路径：图片 → 单张背景；多张图片 →
+        逐页背景；PDF / Word → 文档底图；也可以挑内置素材或自定义空白纸张。
+        """
+        ui = self._ui
+        dialog = BackgroundDialog(
+            self,
+            current_path=ui.lineEdit_2.text().strip(),
+            current_pages=list(self._doc_pages or []),
+            current_label=ui.lineEdit_14.text().strip(),
+            current_document=self._doc_source or "",
+            current_template=self._doc_template,
+            cache_dir=Path(self._out_dir) / ".preview_cache" / "dialog",
+        )
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        self._apply_background_request(dialog.request)
+
+    def _apply_background_request(self, request: BackgroundRequest) -> None:
+        """把对话框的选择落地到背景路径 / 多页底图状态。"""
+        ui = self._ui
+        if request.kind == "document":
+            if request.page_sources:
+                # 页面模板（勾选 / 排序 / 复制 / 删除后的结果）
+                self._apply_document_template(request)
+            else:
+                # 文档底图复用既有导入流程（栅格化 + 高亮/表格识别）
+                self._import_document(request.path, request.doc_mode)
+            return
+        if request.kind != "document":
+            self._pdf_template = None
+        if request.kind == "pages" and request.pages:
+            self._doc_pages = [str(p) for p in request.pages]
+            self._doc_summary = request.label or f"{len(self._doc_pages)} 页逐页背景"
+            self._doc_source = None
+            self._doc_template = None
+            ui.lineEdit_2.setText(self._doc_pages[0])
+        else:
             self._doc_pages = None
-            self._ui.lineEdit_14.clear()
-            self._ui.lineEdit_2.setText(path)
+            self._doc_summary = None
+            self._doc_source = None
+            self._doc_template = None
+            ui.lineEdit_2.setText(request.path)
+        self._update_bg_summary()
+        self._preview_timer.start()
+
+    def _apply_document_template(self, request: BackgroundRequest) -> None:
+        """应用文档页面模板：页序 / 勾选 / 复制结果 + 识别出的区域与排版。"""
+        pages = [str(p) for p in (request.pages or [])]
+        sources = [int(s) for s in (request.page_sources or [])]
+        if not pages:
+            return
+        regions: list[TextRegion] = list(request.regions or [])
+        with busy_cursor():
+            if request.doc_mode == "extract":
+                # 需要擦除高亮 / 识别表格时走分析流程，再把结果按模板页序重排
+                out_dir = Path(self._out_dir) / ".preview_cache" / "doc_bg"
+                try:
+                    clean_pages, detected = doc_render.document_to_page_images_with_regions(
+                        request.path, out_dir, dpi=200
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    QMessageBox.warning(
+                        self, "分析文档失败", f"{exc}\n\n已改用保留完整底图的页面。"
+                    )
+                    clean_pages, detected = [], []
+                if clean_pages:
+                    pages = [
+                        str(clean_pages[source - 1])
+                        if 0 < source <= len(clean_pages)
+                        else page
+                        for page, source in zip(pages, sources)
+                    ]
+                    if not regions:
+                        # 高亮 / 表格区域按「源页 → 模板页」重映射（复制页会各自得到一份）
+                        for template_page, source in enumerate(sources, start=1):
+                            for region in detected:
+                                if region.page == source:
+                                    clone = copy.deepcopy(region)
+                                    clone.page = template_page
+                                    regions.append(clone)
+
+        self._sync_detected_roles(regions)
+        self._regions = regions
+        self._doc_pages = pages
+        self._doc_source = request.path
+        # 只有底图未被改写时才走叠加导出：提取填空框会擦掉高亮，
+        # 若用原 PDF 叠加，被擦掉的部分会「复活」
+        unmodified = request.doc_mode == "keep" or not regions
+        self._pdf_template = (
+            (request.path, [source - 1 for source in sources])
+            if unmodified and Path(request.path).suffix.lower() == ".pdf"
+            else None
+        )
+        manual_pages = list(request.manual_pages or [])
+        self._doc_template = [
+            {
+                "path": page,
+                "source": source,
+                # 手动框选的标注随模板页保存，再次打开「背景与底图」时可继续编辑
+                "manual": list(manual_pages[index]) if index < len(manual_pages) else [],
+            }
+            for index, (page, source) in enumerate(zip(pages, sources))
+        ]
+        self._doc_summary = request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
+        if request.layout:
+            self._apply_layout_hint(request.layout)
+
+        self._editing_row = None
+        self._ui.label_11.end_region_edit()
+        self._show_region_highlight(None)
+        self._refresh_region_list()
+        self._ui.lineEdit_2.setText(pages[0])
+        self._update_bg_summary()
+        self._preview_timer.start()
+
+    def _apply_layout_hint(self, hint: dict) -> None:
+        """把格线识别算出的排版参数写进界面（主设置，随后可继续手调）。"""
+        ui = self._ui
+        mapping = {
+            "font_size": ui.lineEdit_9,
+            "line_spacing": ui.lineEdit_8,
+            "word_spacing": ui.lineEdit_7,
+            "left_margin": ui.lineEdit_5,
+            "right_margin": ui.lineEdit_6,
+            "top_margin": ui.lineEdit_3,
+            "bottom_margin": ui.lineEdit_4,
+        }
+        for key, widget in mapping.items():
+            value = hint.get(key)
+            if value is not None:
+                widget.setText(str(int(value)))
+        tops = hint.get("page_top_margins")
+        if tops:
+            self._page_top_margins = [int(value) for value in tops]
+            self._applied_top_margin = int(tops[0])
+            ui.lineEdit_3.setToolTip(
+                "各页格线起点不同（首页带页眉），已按页适配：第 "
+                + " / ".join(str(int(value)) for value in tops)
+                + " 页依次为这些上边距；改这个数字会统一按单值处理"
+            )
+        else:
+            self._page_top_margins = None
+            self._applied_top_margin = None
+            ui.lineEdit_3.setToolTip("")
+        advance = int(hint.get("fixed_advance", 0) or 0)
+        if advance > 0:
+            ui.spinBox_fixed_advance.setValue(advance)
+            ui.checkBox_fixed_advance.setChecked(True)
+        else:
+            ui.checkBox_fixed_advance.setChecked(False)
 
     # ------------------------------------------------------------------
     # 文档底图（PDF / Word 打印预览）
     # ------------------------------------------------------------------
-    def _import_document(self) -> None:
+    def _import_document(self, path: str | None = None, mode: str | None = None) -> None:
         """导入 PDF/DOCX：把打印预览逐页渲染为背景（替换当前背景）。
 
         同时自动识别文档中标记的手写填空区域（高亮底色 / {{...}}、
         【...】占位标签），生成 TextRegion 列表并按高亮颜色关联笔迹角色。
+
+        ``path`` / ``mode`` 由「背景与底图」对话框传入（处理方式已在对话框选定，
+        不再弹确认与选择框）；缺省时保持原有的独立导入交互。
         """
-        start_dir = str(Path(assets_root()) / "backgrounds")
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入 PDF / Word 文档", start_dir, "文档 (*.pdf *.docx)"
-        )
-        if not path:
-            return
-        ret = QMessageBox.question(
-            self,
-            "导入文档",
-            "导入的文档会按打印预览逐页生成为背景，\n"
-            "替换当前选择的背景图片。是否继续？",
-        )
-        if ret != QMessageBox.StandardButton.Yes:
-            return
+        if path is None:
+            start_dir = str(Path(assets_root()) / "backgrounds")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "导入 PDF / Word 文档", start_dir, "文档 (*.pdf *.docx)"
+            )
+            if not path:
+                return
+            ret = QMessageBox.question(
+                self,
+                "导入文档",
+                "导入的文档会按打印预览逐页生成为背景，\n"
+                "替换当前选择的背景图片。是否继续？",
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
         out_dir = Path(self._out_dir) / ".preview_cache" / "doc_bg"
         try:
             pages, regions = doc_render.document_to_page_images_with_regions(
@@ -959,9 +1162,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "导入失败", str(exc))
             return
-        if regions:
-            # 表格单元格区域（table_index 非 None）单独计数：提示文案区分「高亮填空」与「表格单元格」
-            table_cells = sum(1 for r in regions if r.table_index is not None)
+        # 表格单元格区域（table_index 非 None）单独计数：提示文案区分「高亮填空」与「表格单元格」
+        table_cells = sum(1 for r in regions if r.table_index is not None)
+        choice = mode
+        if regions and choice is None:
             detail = (
                 f"（其中表格单元格 {table_cells} 个、表外标记 {len(regions) - table_cells} 处）"
                 if table_cells
@@ -986,63 +1190,66 @@ class MainWindow(QMainWindow):
             clicked = msg_box.clickedButton()
             if clicked == btn_cancel or clicked is None:
                 return
-            if clicked == btn_keep_raw:
-                raw_pages = [
-                    Path(p).with_name(f"{Path(p).stem}_raw{Path(p).suffix}")
-                    for p in pages
-                ]
-                final_pages = [
-                    str(rp) if rp.exists() else str(p)
-                    for rp, p in zip(raw_pages, pages)
-                ]
-                self._doc_pages = final_pages
-                self._ui.lineEdit_14.setText(
-                    f"{Path(path).name}（{len(final_pages)} 页，完整底图）"
-                )
-                self._ui.lineEdit_2.setText(final_pages[0])
-                self._regions = []
-                self._editing_row = None
-                self._ui.label_11.end_region_edit()
-                self._show_region_highlight(None)
-                self._refresh_region_list()
-                self._preview_timer.start()
-                return
-            elif clicked == btn_extract:
-                self._doc_pages = [str(p) for p in pages]
-                self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
-                self._ui.lineEdit_2.setText(str(pages[0]))
-                self._sync_detected_roles(regions)
-                self._regions = regions
-                self._editing_row = None
-                self._ui.label_11.end_region_edit()
-                self._show_region_highlight(None)
-                self._refresh_region_list()
-                QMessageBox.information(
-                    self,
-                    "导入完成",
-                    f"已导入文档底图（共 {len(pages)} 页），\n"
-                    f"自动识别提取了 {len(regions)} 处手写填空区域"
-                    + (
-                        f"（含表格单元格 {table_cells} 个）"
-                        if table_cells
-                        else ""
-                    )
-                    + "，\n已在区域列表中生成对应条目并关联笔迹角色。",
-                )
-                self._preview_timer.start()
-                return
-            else:
-                return
-        else:
-            self._doc_pages = [str(p) for p in pages]
-            self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
-            self._ui.lineEdit_2.setText(str(pages[0]))
+            choice = "keep" if clicked == btn_keep_raw else "extract"
+
+        if choice == "keep" and regions:
+            raw_pages = [
+                Path(p).with_name(f"{Path(p).stem}_raw{Path(p).suffix}") for p in pages
+            ]
+            final_pages = [
+                str(rp) if rp.exists() else str(p) for rp, p in zip(raw_pages, pages)
+            ]
+            self._doc_pages = final_pages
+            self._doc_summary = f"{Path(path).name}（{len(final_pages)} 页，完整底图）"
+            self._remember_doc_template(path, final_pages)
             self._regions = []
             self._editing_row = None
             self._ui.label_11.end_region_edit()
             self._show_region_highlight(None)
             self._refresh_region_list()
+            self._ui.lineEdit_2.setText(final_pages[0])
             self._preview_timer.start()
+            return
+        if regions and choice == "extract":
+            self._doc_pages = [str(p) for p in pages]
+            self._doc_summary = f"{Path(path).name}（{len(pages)} 页）"
+            self._remember_doc_template(path, self._doc_pages)
+            self._sync_detected_roles(regions)
+            self._regions = regions
+            self._editing_row = None
+            self._ui.label_11.end_region_edit()
+            self._show_region_highlight(None)
+            self._refresh_region_list()
+            self._ui.lineEdit_2.setText(str(pages[0]))
+            QMessageBox.information(
+                self,
+                "导入完成",
+                f"已导入文档底图（共 {len(pages)} 页），\n"
+                f"自动识别提取了 {len(regions)} 处手写填空区域"
+                + (f"（含表格单元格 {table_cells} 个）" if table_cells else "")
+                + "，\n已在区域列表中生成对应条目并关联笔迹角色。",
+            )
+            self._preview_timer.start()
+            return
+        # 没有识别到标记（或用户只想要纯底图）：整篇按普通底图使用
+        self._doc_pages = [str(p) for p in pages]
+        self._doc_summary = f"{Path(path).name}（{len(pages)} 页）"
+        self._remember_doc_template(path, self._doc_pages)
+        self._regions = []
+        self._editing_row = None
+        self._ui.label_11.end_region_edit()
+        self._show_region_highlight(None)
+        self._refresh_region_list()
+        self._ui.lineEdit_2.setText(str(pages[0]))
+        self._preview_timer.start()
+
+    def _remember_doc_template(self, source: str, pages: list[str]) -> None:
+        """记录文档来源与页序（再次打开「背景与底图」时恢复勾选与顺序）。"""
+        self._doc_source = str(source)
+        self._doc_template = [
+            {"path": str(page), "source": index + 1, "manual": []}
+            for index, page in enumerate(pages)
+        ]
 
     def _sync_detected_roles(self, regions: list[TextRegion]) -> None:
         """把底图识别出的区域同步到角色列表（对齐 Rust 版 store.importDocument）。
@@ -1075,10 +1282,41 @@ class MainWindow(QMainWindow):
             self._refresh_role_list()
 
     def _sync_doc_state(self) -> None:
-        """背景路径不再指向文档首页时（手动改选），清除文档底图状态。"""
+        """背景路径变化时（选图 / 粘贴路径 / 载入预设）同步多页底图与摘要。
+
+        背景不再指向多页底图首页时说明用户改选了别的背景，多页状态失效。
+        """
         if self._doc_pages and self._ui.lineEdit_2.text().strip() != self._doc_pages[0]:
             self._doc_pages = None
-            self._ui.lineEdit_14.clear()
+            self._doc_summary = None
+            self._pdf_template = None
+            self._doc_source = None
+            self._doc_template = None
+        self._update_bg_summary()
+
+    def _update_bg_summary(self) -> None:
+        """刷新「当前背景」摘要框：文件名 · 尺寸，或多页底图的页数与来源。"""
+        ui = self._ui
+        path = ui.lineEdit_2.text().strip()
+        if self._doc_pages:
+            text = self._doc_summary or (
+                f"{len(self._doc_pages)} 页逐页背景 · {Path(self._doc_pages[0]).name}"
+            )
+        elif path:
+            name = Path(path).name
+            size = self._bg_size_cache.get(path)
+            if size is None:
+                try:
+                    with Image.open(path) as bg:
+                        size = bg.size
+                except Exception:  # noqa: BLE001 - 摘要失败不影响主流程
+                    size = (0, 0)
+                self._bg_size_cache[path] = size
+            text = f"{name} · {size[0]}×{size[1]}" if size[0] else name
+        else:
+            text = ""
+        ui.lineEdit_14.setText(text)
+        ui.lineEdit_14.setToolTip(path)
 
     # ------------------------------------------------------------------
     # 参数收集（界面 -> 模型）
@@ -1095,20 +1333,26 @@ class MainWindow(QMainWindow):
         # 文档多页底图：仅当背景仍指向文档首页时生效（手动改背景即失效）
         if self._doc_pages and p.background_path == self._doc_pages[0]:
             p.background_pages = list(self._doc_pages)
-        p.red, p.green, p.blue = self._color_of(ui.lineEdit_10, (0, 0, 0))
-        p.word_spacing = self._int_of(ui.lineEdit_7, p.word_spacing)
-        p.word_spacing_sigma = self._int_of(ui.spinBox, p.word_spacing_sigma)
-        p.line_spacing = self._int_of(ui.lineEdit_8, p.line_spacing)
-        p.line_spacing_sigma = self._int_of(ui.spinBox_2, p.line_spacing_sigma)
-        p.font_size = self._int_of(ui.lineEdit_9, p.font_size)
-        p.font_size_sigma = self._int_of(ui.spinBox_3, p.font_size_sigma)
-        p.perturb_x_sigma = self._int_of(ui.spinBox_5, p.perturb_x_sigma)
-        p.perturb_y_sigma = self._int_of(ui.spinBox_4, p.perturb_y_sigma)
-        p.perturb_theta_sigma = self._float_of(ui.doubleSpinBox_6, p.perturb_theta_sigma)
-        p.top_margin = self._int_of(ui.lineEdit_3, p.top_margin)
-        p.left_margin = self._int_of(ui.lineEdit_5, p.left_margin)
-        p.right_margin = self._int_of(ui.lineEdit_6, p.right_margin)
-        p.bottom_margin = self._int_of(ui.lineEdit_4, p.bottom_margin)
+            # 文档底图按 200 DPI 栅格化：位图 PDF 导出用它换算页面物理尺寸
+            p.background_dpi = 200
+        # 排版 / 扰动 / 边距 / 颜色：字段与控件的对应关系见 gui.params 的 spec
+        read_into(ui, p)
+        # 等距落格（带开关，不走 spec）：勾选时按固定步进推进
+        p.fixed_advance = (
+            ui.spinBox_fixed_advance.value()
+            if ui.checkBox_fixed_advance.isChecked()
+            else 0
+        )
+        # 逐页上边距：只有「上边距」仍是校准排版写入的值时才沿用；
+        # 用户手动改过就按单值处理，避免"改了没反应"
+        p.page_top_margins = self._page_top_margins
+        if p.page_top_margins:
+            try:
+                current = int(ui.lineEdit_3.text().strip() or 0)
+            except ValueError:
+                current = -1
+            if current != self._applied_top_margin:
+                p.page_top_margins = None
         p.miswrite_rate = ui.miswrite_rate_slider.value() / 1000.0
         p.miswrite_rewrite_mode = ("above", "rewrite")[ui.miswrite_mode_combo.currentIndex()]
         p.miswrite_strikeout_style = ("line", "double_line", "slash", "cross")[
@@ -1266,49 +1510,22 @@ class MainWindow(QMainWindow):
             ui.textEdit.setPlainText(p.text)
         ui.lineEdit.setText(p.font_path)
         ui.lineEdit_2.setText(p.background_path)
-        ui.lineEdit_10.setText(p.color)
-        ui.lineEdit_7.setText(str(p.word_spacing))
-        ui.spinBox.setValue(int(p.word_spacing_sigma))
-        ui.lineEdit_8.setText(str(p.line_spacing))
-        ui.spinBox_2.setValue(int(p.line_spacing_sigma))
-        ui.lineEdit_9.setText(str(p.font_size))
-        ui.spinBox_3.setValue(int(p.font_size_sigma))
-        ui.spinBox_5.setValue(int(p.perturb_x_sigma))
-        ui.spinBox_4.setValue(int(p.perturb_y_sigma))
-        ui.doubleSpinBox_6.setValue(float(p.perturb_theta_sigma))
-        ui.lineEdit_3.setText(str(p.top_margin))
-        ui.lineEdit_5.setText(str(p.left_margin))
-        ui.lineEdit_6.setText(str(p.right_margin))
-        ui.lineEdit_4.setText(str(p.bottom_margin))
+        # 排版 / 扰动 / 边距 / 颜色回填（spec 驱动，见 gui.params）
+        write_into(ui, p)
+        self._page_top_margins = list(p.page_top_margins or []) or None
+        self._applied_top_margin = (
+            int(p.page_top_margins[0]) if p.page_top_margins else None
+        )
+        if p.fixed_advance and p.fixed_advance > 0:
+            ui.spinBox_fixed_advance.setValue(int(p.fixed_advance))
+            ui.checkBox_fixed_advance.setChecked(True)
+        else:
+            ui.checkBox_fixed_advance.setChecked(False)
         ui.miswrite_rate_slider.setValue(round(p.miswrite_rate * 1000))
         ui.miswrite_mode_combo.setCurrentIndex(0 if p.miswrite_rewrite_mode == "above" else 1)
         ui.miswrite_style_combo.setCurrentIndex(
             ("line", "double_line", "slash", "cross").index(p.miswrite_strikeout_style)
         )
-
-    @staticmethod
-    def _int_of(widget, default: int) -> int:
-        try:
-            return int(widget.text().strip())
-        except (ValueError, AttributeError):
-            return int(default)
-
-    @staticmethod
-    def _float_of(widget, default: float) -> float:
-        try:
-            return float(widget.text().strip())
-        except (ValueError, AttributeError):
-            return float(default)
-
-    @staticmethod
-    def _color_of(widget, default: tuple[int, int, int]) -> tuple[int, int, int]:
-        """解析 #RRGGBB 颜色输入；格式非法时回退到默认三元组。"""
-        from ..core.models import parse_color
-
-        try:
-            return parse_color(widget.text())
-        except (ValueError, AttributeError):
-            return default
 
     # ------------------------------------------------------------------
     # 按钮事件
@@ -1461,7 +1678,8 @@ class MainWindow(QMainWindow):
     # 预览降采样
     # ------------------------------------------------------------------
     _SPATIAL_ATTRS = (
-        "font_size", "line_spacing", "word_spacing",
+        # fixed_advance 也要按比例缩放，否则超大背景预览时字不落格
+        "font_size", "line_spacing", "word_spacing", "fixed_advance",
         "left_margin", "right_margin", "top_margin", "bottom_margin",
         "word_spacing_sigma", "line_spacing_sigma", "font_size_sigma",
         "perturb_x_sigma", "perturb_y_sigma",
@@ -1489,8 +1707,10 @@ class MainWindow(QMainWindow):
 
         不影响导出（导出使用原始参数）。同时记录缩放比例，
         供框选区域在预览坐标与原始背景坐标之间换算。
+        多页背景（文档底图 / 逐页图片）逐页降采样，否则预览会继续加载原始大图。
         """
-        bg_path = Path(params.background_path)
+        pages = [str(p) for p in (params.background_pages or [])]
+        bg_path = Path(pages[0] if pages else params.background_path)
         if not bg_path.is_file():
             self._preview_scale = 1.0
             return params
@@ -1508,21 +1728,40 @@ class MainWindow(QMainWindow):
         self._preview_scale = scale
         new_width = self._preview_max_width
         new_height = max(1, round(height * scale))
-        with Image.open(bg_path) as bg:
-            thumb = bg.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         cache_dir = self._out_dir / ".preview_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        thumb_path = cache_dir / "bg_preview.png"
-        thumb.save(thumb_path)
+
+        def _thumb(source: Path, target: Path) -> str:
+            """把单页背景缩放到预览尺寸并落盘，返回缩略图路径。"""
+            with Image.open(source) as image:
+                thumb = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            thumb.save(target)
+            return str(target)
+
+        if pages:
+            preview_pages = [
+                _thumb(Path(page), cache_dir / f"bg_preview_{i}.png")
+                for i, page in enumerate(pages)
+            ]
+            thumb_path = preview_pages[0]
+        else:
+            preview_pages = []
+            thumb_path = _thumb(bg_path, cache_dir / "bg_preview.png")
 
         preview = copy.copy(params)
         preview.background_path = str(thumb_path)
+        if preview_pages:
+            preview.background_pages = preview_pages
         # 保留浮点缩放值（不取整）：各参数独立取整会产生每行 ≤1px 的
         # 舍入误差并随行数累积，导致预览文字与背景行线逐渐错位。
         # 导出仍使用原始整数参数，不受影响。
         for attr in self._SPATIAL_ATTRS:
             setattr(preview, attr, getattr(preview, attr) * scale)
+        if preview.page_top_margins:
+            preview.page_top_margins = [
+                max(0.0, value * scale) for value in preview.page_top_margins
+            ]
         preview.font_size = max(1.0, preview.font_size)
         if params.roles is not None:
             preview.roles = []
@@ -1617,9 +1856,16 @@ class MainWindow(QMainWindow):
         bounds = None
         ui = self._ui
         if mode == "preview" and ui.checkBox_bounds.isChecked():
-            bounds = self._color_of(ui.lineEdit_13, (76, 166, 166))
+            bounds = read_color(ui.lineEdit_13, (76, 166, 166))
+        template = self._pdf_template if mode == "pdf" else None
         worker = RenderWorker(
-            params, mode, self._out_dir, out_pdf=out_pdf, bounds=bounds, seed=seed
+            params,
+            mode,
+            self._out_dir,
+            out_pdf=out_pdf,
+            bounds=bounds,
+            seed=seed,
+            pdf_template=template,
         )
         worker.succeeded.connect(self._on_success)
         worker.preview_ready.connect(self._on_preview_ready)

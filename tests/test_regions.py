@@ -455,11 +455,11 @@ def panel_settings(tmp_path: Path, monkeypatch):
     """把右栏折叠态的 QSettings 指向临时 INI，避免污染真实注册表。"""
     from PyQt6.QtCore import QSettings
 
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
 
     ini = tmp_path / "panel-settings.ini"
     monkeypatch.setattr(
-        ui_module,
+        theme_module,
         "_panel_settings",
         lambda: QSettings(str(ini), QSettings.Format.IniFormat),
     )

@@ -332,4 +332,44 @@ def test_large_font_size_sigma_does_not_crash(tmp_path: Path) -> None:
     ])
     params_para.font_size_sigma = 100
     para_pages = list(HandwritingEngine(backend="fast", seed=12345).generate(params_para))
-    assert len(para_pages) >= 1
+    assert len(para_pages) >= 1
+
+def test_glyph_edges_are_antialiased(tmp_path) -> None:
+    """笔画边缘要有中间灰度（抗锯齿），不能只有墨色与底色两态。
+
+    二值掩码会让字的边缘全是"硬阶梯"，放大或打印时锯齿非常明显。
+    """
+    from PIL import Image
+
+    from handwritesim.core.engine import HandwritingEngine
+    from handwritesim.core.models import HandwritingParams
+
+    font = Path(__file__).resolve().parents[1] / "fonts" / "我爱万伟伟手写体.ttf"
+    if not font.is_file():
+        pytest.skip("缺少仓库自带字体")
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (420, 200), "white").save(bg)
+
+    params = HandwritingParams(
+        text="永夏",
+        font_path=str(font),
+        background_path=str(bg),
+        font_size=90,
+        word_spacing=2,
+        line_spacing=10,
+        left_margin=20,
+        top_margin=20,
+        bottom_margin=20,
+        right_margin=20,
+        perturb_x_sigma=0,
+        perturb_y_sigma=0,
+        perturb_theta_sigma=0,
+    )
+    image = next(HandwritingEngine(seed=1).generate(params))
+    gray = np.asarray(image.convert("L"))
+    ink = gray < 250
+    values = np.unique(gray[ink])
+    partial = [v for v in values if 10 < v < 245]
+    assert len(partial) >= 8, f"边缘灰度层次太少，疑似被二值化：{values[:12]}"
+    # 实心笔画仍然是墨色（中心不被稀释）
+    assert gray.min() <= 40
