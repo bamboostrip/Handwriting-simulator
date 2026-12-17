@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from handwritesim.core.engine import HandwritingEngine
-from handwritesim.core.models import HandwritingParams, Paragraph
+from handwritesim.core.models import HandwritingParams, Paragraph, TextRegion, TextRun
 
 _FONTS = (
     r"C:\Windows\Fonts\msyh.ttc",
@@ -332,4 +332,76 @@ def test_large_font_size_sigma_does_not_crash(tmp_path: Path) -> None:
     ])
     params_para.font_size_sigma = 100
     para_pages = list(HandwritingEngine(backend="fast", seed=12345).generate(params_para))
-    assert len(para_pages) >= 1
+    assert len(para_pages) >= 1
+
+
+def test_single_plain_run_renders_when_paragraph_text_field_is_empty(tmp_path: Path) -> None:
+    """单 Run 默认角色样式未覆盖时也不能被 _is_mixed 回落 plain 后丢字。"""
+    params = _params(tmp_path, "")
+    params.font_size_sigma = 0
+    params.perturb_x_sigma = params.perturb_y_sigma = 0
+    params.perturb_theta_sigma = 0.0
+    params.paragraphs = [
+        Paragraph(text="", runs=[TextRun(text="永国", role_id=0)])
+    ]
+    main = np.asarray(
+        HandwritingEngine(seed=3).render_preview(params).convert("L")
+    )
+    assert int((main < 128).sum()) > 100
+
+    params.paragraphs = None
+    params.regions = [
+        TextRegion(
+            x=10,
+            y=10,
+            w=240,
+            h=90,
+            text="",
+            font_size=40,
+            paragraphs=[Paragraph(text="", runs=[TextRun(text="永国", role_id=0)])],
+        )
+    ]
+    region_img = np.asarray(
+        HandwritingEngine(seed=3).render_preview(params).convert("L")
+    )
+    assert int((region_img < 128).sum()) > 100
+
+    # runs=[] 时应像 plain 实现一样回退 Paragraph.text（区域内容检测也一致）
+    params.paragraphs = [Paragraph(text="永国", runs=[])]
+    params.regions = None
+    empty_runs_main = np.asarray(
+        HandwritingEngine(seed=3).render_preview(params).convert("L")
+    )
+    assert int((empty_runs_main < 128).sum()) > 100
+    params.paragraphs = None
+    params.regions = [
+        TextRegion(
+            x=10,
+            y=10,
+            w=240,
+            h=90,
+            text="",
+            font_size=40,
+            paragraphs=[Paragraph(text="永国", runs=[])],
+        )
+    ]
+    empty_runs_region = np.asarray(
+        HandwritingEngine(seed=3).render_preview(params).convert("L")
+    )
+    assert int((empty_runs_region < 128).sum()) > 100
+
+
+def test_region_paragraph_only_counts_as_content_for_export_validation(tmp_path: Path) -> None:
+    params = _params(tmp_path, "")
+    params.paragraphs = None
+    params.regions = [
+        TextRegion(
+            x=10,
+            y=10,
+            w=200,
+            h=80,
+            text="",
+            paragraphs=[Paragraph(text="", runs=[TextRun(text="永", role_id=0)])],
+        )
+    ]
+    params.validate(require_text=True)

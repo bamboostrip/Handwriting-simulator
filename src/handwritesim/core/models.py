@@ -362,6 +362,13 @@ class HandwritingParams:
             or bool(self.paragraphs and any(p.plain_text().strip() or p.text.strip() for p in self.paragraphs))
             or any(r.text.strip() for r in self.regions or [])
             or bool(self.paragraphs and any(p.runs and any(rr.text.strip() for rr in p.runs) for p in self.paragraphs))
+            or any(
+                any(
+                    (p.plain_text().strip() or p.text.strip())
+                    for p in (region.paragraphs or [])
+                )
+                for region in (self.regions or [])
+            )
         )
         # 额外：paragraphs 含 runs 时也算有内容
         if self.paragraphs:

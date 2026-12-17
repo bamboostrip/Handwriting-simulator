@@ -125,6 +125,29 @@ def _find_tag_end(text: str, start: int) -> int | None:
     return None
 
 
+_URI_AUTOLINK_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*")
+_EMAIL_AUTOLINK_RE = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+
+
+def _looks_like_angle_markup(text: str, start: int, end: int) -> bool:
+    """判断 ``<...>`` 是否可能是 HTML 标签或自动链接。
+
+    ``1 < 2 $$x$$ 3 > 2`` 这类比较式里的 ``<`` 之后是空白，不能把整段吞成
+    无效 HTML 标签；否则夹在中间的公式/``<p>`` 等标记会被漏掉。
+    """
+    if start + 1 >= end:
+        return False
+    first = text[start + 1]
+    if first.isascii() and (first.isalpha() or first in "/!?"):
+        return True
+    inner = text[start + 1 : end].strip()
+    return bool(_URI_AUTOLINK_RE.fullmatch(inner) or _EMAIL_AUTOLINK_RE.fullmatch(inner))
+
+
 @dataclass
 class _InlineFlags:
     noindent: bool = False
@@ -500,7 +523,7 @@ class _MarkdownParser:
                     i = (end_comment + 3) if end_comment != -1 else (i + 4)
                     continue
                 end = _find_tag_end(raw, i + 1)
-                if end is not None:
+                if end is not None and _looks_like_angle_markup(raw, i, end):
                     inner = raw[i + 1 : end].strip()
                     closing = inner.startswith("/")
                     core = inner.lstrip("/").strip().rstrip("/").strip()
@@ -622,7 +645,7 @@ class _MarkdownParser:
                     continue
             if ch == "<":
                 tag_end = _find_tag_end(raw, i + 1)
-                if tag_end is not None:
+                if tag_end is not None and _looks_like_angle_markup(raw, i, tag_end):
                     # HTML 标签/属性里的 $$ 不是公式（如 <img alt="$$x$$">）。
                     i = tag_end + 1
                     continue
@@ -837,7 +860,7 @@ class _MarkdownParser:
         while i < n and lines[i].strip() and "|" in lines[i]:
             if self._is_block_start(lines, i) and not lines[i].lstrip().startswith("|"):
                 # 允许无前导 | 的表格行；仅明显的其他块才中断
-                pass
+                break
             body_rows.append([c.strip() for c in _split_table_cells(lines[i].strip())])
             i += 1
         ncols = max([len(header_cells), len(body_rows[0]) if body_rows else 0] + [len(r) for r in body_rows] + [len(delim_cells)])
@@ -1135,17 +1158,14 @@ class _MarkdownParser:
                             i = end + 3
                             continue
                     end = _find_tag_end(s, i + 1)
+                    if end is not None and not _looks_like_angle_markup(s, i, end):
+                        end = None
                     if end is not None:
                         tag = s[i + 1 : end].strip()
                         # CommonMark 自动链接：<https://…> / <mailto:…> / <user@example.com>
                         if not tag.startswith("/") and (
-                            re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*", tag)
-                            or re.fullmatch(
-                                r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
-                                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-                                r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",
-                                tag,
-                            )
+                            _URI_AUTOLINK_RE.fullmatch(tag)
+                            or _EMAIL_AUTOLINK_RE.fullmatch(tag)
                         ):
                             add(tag)
                             i = end + 1

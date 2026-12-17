@@ -13,7 +13,7 @@
 | M0 基线（`main@6f7263d`） | `289 passed, 1 skipped in 40.17s`（记录见 `docs/2026-12-17-baseline-pytest.txt`） |
 | Phase 1 后阶段性全量 | `417 passed, 1 skipped in 42.31s` |
 | 首次最终全量 | `420 passed, 1 skipped in 44.54s`（唯一 skip 为仓库原有跳过项） |
-| Review 加固后全量 | **`437 passed, 1 skipped in 25.33s`**（补齐边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
+| Review 加固后全量 | **`441 passed, 1 skipped in 25.94s`**（补齐边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
 | Windows 打包 | `build.ps1` 成功；`dist/HandWriteSim.exe` ≈59.6 MB + `dist/HandWriteSim-windows-x86_64.zip`；打包 GUI 以 `QT_QPA_PLATFORM=offscreen` 启动后稳定运行（随后清理进程） |
 
 **默认行为回归**：不启用 `grid` / `sdt_enabled` / `ink` 时，旧预设与旧渲染路径保持原行为；关闭/无效果 ink 时与旧输出逐像素一致，并已用开关对照测试锁定。
@@ -87,6 +87,7 @@
 - **Markdown**：行内 `<p>`/`</p>`/`<newpage>` 真正拆段（代码 span/行内公式/链接目的地/HTML 标签内除外）；HTML 属性与链接 URL 中的 `$$` 不再触发块级公式；补 Setext 标题、自动链接、下划线/三重强调、删除线与 ATX 闭合 `#` 规则。
 - **GUI**：每段插入前重置 `QTextCharFormat`，修复标题字号和 `no_math` 向后续普通段落泄漏；`apply_params` 对非法 grid/ink 先校验且 `finally` 恢复内部标志；旧预设/换背景清空失效格子控件（含未启用状态）。
 - **引擎**：混合区域样式/颜色/打印体统一走分层通道（ink 启用时打印体仍直写，不参与后处理）；SDT 强制 float32 C 顺序；层顺序去除哈希随机化依赖；CLI `detect-grid` 对损坏/非图片文件返回 1 并给出可操作提示。
+- **第二轮复核补充**：Markdown 中 `1 < 2 $$x$$ 3 > 2` 这类比较式里的 `<` 不再被误吞成 HTML 标签，`$$` 公式与 `<p>` 仍能正确识别；表格遇后续块级起始行及时结束；单 Run 默认样式、`Paragraph.text` 为空的段落/区域改由 Run 文本排版，不再因回落 plain 丢字；仅含 `region.paragraphs`（`region.text` 为空）的区域也计入导出校验的正文内容。
 
 ## 4. 复现命令
 

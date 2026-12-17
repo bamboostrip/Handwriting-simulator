@@ -31,6 +31,7 @@
 - **Markdown 解析边界**：行内 `<p>` / `</p>` / `<newpage>` 按 Rust 语义拆段（代码 span、行内公式、链接目的地与 HTML 标签内部除外）；HTML 属性与链接 URL 里的 `$$` 不再误触发块级公式；补齐 Setext 标题、自动链接、下划线/三重强调、删除线与 ATX 标题闭合 `#` 的 CommonMark 规则；缩进 4 空格的行不再误中断普通段落。
 - **GUI 与预设**：导入 Markdown（及任意富文本回填）时每段前重置字符格式，修复标题字号、代码 `no_math` 泄漏到后续普通段落；载入无 `grid` 的旧预设或更换背景时（即使格子当前未勾选）清空旧格距控件；非法 `grid`/`ink` 预设拒绝回填而不被 QSpinBox 静默截断；`apply_params` 异常时恢复内部标志；重新启用合法格子时刷新状态行。
 - **引擎与算法**：混合段落/区域按 Run 首次出现顺序分层，消除 `PYTHONHASHSEED` 对层扰动/墨迹种子的影响；手写区域内单 Run 样式与打印体 Run 统一走分层渲染，打印体不参与 SDT 与 ink；SDT 解析严格限制 float32 C 顺序；`postprocess_alpha` 与 `blend_alpha` 一致拒绝浮点 alpha；`detect-grid` 对损坏/非图片文件返回退出码 1 并提示手动填写。
+- **第二轮复核**：Markdown 比较式里的 `<`（如 `1 < 2 $$x$$ 3 > 2`）不再被当作 HTML 标签吞掉公式或 `<p>`；表格体遇后续块级结构正确结束；单 Run 默认样式且 `Paragraph.text` 为空时改用 Run 文本排版（主段落/区域均生效），仅含区域段落（`region.text` 为空）的内容也会被导出校验正确识别。
 
 ### Docs
 

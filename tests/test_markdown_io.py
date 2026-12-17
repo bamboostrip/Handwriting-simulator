@@ -387,3 +387,27 @@ def test_indented_line_does_not_interrupt_paragraph_into_code_block() -> None:
     assert mi.paragraphs[0].runs is None  # 段落续行，不是 no_math 代码块
     assert mi.paragraphs[1].text == "code"
     assert mi.paragraphs[1].runs and all(r.no_math for r in mi.paragraphs[1].runs)
+
+
+def test_comparison_angle_brackets_do_not_swallow_display_math_or_p_tags() -> None:
+    mi = parse_markdown("1 < 2 $$x$$ 3 > 2", 36)
+    assert [p.text for p in mi.paragraphs] == ["1 < 2", "\\[x\\]", "3 > 2"]
+    assert mi.paragraphs[1].align == "center"
+    assert len(mi.warnings) == 1
+
+    mi2 = parse_markdown("甲 < 乙 <p>丙</p> 丁 > 戊", 36)
+    assert [p.text for p in mi2.paragraphs] == ["甲 < 乙", "丙", "丁 > 戊"]
+    assert mi2.warnings == []
+
+    mi3 = parse_markdown("1 < 2 > 0，<123@example.com>", 36)
+    assert texts(mi3) == ["1 < 2 > 0，123@example.com"]
+
+
+def test_table_body_stops_at_following_block_start() -> None:
+    md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n# 标题 | 仍应是标题\n\n正文"
+    mi = parse_markdown(md, 36)
+    t = texts(mi)
+    assert any("1" in s and "2" in s for s in t[:4])
+    heading = next(p for p in mi.paragraphs if p.text == "标题 | 仍应是标题")
+    assert heading.runs and heading.runs[0].font_size == pytest.approx(57.6)
+    assert texts(mi)[-1] == "正文"

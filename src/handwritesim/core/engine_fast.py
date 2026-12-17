@@ -2039,7 +2039,8 @@ class FastEngine:
         ] = []
         for index, region in enumerate(params.regions or []):
             has_text = bool(region.text.strip()) or (
-                bool(region.paragraphs) and any(p.plain_text().strip() for p in region.paragraphs)
+                bool(region.paragraphs)
+                and any(p.plain_text().strip() or p.text.strip() for p in region.paragraphs)
             )
             if not has_text:
                 continue
@@ -2284,7 +2285,9 @@ class FastEngine:
 
         all_lines: list[tuple[np.ndarray | None, float]] = []
         for para in params.paragraphs or []:
-            lines = _layout_paragraph_plain(params, rand, para, width, sdt=sdt)
+            # 与 mixed 路径保持一致：单 Run 但段落 text 为空时也要使用 Run 文本，
+            # 不能直接退回只读 Paragraph.text 的 plain 实现而丢字。
+            lines = _layout_paragraph(params, rand, para, width, sdt=sdt)
             # _layout_paragraph 可能返回混合类型，但此方法仅处理 plain，混排走 _mixed 分支
             # 为兼容，过滤 dict 类型
             filtered: list[tuple[np.ndarray | None, float]] = []
