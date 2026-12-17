@@ -147,3 +147,24 @@ def test_markdown_import_without_existing_content_no_confirm_and_cancel_dialog(
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: ("", ""))
     window._import_markdown()
     assert window._ui.textEdit.toPlainText() == before
+
+
+def test_plain_paragraph_after_styled_heading_code_does_not_inherit_format(window) -> None:
+    """回归：insertBlock 沿用段末字符格式，标题/代码字号和 no_math 会泄漏到后续普通段。"""
+    from handwritesim.core.markdown_io import parse_markdown
+
+    md = (
+        "# 标题\n\n普通正文一。\n\n## 二级标题\n\n普通正文二。\n\n"
+        "```python\nprint(1)\n```\n\n结尾普通段。\n"
+    )
+    imported = parse_markdown(md, 36)
+    window._set_paragraphs(imported.paragraphs)
+    got = window._collect_paragraphs()
+    assert [p.text for p in got] == [p.text for p in imported.paragraphs]
+    by_text = {p.text: p for p in got}
+    assert by_text["标题"].runs and by_text["标题"].runs[0].font_size == pytest.approx(57.6)
+    assert by_text["二级标题"].runs and by_text["二级标题"].runs[0].font_size == pytest.approx(50.4)
+    for plain in ("普通正文一。", "普通正文二。", "结尾普通段。"):
+        p = by_text[plain]
+        assert not p.runs, (plain, p.runs)
+    assert by_text["print(1)"].runs and by_text["print(1)"].runs[0].no_math is True

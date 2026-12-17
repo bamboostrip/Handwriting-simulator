@@ -168,6 +168,62 @@ def test_changing_background_invalidates_enabled_grid(window, tmp_path: Path) ->
     assert "失效" in ui.label_grid_info.text() or "重新识别" in ui.label_grid_info.text()
 
 
+def test_disabled_grid_is_still_cleared_on_background_change(window, tmp_path: Path) -> None:
+    """旧格距不能通过“关掉再换纸再打开”绕过失效逻辑。"""
+    ui = window._ui
+    _set_valid_grid(ui, x0=10.0, y0=20.0, w=60.0, h=60.0, step=80.0, cols=2, rows=2)
+    ui.checkBox_grid.setChecked(False)  # 手动关闭，旧几何仍在控件里
+    new_bg = tmp_path / "new_paper.png"
+    Image.new("RGB", (400, 300), "white").save(new_bg)
+    ui.lineEdit_2.setText(str(new_bg))
+    assert "失效" in ui.label_grid_info.text()
+    # 重新勾选也不能套用上一张纸的格距：几何已清空 -> 待完善，校验拒绝
+    ui.checkBox_grid.setChecked(True)
+    params = window.collect_params()
+    assert params.grid is not None and not params.grid.is_valid()
+    with pytest.raises(HandwritingParams.ValidationError, match="格子对齐参数无效"):
+        params.validate(require_text=False)
+
+
+def test_loading_preset_without_grid_clears_previous_grid_controls(window, tmp_path: Path) -> None:
+    ui = window._ui
+    _set_valid_grid(ui, x0=10.0, y0=20.0, w=60.0, h=60.0, step=80.0, cols=2, rows=2)
+    old = window.collect_params()
+    old.font_path = _font()
+    old.background_path = ui.lineEdit_2.text()
+    window.apply_params(old)
+    assert window.collect_params().grid is not None
+    # 载入无 grid 的旧版预设
+    plain = HandwritingParams(font_path=_font(), background_path=old.background_path)
+    window.apply_params(plain)
+    assert ui.checkBox_grid.isChecked() is False
+    assert window.collect_params().grid is None
+    assert ui.doubleSpinBox_grid_cell_w.value() == 0.0
+    assert ui.spinBox_grid_cols.value() == 0
+    # 再次勾选不会复用旧格距
+    ui.checkBox_grid.setChecked(True)
+    g = window.collect_params().grid
+    assert g is not None and not g.is_valid()
+
+
+def test_apply_params_rejects_invalid_ink_without_stuck_flags(window) -> None:
+    bad = HandwritingParams(
+        font_path=_font(),
+        background_path=window._ui.lineEdit_2.text(),
+        ink=InkParams(elasticity=5.0),
+    )
+    before = window.collect_params()
+    with pytest.raises(HandwritingParams.ValidationError, match="墨迹参数无效"):
+        window.apply_params(bad)
+    assert window._applying_params is False
+    assert window._applying_grid is False
+    # 非法预设被拒绝且不会把非法值截断后悄悄应用到界面
+    assert window.collect_params().ink == before.ink
+    # 合法回填后可正常再次应用
+    window.apply_params(before)
+    assert window._applying_params is False
+
+
 def test_manual_grid_edit_updates_info_and_invalid_blocks_preview(window, monkeypatch) -> None:
     ui = window._ui
     _set_valid_grid(ui)
@@ -181,6 +237,16 @@ def test_manual_grid_edit_updates_info_and_invalid_blocks_preview(window, monkey
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
     window._on_preview()
     assert started == [], "非法 grid 不能进入渲染线程"
+
+
+def test_toggling_grid_off_and_on_refreshes_info_label(window) -> None:
+    ui = window._ui
+    _set_valid_grid(ui, x0=10.0, y0=20.0, w=60.0, h=60.0, step=80.0, cols=2, rows=2)
+    ui.checkBox_grid.setChecked(False)
+    assert "未启用" in ui.label_grid_info.text()
+    ui.checkBox_grid.setChecked(True)
+    assert "未启用" not in ui.label_grid_info.text()
+    assert "格宽 60.00" in ui.label_grid_info.text()
 
 
 def test_downsample_preserves_grid_floats_and_new_fields(window, tmp_path: Path) -> None:

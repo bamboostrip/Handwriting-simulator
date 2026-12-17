@@ -239,21 +239,22 @@ class _MarkdownParser:
                 i += 1
                 continue
 
-            # ATX 标题
-            m = re.match(r"^(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$", stripped)
+            # ATX 标题（闭合 # 只在空白分隔时剥离，`# C#` 保留末尾 #）
+            m = re.match(r"^(#{1,6})(?:[ \t]+(.*?))?[ \t]*$", stripped)
             if m:
                 level = len(m.group(1))
-                raw_heading = (m.group(2) or "").strip()
-                spans, flags = self._parse_inline(raw_heading)
+                raw_after = stripped[len(m.group(1)) :].strip()
+                raw_heading = re.sub(r"[ \t]+#+[ \t]*$", "", raw_after).strip()
+                if re.fullmatch(r"#+", raw_heading):
+                    raw_heading = ""
                 size = _font_size_scaled(self.font_size, heading_scale(level))
-                p = self._paragraph_from_spans(
-                    spans, "left", 0.0, run_font_size=size,
+                ps, noindent_next = self._inline_paragraphs(
+                    raw_heading,
+                    default_indent=0.0,
+                    run_font_size=size,
+                    noindent_next=False,
                 )
-                if flags.noindent_after_body:
-                    noindent_next = True
-                else:
-                    noindent_next = False
-                out.append(p)
+                out.extend(ps)
                 i += 1
                 continue
 
@@ -328,11 +329,28 @@ class _MarkdownParser:
                 out.extend(parsed)
                 continue
 
+            # Setext 标题（下一行 === / ---）
+            setext = self._detect_setext(lines, i)
+            if setext is not None:
+                raw_heading, underline, next_i = setext
+                level = 1 if underline.startswith("=") else 2
+                size = _font_size_scaled(self.font_size, heading_scale(level))
+                ps, noindent_next = self._inline_paragraphs(
+                    raw_heading,
+                    default_indent=0.0,
+                    run_font_size=size,
+                    noindent_next=False,
+                )
+                out.extend(ps)
+                i = next_i
+                continue
+
             # 普通段落：直到空行或另一个块开始
             para_lines: list[str] = [lines[i]]
             i += 1
             while i < n and lines[i].strip():
-                if self._is_block_start(lines, i):
+                # 缩进 4 空格的行不能中断段落（只有从块首开始才算缩进代码）。
+                if self._indent_of(lines[i]) < 4 and self._is_block_start(lines, i):
                     break
                 para_lines.append(lines[i])
                 i += 1
@@ -343,12 +361,12 @@ class _MarkdownParser:
             # 行内 $$…$$：CommonMark math 视作独立块级公式（前后文字拆段）。
             pieces = self._split_inline_display_math(raw)
             if len(pieces) == 1:
-                spans, flags = self._parse_inline(raw)
-                zero_indent = noindent_next or flags.noindent
-                indent = 0.0 if zero_indent else self.font_size * BODY_INDENT_EM
-                p = self._paragraph_from_spans(spans, "left", indent)
-                out.append(p)
-                noindent_next = bool(flags.noindent_after_body)
+                ps, noindent_next = self._inline_paragraphs(
+                    raw,
+                    default_indent=self.font_size * BODY_INDENT_EM,
+                    noindent_next=noindent_next,
+                )
+                out.extend(ps)
             else:
                 for kind, content in pieces:
                     if kind == "display":
@@ -362,12 +380,147 @@ class _MarkdownParser:
                         content = content.strip()
                         if not content:
                             continue
-                        spans, flags = self._parse_inline(content)
-                        zero_indent = noindent_next or flags.noindent
-                        indent = 0.0 if zero_indent else self.font_size * BODY_INDENT_EM
-                        out.append(self._paragraph_from_spans(spans, "left", indent))
-                        noindent_next = bool(flags.noindent_after_body)
+                        ps, noindent_next = self._inline_paragraphs(
+                            content,
+                            default_indent=self.font_size * BODY_INDENT_EM,
+                            noindent_next=noindent_next,
+                        )
+                        out.extend(ps)
         return out
+
+    def _detect_setext(self, lines: list[str], i: int) -> tuple[str, str, int] | None:
+        """从 i 起识别「段落实行 + ===/--- 下划线」的 Setext 标题。"""
+        j = i
+        n = len(lines)
+        para_lines: list[str] = []
+        while j < n and lines[j].strip():
+            if j > i and re.fullmatch(r" {0,3}(=+|-+)[ \t]*", lines[j]):
+                raw = "\n".join(para_lines).strip()
+                if raw:
+                    return raw, lines[j].strip(), j + 1
+                return None
+            if j > i and self._indent_of(lines[j]) < 4 and self._is_block_start(lines, j):
+                return None
+            para_lines.append(lines[j])
+            j += 1
+        return None
+
+    def _inline_paragraphs(
+        self,
+        raw: str,
+        *,
+        default_indent: float,
+        run_font_size: float | None = None,
+        noindent_next: bool = False,
+    ) -> tuple[list[Paragraph], bool]:
+        """行内解析并按 HTML ``<p>`` / ``<newpage>`` 拆成多个段落。"""
+        result: list[Paragraph] = []
+        for segment in self._split_inline_html_blocks(raw):
+            segment = segment.strip()
+            if not segment:
+                continue
+            spans, flags = self._parse_inline(segment)
+            if not any(text for text, _ in spans):
+                if flags.noindent_after_body:
+                    noindent_next = True
+                continue
+            if run_font_size is not None:
+                indent = 0.0
+            else:
+                indent = 0.0 if (noindent_next or flags.noindent) else default_indent
+            result.append(
+                self._paragraph_from_spans(
+                    spans, "left", indent, run_font_size=run_font_size
+                )
+            )
+            noindent_next = bool(flags.noindent_after_body)
+        return result, noindent_next
+
+    def _split_inline_html_blocks(self, raw: str) -> list[str]:
+        """在代码 span 之外按 ``<p>`` / ``</p>`` / ``<newpage>`` 切段。"""
+        segments: list[str] = []
+        last = 0
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if ch == "\\":
+                if i + 1 < n and raw[i + 1] in "([":
+                    close = "\\)" if raw[i + 1] == "(" else "\\]"
+                    end_math = raw.find(close, i + 2)
+                    i = (end_math + 2) if end_math != -1 else (i + 2)
+                    continue
+                i += 2
+                continue
+            if ch == "$":
+                if i + 1 < n and raw[i + 1] == "$":
+                    end_display = raw.find("$$", i + 2)
+                    i = (end_display + 2) if end_display != -1 else (i + 2)
+                    continue
+                j = i + 1
+                while j < n:
+                    if raw[j] == "\\":
+                        j += 2
+                        continue
+                    if raw[j] == "$":
+                        break
+                    j += 1
+                if j < n and raw[j] == "$":
+                    i = j + 1
+                    continue
+                i += 1
+                continue
+            if ch == "]" and i + 1 < n and raw[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                while j < n:
+                    if raw[j] == "\\":
+                        j += 2
+                        continue
+                    if raw[j] == "(":
+                        depth += 1
+                    elif raw[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                if depth == 0:
+                    i = j + 1
+                    continue
+            if ch == "`":
+                run = 1
+                while i + run < n and raw[i + run] == "`":
+                    run += 1
+                end = self._find_backtick_close(raw, i + run, run)
+                i = (end + run) if end is not None else (i + run)
+                continue
+            if ch == "<":
+                if raw.startswith("<!--", i):
+                    end_comment = raw.find("-->", i + 4)
+                    i = (end_comment + 3) if end_comment != -1 else (i + 4)
+                    continue
+                end = _find_tag_end(raw, i + 1)
+                if end is not None:
+                    inner = raw[i + 1 : end].strip()
+                    closing = inner.startswith("/")
+                    core = inner.lstrip("/").strip().rstrip("/").strip()
+                    name = re.split(r"[\s/>]", core, maxsplit=1)[0].lower() if core else ""
+                    if name == "p" or (name == "newpage" and not closing):
+                        if i > last:
+                            segments.append(raw[last:i])
+                        if name == "newpage":
+                            self.warn(NEWPAGE_WARNING)
+                        i = end + 1
+                        last = i
+                        continue
+                    i = end + 1
+                    continue
+            i += 1
+        if last < n:
+            segments.append(raw[last:])
+        elif not segments and last == 0:
+            segments.append(raw)
+        return segments
 
     def _is_block_start(self, lines: list[str], i: int) -> bool:
         line = lines[i]
@@ -404,7 +557,6 @@ class _MarkdownParser:
 
     def _parse_display_math_block(self, lines: list[str], i: int) -> tuple[list[Paragraph], int]:
         out: list[Paragraph] = []
-        stripped = lines[i].lstrip(" ").lstrip("$")
         # 计算开头 $$ 后剩余内容（保留空格）
         after_open = lines[i].lstrip(" ")[2:]
         # 单行闭合：$$...$$
@@ -415,9 +567,11 @@ class _MarkdownParser:
                 out.append(p)
             i += 1
             if remainder.strip():
-                spans, flags = self._parse_inline(remainder.strip())
-                indent = 0.0 if flags.noindent else self.font_size * BODY_INDENT_EM
-                out.append(self._paragraph_from_spans(spans, "left", indent))
+                ps, _ = self._inline_paragraphs(
+                    remainder,
+                    default_indent=self.font_size * BODY_INDENT_EM,
+                )
+                out.extend(ps)
             return out, i
         content_lines = [after_open]
         i += 1
@@ -437,9 +591,11 @@ class _MarkdownParser:
         if p is not None:
             out.append(p)
         if remainder.strip():
-            spans, flags = self._parse_inline(remainder.strip())
-            indent = 0.0 if flags.noindent else self.font_size * BODY_INDENT_EM
-            out.append(self._paragraph_from_spans(spans, "left", indent))
+            ps, _ = self._inline_paragraphs(
+                remainder,
+                default_indent=self.font_size * BODY_INDENT_EM,
+            )
+            out.extend(ps)
         return out, i
 
     def _split_inline_display_math(self, raw: str) -> list[tuple[str, str]]:
@@ -459,8 +615,58 @@ class _MarkdownParser:
                     continue
                 i += run
                 continue
+            if raw.startswith("<!--", i):
+                end_comment = raw.find("-->", i + 4)
+                if end_comment != -1:
+                    i = end_comment + 3
+                    continue
+            if ch == "<":
+                tag_end = _find_tag_end(raw, i + 1)
+                if tag_end is not None:
+                    # HTML 标签/属性里的 $$ 不是公式（如 <img alt="$$x$$">）。
+                    i = tag_end + 1
+                    continue
+            if ch == "]" and i + 1 < n and raw[i + 1] == "(":
+                # 链接目的地里的 $$ 同样按 URL 字面量跳过。
+                depth = 1
+                j = i + 2
+                while j < n:
+                    if raw[j] == "\\":
+                        j += 2
+                        continue
+                    if raw[j] == "(":
+                        depth += 1
+                    elif raw[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                if depth == 0:
+                    i = j + 1
+                    continue
             if ch == "\\":
+                if i + 1 < n and raw[i + 1] in "([":
+                    close = "\\)" if raw[i + 1] == "(" else "\\]"
+                    end_math = raw.find(close, i + 2)
+                    i = (end_math + 2) if end_math != -1 else (i + 2)
+                    continue
                 i += 2
+                continue
+            if ch == "$" and not raw.startswith("$$", i):
+                j = i + 1
+                while j < n:
+                    if raw[j] == "\\":
+                        j += 2
+                        continue
+                    if raw[j] == "$":
+                        break
+                    j += 1
+                if j < n and raw[j] == "$":
+                    inner = raw[i + 1 : j]
+                    if inner and not inner[0].isspace() and not inner[-1].isspace():
+                        i = j + 1
+                        continue
+                i += 1
                 continue
             if raw.startswith("$$", i):
                 j = raw.find("$$", i + 2)
@@ -931,6 +1137,19 @@ class _MarkdownParser:
                     end = _find_tag_end(s, i + 1)
                     if end is not None:
                         tag = s[i + 1 : end].strip()
+                        # CommonMark 自动链接：<https://…> / <mailto:…> / <user@example.com>
+                        if not tag.startswith("/") and (
+                            re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*", tag)
+                            or re.fullmatch(
+                                r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+                                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                                r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",
+                                tag,
+                            )
+                        ):
+                            add(tag)
+                            i = end + 1
+                            continue
                         low = tag.lower()
                         closing = low.startswith("/")
                         name = low.lstrip("/").strip()
@@ -957,21 +1176,27 @@ class _MarkdownParser:
 
                 # ---- 强调 / 删除线：去掉标记保留文字 ----
                 if ch in "*_~":
-                    marker = ch * 2 if i + 1 < n and s[i + 1] == ch else ch
-                    if marker in ("**", "__", "~~", "*", "_"):
-                        # 单下划线不当作行内强调（避免误伤 snake_case）
-                        if len(marker) == 1 and marker == "_":
-                            add("_")
-                            i += 1
-                            continue
-                        j = s.find(marker, i + len(marker))
-                        if j != -1 and j > i + len(marker):
-                            inner = s[i + len(marker) : j]
+                    run_end = i
+                    while run_end < n and s[run_end] == ch and run_end - i < 3:
+                        run_end += 1
+                    run = run_end - i
+                    marker = ch * run
+                    # 单波浪线保留字面量；下划线不能夹在字母数字之间（避免误伤 snake_case）。
+                    literal_marker = ch == "~" and run < 2
+                    if ch == "_" and run <= 2:
+                        prev_ch = s[i - 1] if i > 0 else ""
+                        next_ch = s[run_end] if run_end < n else ""
+                        if prev_ch.isalnum() and next_ch.isalnum():
+                            literal_marker = True
+                    if not literal_marker:
+                        j = s.find(marker, run_end)
+                        if j != -1 and j > run_end:
+                            inner = s[run_end:j]
                             parse_sequence(inner, allow_html=allow_html)
-                            i = j + len(marker)
+                            i = j + run
                             continue
                     add(marker)
-                    i += len(marker)
+                    i = run_end
                     continue
 
                 # ---- 软换行 / 硬换行 ----

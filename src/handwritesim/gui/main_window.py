@@ -510,6 +510,9 @@ class MainWindow(QMainWindow):
             if para.first_line_indent:
                 bfmt.setTextIndent(para.first_line_indent)
             cursor.setBlockFormat(bfmt)
+            # 每个新块先清空字符格式：insertBlock 会沿用上一段末尾 run 的字号/no_math
+            # 等 UserProperty；不重置会把标题字号或代码标记泄漏到后续普通段落。
+            cursor.setCharFormat(QTextCharFormat())
             # 若含 runs，按角色逐段插入并附背景色与 UserProperty（含字体信息以便打印体沿用原文系统字体及加粗）
             if para.runs:
                 for run in para.runs:
@@ -1295,8 +1298,11 @@ class MainWindow(QMainWindow):
             self._grid_background_path = self._ui.lineEdit_2.text().strip()
             if not self._grid_from_ui().is_valid():
                 self._ui.label_grid_info.setText("已启用格子对齐：请填写有效参数，或点击“按背景识别格子”")
+            else:
+                # 重新勾选已有合法参数时刷新状态行，避免仍显示“未启用/失效”。
+                self._on_grid_param_edited()
         else:
-            self._grid_background_path = None
+            # 手动关闭不清除归属记录：之后换背景仍能发现旧格距失效并清空。
             self._ui.label_grid_info.setText("未启用格子对齐")
 
     def _on_grid_param_edited(self, *_args) -> None:
@@ -1315,12 +1321,15 @@ class MainWindow(QMainWindow):
             self._grid_background_path = self._ui.lineEdit_2.text().strip()
 
     def _on_background_changed(self, *_args) -> None:
-        """换背景时旧格子结果失效：取消启用并要求重新识别/手填，避免旧格距套新纸。"""
+        """换背景时旧格子结果失效：无论当前是否启用都清空旧格距，避免再启用时套新纸。"""
         if self._applying_params:
             return
         new_bg = self._ui.lineEdit_2.text().strip()
-        if self._ui.checkBox_grid.isChecked() and self._grid_background_path != new_bg:
-            self._ui.checkBox_grid.setChecked(False)
+        if self._grid_background_path is not None and self._grid_background_path != new_bg:
+            self._set_grid_controls(GridLayout())
+            if self._ui.checkBox_grid.isChecked():
+                self._ui.checkBox_grid.setChecked(False)
+            self._grid_background_path = None
             self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
 
     def _detect_grid_from_background(self) -> None:
@@ -1518,11 +1527,35 @@ class MainWindow(QMainWindow):
                 paras.append(Paragraph(text=plain or raw, align=align, first_line_indent=int(fmt.textIndent()), runs=runs))
         return paras if has_text else []
 
+    @staticmethod
+    def _validate_ui_preset_fields(p: HandwritingParams) -> None:
+        """回填前检查新字段类型/范围，避免 QSpinBox 范围截断把非法预设悄悄改值。"""
+        if p.grid is not None:
+            if not isinstance(p.grid, GridLayout):
+                raise HandwritingParams.ValidationError("预设中的 grid 必须是 GridLayout 或 null")
+            error = p.grid.validation_error()
+            if error:
+                raise HandwritingParams.ValidationError(f"格子对齐参数无效：{error}")
+        if p.ink is not None:
+            if not isinstance(p.ink, InkParams):
+                raise HandwritingParams.ValidationError("预设中的 ink 必须是 InkParams 或 null")
+            try:
+                p.ink.validate()
+            except ValueError as exc:
+                raise HandwritingParams.ValidationError(f"墨迹参数无效：{exc}") from exc
+
     def apply_params(self, p: HandwritingParams) -> None:
-        """将 HandwritingParams 回填到界面控件。"""
-        ui = self._ui
+        """将 HandwritingParams 回填到界面控件（异常时也恢复内部回填标志）。"""
+        self._validate_ui_preset_fields(p)
         previous_applying = self._applying_params
         self._applying_params = True
+        try:
+            self._apply_params_impl(p)
+        finally:
+            self._applying_params = previous_applying
+
+    def _apply_params_impl(self, p: HandwritingParams) -> None:
+        ui = self._ui
         # 角色回填
         if p.roles is not None:
             self._roles = [copy.copy(r) for r in p.roles]
@@ -1568,6 +1601,8 @@ class MainWindow(QMainWindow):
                 )
             else:
                 ui.checkBox_grid.setChecked(False)
+                # 旧预设无 grid：清空控件残留，避免用户重新勾选时套用上一份预设的格距。
+                self._set_grid_controls(GridLayout())
                 self._grid_background_path = None
                 ui.label_grid_info.setText("未启用格子对齐")
             self._refresh_grid_controls()
@@ -1590,7 +1625,6 @@ class MainWindow(QMainWindow):
             ui.doubleSpinBox_ink_dry_probability.setValue(0.60)
             ui.doubleSpinBox_ink_dry_opacity.setValue(0.55)
         self._refresh_experimental_controls()
-        self._applying_params = previous_applying
 
     @staticmethod
     def _int_of(widget, default: int) -> int:

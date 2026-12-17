@@ -301,9 +301,14 @@ def postprocess_alpha(
     seed: int,
 ) -> np.ndarray:
     """对 alpha 做效果处理并返回新数组（不修改调用方输入）。"""
-    work = np.asarray(alpha, dtype=np.uint8).copy()
-    if work.ndim != 2:
+    arr = np.asarray(alpha)
+    if arr.ndim != 2:
         raise ValueError("alpha 必须是二维数组")
+    if arr.dtype != np.uint8:
+        if np.issubdtype(arr.dtype, np.floating):
+            raise TypeError("alpha 必须是 uint8 0..255 覆盖率数组")
+        arr = arr.astype(np.uint8, copy=False)
+    work = arr.copy()
     if effects is None or not effects.is_active():
         return work
     bbox = ink_bbox(work)

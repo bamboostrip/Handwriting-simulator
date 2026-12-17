@@ -71,6 +71,8 @@ def _validate_npy_array(arr: Any) -> np.ndarray:
         raise SdtError(f"不支持的 npy dtype：{arr.dtype}（只支持 float32）")
     if arr.ndim != 2:
         raise SdtError(f"npy 轨迹必须是二维数组（当前 shape={arr.shape}）")
+    if not arr.flags["C_CONTIGUOUS"]:
+        raise SdtError("npy 轨迹只支持 C 顺序（不支持 Fortran order）")
     if arr.shape[1] < 4:
         raise SdtError(f"npy 轨迹列数不足 4（当前 {arr.shape[1]}）")
     if arr.shape[0] > MAX_GLYPH_FILE_BYTES // (arr.shape[1] * 4) + 1:

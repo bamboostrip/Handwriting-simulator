@@ -388,7 +388,7 @@ Handwriting-simulator/
 
 ### Markdown 导入
 
-`core/markdown_io.py` 以标准库解析 Markdown 为现有 `Paragraph`/`TextRun`（不引入第三方解析器）：标题按级别映射 `run.font_size`，正文默认首行缩进 2em，引用/列表/代码/表格等前缀与字号映射到现有 IR；公式（`$…$`、`$$…$$`、`\(…\)`、`\[…\]`）保留源码并给去重 warning，代码/字面量 `$` 设置 `no_math=True`，表格按显示宽度用空格/`─┼─` 近似对齐。`<newpage>` 忽略并 warning。
+`core/markdown_io.py` 以标准库解析 Markdown 为现有 `Paragraph`/`TextRun`（不引入第三方解析器）：ATX / Setext 标题按级别映射 `run.font_size`，正文默认首行缩进 2em，引用/列表/表格等前缀映射到现有 IR；支持自动链接、下划线/删除线/三重强调与 `<br>`、`<p>`（行内也可拆段）、`<noindent>`、`<img>` 等基础 HTML。公式（`$…$`、`$$…$$`、`\(…\)`、`\[…\]`）保留源码并给去重 warning，围栏/缩进代码、行内代码、HTML 属性与链接 URL 中的 `$` 不误判，代码/字面量 `$` 设置 `no_math=True`，表格按显示宽度用空格/`─┼─` 近似对齐。`<newpage>` 忽略并 warning。
 
 ### SDT 轨迹与墨迹后处理（实验）
 

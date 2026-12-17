@@ -198,6 +198,19 @@ def test_sdt_empty_pack_is_explicitly_rejected(tmp_path: Path) -> None:
         params.validate(require_text=False)
 
 
+def test_sdt_field_types_are_validated_without_attribute_error(tmp_path: Path) -> None:
+    base = dict(font_path=_font(), background_path=_bg(tmp_path))
+    for field, value, match in (
+        ("sdt_enabled", "yes", "sdt_enabled"),
+        ("sdt_enabled", 1, "sdt_enabled"),
+        ("sdt_pack_path", 123, "sdt_pack_path"),
+        ("sdt_pack_path", None, "sdt_pack_path"),
+    ):
+        params = HandwritingParams(**{**base, field: value})
+        with pytest.raises(HandwritingParams.ValidationError, match=match):
+            params.validate(require_text=False)
+
+
 # ---------------------------------------------------------------------------
 # 纯文本格子排版
 # ---------------------------------------------------------------------------

@@ -182,6 +182,50 @@ def test_sdt_printed_role_and_region_are_excluded(tmp_path: Path) -> None:
     assert not np.array_equal(rnew[:, 120:], rold[:, 120:]), "手写区域应走 SDT"
 
 
+def test_sdt_and_ink_skip_printed_single_run_inside_region_paragraphs(tmp_path: Path) -> None:
+    pack = _make_pack(tmp_path)
+    reg = TextRegion(
+        x=10,
+        y=10,
+        w=180,
+        h=70,
+        text="",
+        printed=False,
+        font_size=36,
+        perturb_x_sigma=0,
+        perturb_y_sigma=0,
+        perturb_theta_sigma=0.0,
+        font_size_sigma=0,
+        paragraphs=[
+            Paragraph(text="", runs=[TextRun(text="一", role_id=1, color="#cc0000")])
+        ],
+    )
+    base = _base(tmp_path, "", size=(260, 100))
+    base.left_margin = base.right_margin = 0
+    base.top_margin = base.bottom_margin = 0
+    base.word_spacing = 0
+    base.line_spacing = 0
+    base.regions = [reg]
+    old = _arr(_img(base))
+    p = _base(tmp_path, "", size=(260, 100))
+    p.left_margin = p.right_margin = 0
+    p.top_margin = p.bottom_margin = 0
+    p.word_spacing = 0
+    p.line_spacing = 0
+    p.regions = [reg]
+    p.sdt_enabled = True
+    p.sdt_pack_path = str(pack)
+    p.ink = InkParams(
+        enabled=True,
+        elasticity=0.0,
+        density_jitter=0.5,
+        dry_brush_probability=1.0,
+        dry_brush_min_opacity=0.3,
+    )
+    new = _arr(_img(p))
+    assert np.array_equal(new, old), "区域段落里的打印体 Run 不得进入 SDT/ink"
+
+
 def test_sdt_does_not_change_page_count_layout_or_determinism(tmp_path: Path) -> None:
     pack = _make_pack(tmp_path)
     text = "一A永" * 120

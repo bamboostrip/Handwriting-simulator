@@ -502,8 +502,12 @@ class HandwritingParams:
                 self.ink.validate()
             except ValueError as exc:
                 raise self.ValidationError(str(exc)) from exc
+        if not isinstance(self.sdt_enabled, bool):
+            raise self.ValidationError("sdt_enabled 必须是布尔值")
+        if not isinstance(self.sdt_pack_path, str):
+            raise self.ValidationError("sdt_pack_path 必须是字符串")
         if self.sdt_enabled:
-            pack = (self.sdt_pack_path or "").strip()
+            pack = self.sdt_pack_path.strip()
             if not pack:
                 # 交接文档 §6：上游轨迹包未给出可再分发许可时禁止内置；
                 # Python 版只支持自定义轨迹包，空路径必须明确报错而非静默回退。

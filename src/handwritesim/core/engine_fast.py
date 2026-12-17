@@ -668,7 +668,9 @@ def _layout_paragraph_mixed(
     # 每个 run 的基础字号（未扰动）
     # 每个 Run 的合并键：role_id + 颜色 + 字体区分（用于分层扰动，避免打印/手写同色被合并）
     run_bases: list[tuple[str, str, int, str, bool, HandwritingRole | None, bool, int]] = []  # (text, font_path, base_size, color_hex, printed, role, bold, role_id)
-    distinct_keys: set[tuple[int, str]] = set()  # (role_id, color)
+    # (role_id, color) 按首个 Run 出现顺序去重：层绘制/扰动/墨迹种子都对顺序敏感，
+    # 不能用 set 迭代顺序，否则会随 PYTHONHASHSEED 改变而破坏跨进程确定性。
+    distinct_keys: list[tuple[int, str]] = []
     for run in runs:
         role = role_map.get(run.role_id)
         is_printed = (role.printed if role else False)
@@ -702,7 +704,9 @@ def _layout_paragraph_mixed(
             base_sz = float(role.font_size if (role and role.font_size > 0) else params.font_size)
         col = _color_hex_for_run(params, run, role)
         printed = is_printed
-        distinct_keys.add((run.role_id, col.lower()))
+        key = (run.role_id, col.lower())
+        if key not in distinct_keys:
+            distinct_keys.append(key)
         run_bases.append((run.text, fp, base_sz, col.lower(), printed, role, is_bold, run.role_id))
 
     line_spacing = float(params.line_spacing) + float(params.font_size)
@@ -975,6 +979,25 @@ def _layout_paragraph_mixed(
     return lines
 
 
+def _runs_require_styled(paragraph: Paragraph) -> bool:
+    """段落是否含需要走 mixed 分层路径的 Run（样式/角色/字号/代码标记）。"""
+    runs = paragraph.runs
+    if runs is None or not any(r.text for r in runs):
+        return False
+    if len(runs) > 1:
+        return True
+    r0 = runs[0]
+    return bool(
+        r0.role_id != 0
+        or r0.color
+        or r0.font_family
+        or r0.font_file
+        or r0.font_size
+        or getattr(r0, "bold", False)
+        or getattr(r0, "no_math", False)
+    )
+
+
 def _layout_paragraph(
     params: HandwritingParams,
     rand: random.Random,
@@ -988,18 +1011,10 @@ def _layout_paragraph(
     调用方需通过 isinstance 检查区分。
     """
     if paragraph.runs is not None and any(r.text for r in paragraph.runs):
-        # 若仅单 Run 且 role 0 且无自定义字体/加粗，可回落 plain 以保持完全一致的随机数与像素级回归
-        r0 = paragraph.runs[0]
-        if (
-            len(paragraph.runs) == 1
-            and r0.role_id == 0
-            and not r0.color
-            and not r0.font_family
-            and not r0.font_file
-            and not getattr(r0, "bold", False)
-            and not r0.font_size
-            and not getattr(r0, "no_math", False)
-        ):
+        # 若仅单 Run 且 role 0 且无自定义字体/字号/加粗/代码标记，可回落 plain
+        # 以保持完全一致的随机数与像素级回归。
+        if not _runs_require_styled(paragraph):
+            r0 = paragraph.runs[0]
             plain_para = Paragraph(text=r0.text, align=paragraph.align, first_line_indent=paragraph.first_line_indent)
             return _layout_paragraph_plain(params, rand, plain_para, width, sdt=sdt)
         return _layout_paragraph_mixed(params, rand, paragraph, width, sdt=sdt)
@@ -1058,22 +1073,7 @@ def _grid_default_style(params: HandwritingParams) -> _GridCharStyle:
 
 def _grid_paragraphs_need_layers(params: HandwritingParams) -> bool:
     """段落格子是否必须按 (角色, 颜色) 分层（打印体/多 Run 样式）。"""
-    for para in params.paragraphs or []:
-        runs = para.runs
-        if runs is not None and any(r.text for r in runs):
-            if len(runs) != 1:
-                return True
-            r0 = runs[0]
-            if (
-                r0.role_id != 0
-                or r0.color
-                or r0.font_family
-                or r0.font_file
-                or r0.font_size
-                or r0.bold
-            ):
-                return True
-    return False
+    return any(_runs_require_styled(para) for para in params.paragraphs or [])
 
 
 def _grid_style_for_run(
@@ -1932,24 +1932,7 @@ class FastEngine:
 
     def _is_mixed(self, params: HandwritingParams) -> bool:
         """判断主段落是否含多角色混排（任一段含 runs 且颜色/角色多样）。"""
-        if not params.paragraphs:
-            return False
-        for p in params.paragraphs:
-            if p.runs is not None and len(p.runs) > 0:
-                r0 = p.runs[0]
-                if (
-                    len(p.runs) == 1
-                    and r0.role_id == 0
-                    and not r0.color
-                    and not r0.font_family
-                    and not r0.font_file
-                    and not getattr(r0, "bold", False)
-                    and not r0.font_size
-                    and not getattr(r0, "no_math", False)
-                ):
-                    continue
-                return True
-        return False
+        return any(_runs_require_styled(p) for p in params.paragraphs or [])
 
     def _main_page_masks(
         self, params: HandwritingParams, width: int, height: int
@@ -2038,9 +2021,22 @@ class FastEngine:
         is_mixed_main = self._is_mixed(params)
         main_masks = self._main_page_masks(params, width, height)
         sdt_all = self._sdt_store_for(params)
+        ink_active = self._ink_active(params)
 
-        # entries: (局部参数, ox, oy, rw, rh, 单页mask, 目标页索引0基, 是否打印体)
-        entries: list[tuple[HandwritingParams, int, int, int, int, np.ndarray, int, bool]] = []
+        # entries: (局部参数, ox, oy, rw, rh, 单页mask, 目标页索引0基, 是否打印体, 分层mask|None)
+        entries: list[
+            tuple[
+                HandwritingParams,
+                int,
+                int,
+                int,
+                int,
+                np.ndarray,
+                int,
+                bool,
+                dict[tuple[int, str], np.ndarray] | None,
+            ]
+        ] = []
         for index, region in enumerate(params.regions or []):
             has_text = bool(region.text.strip()) or (
                 bool(region.paragraphs) and any(p.plain_text().strip() for p in region.paragraphs)
@@ -2067,19 +2063,19 @@ class FastEngine:
             # 排版画布高度给足 4 倍盒高（对齐 Rust 版），避免"最后一行放不下被
             # 分到下一页"而被 next() 整行丢弃——越界墨迹最终在合成时裁剪回盒高。
             layout_h = rh * 4
+            region_layers: dict[tuple[int, str], np.ndarray] | None = None
             if rp.paragraphs:
                 # 检测区域段落是否混排
-                mixed = any(p.runs is not None and len(p.runs) > 1 for p in rp.paragraphs or [])
+                mixed = any(_runs_require_styled(p) for p in rp.paragraphs or [])
                 if mixed:
                     masks_mixed = list(
                         self._paragraph_page_masks_mixed(rp, rw, layout_h, rand=rand, sdt=region_sdt)
                     )
-                    # 区域仅取首页的 colored dict，转换为 union mask for region entry? 但需分色渲染，改为特殊处理：单页 dict
-                    # 为兼容 entries 的单 mask 结构，区域混排时直接取 union
+                    # 区域仅取首页 colored dict；默认路径仍用 union mask 保持旧观感，
+                    # ink 启用时保留层信息，确保层内打印体不进入墨迹后处理。
                     mm = masks_mixed[0] if masks_mixed else {}
                     if isinstance(mm, dict) and mm:
-                        # 合并为单 bool union（仅用于区域模式的简单贴合，颜色信息暂丢失）
-                        # 若需保留分色，需重构 entries 为 dict，但此为罕见路径（区域内再混排），先 union
+                        region_layers = mm
                         union = None
                         for v in mm.values():
                             union = v.copy() if union is None else (union | v)
@@ -2096,20 +2092,35 @@ class FastEngine:
                     rp, rand, region.text, 0, rw, layout_h, force_first_line=True, sdt=region_sdt
                 )
             target_page = max(1, int(region.page)) - 1
-            entries.append((rp, ox, oy, rw, rh, mask, target_page, printed))
+            entries.append((rp, ox, oy, rw, rh, mask, target_page, printed, region_layers))
 
         n_pages = max(
             [len(main_masks), self._background_count(params)]
             + [e[6] + 1 for e in entries]
             + [1]
         )
-        ink_active = self._ink_active(params)
         for page_index in range(n_pages):
             canvas = self._page_background(
                 params, page_index, (width, height)
             ).copy()
-            for entry_index, (rp, ox, oy, rw, rh, mask, target_page, printed) in enumerate(entries):
+            for entry_index, (
+                rp, ox, oy, rw, rh, mask, target_page, printed, region_layers
+            ) in enumerate(entries):
                 if page_index != target_page or not mask.any():
+                    continue
+                if not printed and region_layers:
+                    self._draw_region_layers(
+                        canvas,
+                        rp,
+                        region_layers,
+                        ox,
+                        oy,
+                        rw,
+                        rh,
+                        page_index,
+                        entry_index,
+                        apply_ink=ink_active,
+                    )
                     continue
                 if ink_active and not printed:
                     # 手写区域也进入墨迹 alpha 后处理；先按区域局部参数扰动再裁剪回框内。
@@ -2150,6 +2161,77 @@ class FastEngine:
                 elif isinstance(mm, np.ndarray) and mm.any():
                     canvas = _perturb_mask(mm, params, self._rng, canvas)
             yield Image.fromarray(canvas, mode="RGB")
+
+    def _draw_region_layers(
+        self,
+        canvas: np.ndarray,
+        rp: HandwritingParams,
+        layers: dict[tuple[int, str], np.ndarray],
+        ox: int,
+        oy: int,
+        rw: int,
+        rh: int,
+        page_index: int,
+        entry_index: int,
+        *,
+        apply_ink: bool = True,
+    ) -> None:
+        """手写区域的分层合成：打印层零扰动直写，手写层按需进入墨迹后处理。"""
+        effects = rp.ink
+        use_ink = bool(apply_ink and effects is not None and effects.is_active())
+        role_by_id = {r.id: r for r in rp.effective_roles()}
+        role_by_color: dict[str, HandwritingRole] = {}
+        for role in rp.effective_roles():
+            if role.color:
+                role_by_color[role.color.lower()] = role
+        for layer_index, (key, layer_mask) in enumerate(layers.items()):
+            if not layer_mask.any():
+                continue
+            if isinstance(key, tuple):
+                rid, col_hex = key
+                role = role_by_id.get(rid)
+            else:
+                col_hex = key  # type: ignore[assignment]
+                role = role_by_color.get(str(col_hex).lower())
+                rid = role.id if role else 0
+            is_printed = rid == 1 or (role is not None and role.printed)
+            try:
+                fill = parse_color(str(col_hex))
+            except ValueError:
+                fill = rp.fill
+            if is_printed:
+                px, py, pt = 0.0, 0.0, 0.0
+            elif role is not None:
+                px = role.perturb_x_sigma if role.perturb_x_sigma is not None else rp.perturb_x_sigma
+                py = role.perturb_y_sigma if role.perturb_y_sigma is not None else rp.perturb_y_sigma
+                pt = role.perturb_theta_sigma if role.perturb_theta_sigma is not None else rp.perturb_theta_sigma
+            else:
+                px, py, pt = rp.perturb_x_sigma, rp.perturb_y_sigma, rp.perturb_theta_sigma
+            ys, xs = _perturbed_positions_with_sigmas(
+                layer_mask, float(px), float(py), float(pt), self._rng
+            )
+            keep = ys < rh
+            ys, xs = ys[keep], xs[keep]
+            if not ys.size:
+                continue
+            if is_printed or not use_ink:
+                canvas[oy + ys, ox + xs] = np.array(fill, dtype=np.uint8)
+                continue
+            assert effects is not None
+            alpha = np.zeros((rh, rw), dtype=np.uint8)
+            alpha[ys, xs] = 255
+            _ink_apply_and_blend(
+                alpha,
+                effects,
+                float(rp.font_size),
+                fill,
+                canvas,
+                _ink_effect_seed(
+                    self._seed, f"region_layers:{entry_index}", page_index, layer_index
+                ),
+                ox=ox,
+                oy=oy,
+            )
 
     def _paragraph_pages(self, params: HandwritingParams) -> Iterator[Image.Image]:
         """按段落逐页渲染（逐行流式分页），在掩码基础上做笔画扰动。支持混排分色。"""
@@ -2286,12 +2368,14 @@ class FastEngine:
             all_lines.extend(converted)
 
         # 初始化空页字典（按需创建 (role,color) 键）
-        all_keys: set[tuple[int, str]] = set()
+        # 保持键按首次出现顺序（dict 即有序集合），避免页层顺序受哈希随机化影响。
+        all_keys: dict[tuple[int, str], None] = {}
         for d, _ in all_lines:
             if d:
-                all_keys.update(d.keys())
+                for key in d.keys():
+                    all_keys.setdefault(key, None)
         if not all_keys:
-            all_keys.add((0, params.color.lower()))
+            all_keys[(0, params.color.lower())] = None
 
         page_dict: dict[tuple[int, str], np.ndarray] = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
         yielded = False
@@ -2306,7 +2390,7 @@ class FastEngine:
                 for key in list(band_dict.keys()):
                     if key not in page_dict:
                         page_dict[key] = np.zeros((height, width), dtype=bool)
-                        all_keys.add(key)
+                        all_keys[key] = None
                 row0 = int(round(draw_y + off))
                 for key, band in band_dict.items():
                     ys, xs = np.nonzero(band)

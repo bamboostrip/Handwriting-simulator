@@ -315,3 +315,75 @@ def test_paragraph_with_code_and_link_roundtrips_no_math_flags() -> None:
     assert [(r.text, r.no_math) for r in runs(p)] == [
         ("前 ", False), ("code", True), (" 后 link 尾", False)
     ]
+
+
+def test_inline_html_p_and_newpage_split_paragraphs() -> None:
+    mi = parse_markdown("前文<p>后文</p>尾文", 36)
+    assert texts(mi) == ["前文", "后文", "尾文"]
+    assert all(p.first_line_indent == 72.0 for p in mi.paragraphs)
+    assert mi.warnings == []
+
+    mi2 = parse_markdown("前文<newpage>后文", 36)
+    assert texts(mi2) == ["前文", "后文"]
+    assert mi2.warnings == ["已忽略 <newpage>：当前版本不支持强制分页"]
+
+    # 只在代码 span / 行内公式之外拆段
+    mi3 = parse_markdown("`<p>不拆</p>` 正常，$a <p> b$ 与 \\(c<p>d\\) 结束。", 36)
+    assert len(mi3.paragraphs) == 1, texts(mi3)
+    assert "<p>不拆</p>" in mi3.paragraphs[0].text
+    assert "\\(a <p> b\\)" in mi3.paragraphs[0].text
+    assert "\\(c<p>d\\)" in mi3.paragraphs[0].text
+
+
+def test_autolinks_keep_visible_text() -> None:
+    mi = parse_markdown("见 <https://example.com/a?x=1> 和 <user@example.com>。", 36)
+    assert texts(mi) == ["见 https://example.com/a?x=1 和 user@example.com。"]
+    assert mi.warnings == []
+
+
+def test_underscore_and_triple_emphasis_markers_are_stripped() -> None:
+    md = "这是 _斜体_ 和 __粗体__ 与 ***斜粗***，~~删除~~ 与单 ~ 保留，snake_case_name 不变。"
+    mi = parse_markdown(md, 36)
+    assert texts(mi) == [
+        "这是 斜体 和 粗体 与 斜粗，删除 与单 ~ 保留，snake_case_name 不变。"
+    ]
+
+
+def test_setext_headings_are_mapped_to_heading_sizes() -> None:
+    mi = parse_markdown("一级标题\n===\n\n二级标题\n---\n\n正文", 36)
+    assert texts(mi) == ["一级标题", "二级标题", "正文"]
+    assert runs(mi.paragraphs[0])[0].font_size == pytest.approx(57.6)
+    assert runs(mi.paragraphs[1])[0].font_size == pytest.approx(50.4)
+    assert mi.paragraphs[1].align == "left"
+    assert mi.paragraphs[1].first_line_indent == 0.0
+    assert mi.paragraphs[2].first_line_indent == 72.0
+    assert mi.warnings == []
+
+
+def test_atx_closing_hashes_only_stripped_when_space_separated() -> None:
+    mi = parse_markdown("# C#\n\n## 带 # 的标题 #\n", 36)
+    assert texts(mi) == ["C#", "带 # 的标题"]
+    assert runs(mi.paragraphs[0])[0].font_size == pytest.approx(57.6)
+    assert runs(mi.paragraphs[1])[0].font_size == pytest.approx(50.4)
+
+
+def test_display_math_markers_in_html_attributes_and_link_urls_are_literal() -> None:
+    md = '<img alt="$$图$$" src="x.png">\n\n[链接](https://example.test/a/$$b$$) 与 $c$。\n'
+    mi = parse_markdown(md, 36)
+    t = texts(mi)
+    assert t[0] == "［图片：$$图$$］"
+    assert "$$b$$" not in t[1]  # 链接只保留 label；URL 不得拆段
+    assert t[1].startswith("链接 与 ")
+    assert "\\(c\\)" in t[1]
+    assert len(mi.paragraphs) == 2
+    assert all("尚未支持公式渲染" in w for w in mi.warnings)
+    assert len(mi.warnings) == 1 and "c" in mi.warnings[0]
+
+
+def test_indented_line_does_not_interrupt_paragraph_into_code_block() -> None:
+    mi = parse_markdown("第一行\n    缩进继续\n\n    code\n", 36)
+    assert len(mi.paragraphs) == 2
+    assert "第一行" in mi.paragraphs[0].text and "缩进继续" in mi.paragraphs[0].text
+    assert mi.paragraphs[0].runs is None  # 段落续行，不是 no_math 代码块
+    assert mi.paragraphs[1].text == "code"
+    assert mi.paragraphs[1].runs and all(r.no_math for r in mi.paragraphs[1].runs)

@@ -37,7 +37,11 @@ def _detect_grid_cli(argv: list[str]) -> int:
     if not path.is_file():
         print(f"错误：背景图片不存在：{path}", file=sys.stderr)
         return 2
-    detection = detect_grid(path)
+    try:
+        detection = detect_grid(path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"识别格子失败：{exc}；请更换可读的背景图片或手动填写格子参数。", file=sys.stderr)
+        return 1
     if detection is None:
         print("未识别到等距稿纸格子（可能是纯白纸、横线信纸或横线不等距）；请手动填写格子参数。", file=sys.stderr)
         return 1

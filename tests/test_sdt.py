@@ -70,6 +70,14 @@ def test_parse_npy_accepts_four_columns_without_char_end() -> None:
     assert strokes[1].tolist() == [[2.0, 1.0]]
 
 
+def test_parse_npy_rejects_fortran_order() -> None:
+    arr = np.asfortranarray(np.zeros((3, 4), dtype=np.float32))
+    buf = io.BytesIO()
+    np.save(buf, arr)
+    with pytest.raises(SdtError, match="C 顺序"):
+        parse_npy_bytes(buf.getvalue())
+
+
 def test_parse_rejects_bad_npy_dtype_shape_and_truncated() -> None:
     with pytest.raises(SdtError):
         parse_npy_bytes(b"not a npy file")

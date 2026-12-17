@@ -158,6 +158,15 @@ def test_cli_detect_grid_missing_background(capsys, tmp_path: Path) -> None:
     assert "背景图片不存在" in capsys.readouterr().err
 
 
+def test_cli_detect_grid_corrupt_image_fails_cleanly(capsys, tmp_path: Path) -> None:
+    bad = tmp_path / "not_an_image.png"
+    bad.write_bytes(b"this is not an image")
+    ret = cli.main(["detect-grid", "--background", str(bad)])
+    assert ret == 1
+    err = capsys.readouterr().err
+    assert "识别" in err and "手动" in err
+
+
 def test_cli_markdown_import_renders_and_prints_warnings(tmp_path: Path, capsys) -> None:
     md = tmp_path / "doc.md"
     md.write_text("# 标题\n\n正文与 `code`，以及 $x^2$。\n", encoding="utf-8")

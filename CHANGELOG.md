@@ -26,6 +26,12 @@
 
 - **Run 字号覆盖对任意角色生效**：Markdown 标题/代码块等富文本字号在段落流式与格子排版中均生效；GUI 编辑器往返保留小数 run 字号与代码 `no_math` 标记；降采样时整数像素字号保持旧四舍五入行为，小数标题字号保留一位小数。
 
+### Fixed
+
+- **Markdown 解析边界**：行内 `<p>` / `</p>` / `<newpage>` 按 Rust 语义拆段（代码 span、行内公式、链接目的地与 HTML 标签内部除外）；HTML 属性与链接 URL 里的 `$$` 不再误触发块级公式；补齐 Setext 标题、自动链接、下划线/三重强调、删除线与 ATX 标题闭合 `#` 的 CommonMark 规则；缩进 4 空格的行不再误中断普通段落。
+- **GUI 与预设**：导入 Markdown（及任意富文本回填）时每段前重置字符格式，修复标题字号、代码 `no_math` 泄漏到后续普通段落；载入无 `grid` 的旧预设或更换背景时（即使格子当前未勾选）清空旧格距控件；非法 `grid`/`ink` 预设拒绝回填而不被 QSpinBox 静默截断；`apply_params` 异常时恢复内部标志；重新启用合法格子时刷新状态行。
+- **引擎与算法**：混合段落/区域按 Run 首次出现顺序分层，消除 `PYTHONHASHSEED` 对层扰动/墨迹种子的影响；手写区域内单 Run 样式与打印体 Run 统一走分层渲染，打印体不参与 SDT 与 ink；SDT 解析严格限制 float32 C 顺序；`postprocess_alpha` 与 `blend_alpha` 一致拒绝浮点 alpha；`detect-grid` 对损坏/非图片文件返回退出码 1 并提示手动填写。
+
 ### Docs
 
 - 新增 `docs/2026-12-17-rust-063-sync-acceptance.md`（Phase 1–5 验收、SDT 许可审计、性能记录）与 `docs/2026-12-17-pr4-triage.md`（PR #4 按需分件结论）；README 更新格子/Markdown/SDT/墨迹说明、CLI 与预设兼容性。

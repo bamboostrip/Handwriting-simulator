@@ -164,6 +164,58 @@ def test_printed_region_excluded_and_handwritten_region_changes(tmp_path: Path) 
     assert not np.array_equal(new[0:90, 140:280], old[0:90, 140:280]), "手写区域应进入 alpha 后处理"
 
 
+def test_printed_run_inside_mixed_paragraph_region_stays_out_of_ink(tmp_path: Path) -> None:
+    reg = TextRegion(
+        x=10,
+        y=10,
+        w=250,
+        h=80,
+        text="",
+        printed=False,
+        font_size=40,
+        perturb_x_sigma=0,
+        perturb_y_sigma=0,
+        perturb_theta_sigma=0.0,
+        font_size_sigma=0,
+        paragraphs=[
+            Paragraph(
+                runs=[
+                    TextRun(text="永", role_id=1, color="#000000"),
+                    TextRun(text="国", role_id=0, color="#000000"),
+                ]
+            )
+        ],
+    )
+    base = _params(tmp_path, "", size=(300, 120))
+    base.red = base.green = base.blue = 0
+    base.left_margin = base.right_margin = 0
+    base.top_margin = base.bottom_margin = 0
+    base.perturb_x_sigma = base.perturb_y_sigma = 0
+    base.perturb_theta_sigma = 0.0
+    # 只保留区域参与：避免主文字段落干扰比较
+    base.regions = [reg]
+    old = _arr(_img(base, seed=4))
+    p = _params(tmp_path, "", size=(300, 120))
+    p.red = p.green = p.blue = 0
+    p.left_margin = p.right_margin = 0
+    p.top_margin = p.bottom_margin = 0
+    p.perturb_x_sigma = p.perturb_y_sigma = 0
+    p.perturb_theta_sigma = 0.0
+    p.regions = [reg]
+    p.ink = InkParams(
+        enabled=True,
+        elasticity=0.0,
+        density_jitter=0.5,
+        dry_brush_probability=1.0,
+        dry_brush_min_opacity=0.4,
+    )
+    new = _arr(_img(p, seed=4))
+    # 第 1 个打印体 run（左侧）完全不参与墨迹后处理
+    assert np.array_equal(new[0:100, 0:58], old[0:100, 0:58])
+    # 第 2 个手写 run（右侧）发生墨迹级变化
+    assert not np.array_equal(new[0:100, 58:160], old[0:100, 58:160])
+
+
 def test_multi_line_density_differs_per_line_with_ink(tmp_path: Path) -> None:
     grid = GridLayout(x0=10, y0=10, cell_w=100, row_step=100, cell_h=100, cols=1, rows=2, center=True)
     p = _params(tmp_path, "永永", size=(140, 230))

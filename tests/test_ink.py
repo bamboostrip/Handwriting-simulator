@@ -166,6 +166,8 @@ def test_empty_alpha_and_bad_shape() -> None:
     assert np.all(canvas == 255)
     with pytest.raises(ValueError):
         postprocess_alpha(np.zeros((2, 2, 2), dtype=np.uint8), effects, 20.0, 1)
+    with pytest.raises(TypeError):
+        postprocess_alpha(np.zeros((4, 4), dtype=np.float32), effects, 20.0, 1)
 
 
 def test_printed_paths_not_part_of_this_module() -> None:
