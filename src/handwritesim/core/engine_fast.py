@@ -358,9 +358,17 @@ def _layout_text(
     else:
         y = top + line_spacing - font_size
     first_line = True
-    while y <= height - bottom - font_size or (force_first_line and first_line):
+    # 纯文本分页器按 consumed 前进：即使页面太矮/行距太大导致首行起点已在
+    # 底边之外，也必须让本页至少消费一个字符，否则 next_start 永远等于 start，
+    # generate_pages 会无限产出空页。正常能放下首行时该兜底不触发。
+    while (
+        y <= height - bottom - font_size
+        or (force_first_line and first_line)
+        or (first_line and start < text_len)
+    ):
         first_line = False
         x = left
+        line_has_char = False
         while True:
             if i >= text_len:
                 return finish(i)
@@ -368,10 +376,13 @@ def _layout_text(
             if ch == "\n":
                 i += 1
                 break
-            if x > width - right - 2 * font_size and ch in start_chars:
-                break
-            if x > width - right - font_size and ch not in end_chars:
-                break
+            # 一行至少消费一个可见字符：极窄画布或超大边距时若首字也放不下，
+            # 不能空转重复开同一行（否则 start 永不前进，分页生成会无限循环）。
+            if line_has_char:
+                if x > width - right - 2 * font_size and ch in start_chars:
+                    break
+                if x > width - right - font_size and ch not in end_chars:
+                    break
 
             yj = round(rand.gauss(y, params.line_spacing_sigma))
             font = base_font
@@ -407,6 +418,7 @@ def _layout_text(
                     x += _char_offset(offset_cache, size, ch, font) + params.word_spacing
 
             i += 1
+            line_has_char = True
             if i >= text_len:
                 return finish(i)
         y += line_spacing
@@ -513,15 +525,31 @@ def _layout_paragraph_plain(
     while i < text_len:
         line_ys.append(y)
         x = left + (paragraph.first_line_indent if i == 0 else 0)
+        line_has_char = False
         while i < text_len:
             ch = text[i]
             if ch == "\n":
                 i += 1
                 break
-            if x > width - right - 2 * font_size and ch in start_chars:
-                break
-            if x > width - right - font_size and ch not in end_chars:
-                break
+            if (
+                not line_has_char
+                and i == 0
+                and paragraph.first_line_indent
+                and (
+                    (x > width - right - 2 * font_size and ch in start_chars)
+                    or (x > width - right - font_size and ch not in end_chars)
+                )
+            ):
+                # 首行缩进超过可用行宽时放弃缩进，至少让段首字落在区域内，
+                # 避免首行每次都在零进度下重排（无限循环）。
+                x = left
+            # 一行至少消费一个可见字符；极窄宽度下即使无缩进也放不下首字时，
+            # 仍先画出再在下一字前换行，保证 i 严格前进。
+            if line_has_char:
+                if x > width - right - 2 * font_size and ch in start_chars:
+                    break
+                if x > width - right - font_size and ch not in end_chars:
+                    break
             yj = round(rand.gauss(y, params.line_spacing_sigma))
             size = font_size_int
             if params.font_size_sigma:
@@ -547,6 +575,7 @@ def _layout_paragraph_plain(
             x = x_next
             if miswrite and mode == "rewrite":
                 x += _char_offset(offset_cache, size, ch, font) + params.word_spacing
+            line_has_char = True
             i += 1
         line_x_ends.append(x)
         y += line_spacing
@@ -778,6 +807,7 @@ def _layout_paragraph_mixed(
             x = left + paragraph.first_line_indent
         else:
             x = left
+        line_has_char = False
         # 内层：行内字符
         while pos < n:
             ch, run_idx = flat[pos]
@@ -788,10 +818,23 @@ def _layout_paragraph_mixed(
             # 换行判断：使用该 run 的 base_sz 作为阈值参考（类似 plain 的 font_size）
             # 为保证不同字号混排时行尾判断仍稳定，取当前字符对应 base_sz
             cur_font_size = base_sz
-            if x > width - right - 2 * cur_font_size and ch in start_chars:
-                break
-            if x > width - right - cur_font_size and ch not in end_chars:
-                break
+            if (
+                not line_has_char
+                and pos == 0
+                and paragraph.first_line_indent
+                and (
+                    (x > width - right - 2 * cur_font_size and ch in start_chars)
+                    or (x > width - right - cur_font_size and ch not in end_chars)
+                )
+            ):
+                # 与 plain 路径同理：超大首行缩进不能把段首字逼到画布外空转。
+                x = left
+            # 每行第一个可见字符必被消费，避免窄区域/超大边距下内层零进度死循环。
+            if line_has_char:
+                if x > width - right - 2 * cur_font_size and ch in start_chars:
+                    break
+                if x > width - right - cur_font_size and ch not in end_chars:
+                    break
             if printed:
                 yj = round(y)
                 size = max(1, int(round(base_sz)))
@@ -825,6 +868,7 @@ def _layout_paragraph_mixed(
                 # 重写字的宽度额外推进（加粗同样 +1）
                 extra = 1 if is_bold else 0
                 x += char_offset_for(run_idx, size, ch) + extra + params.word_spacing
+            line_has_char = True
             pos += 1
             # 若刚填满一行且下一个字符会导致超宽，外层循环会换行；这里继续直到 pos 满行条件在下一迭代触发
         line_x_ends.append(x)

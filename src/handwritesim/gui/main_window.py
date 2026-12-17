@@ -1518,6 +1518,9 @@ class MainWindow(QMainWindow):
                 and runs[0].text == raw
                 and not getattr(runs[0], "no_math", False)
                 and not runs[0].font_size
+                and not runs[0].font_family
+                and not runs[0].font_file
+                and not getattr(runs[0], "bold", False)
             ):
                 paras.append(Paragraph(text=raw, align=align, first_line_indent=int(fmt.textIndent()), runs=None))
             else:
@@ -1543,6 +1546,10 @@ class MainWindow(QMainWindow):
                 p.ink.validate()
             except ValueError as exc:
                 raise HandwritingParams.ValidationError(f"墨迹参数无效：{exc}") from exc
+        if not isinstance(p.sdt_enabled, bool):
+            raise HandwritingParams.ValidationError("预设中的 sdt_enabled 必须是布尔值")
+        if not isinstance(p.sdt_pack_path, str):
+            raise HandwritingParams.ValidationError("预设中的 sdt_pack_path 必须是字符串")
 
     def apply_params(self, p: HandwritingParams) -> None:
         """将 HandwritingParams 回填到界面控件（异常时也恢复内部回填标志）。"""
@@ -1950,6 +1957,7 @@ class MainWindow(QMainWindow):
                     margin_bottom=round(r.margin_bottom * scale) if r.margin_bottom is not None else None,
                     margin_left=round(r.margin_left * scale) if r.margin_left is not None else None,
                     margin_right=round(r.margin_right * scale) if r.margin_right is not None else None,
+                    table_index=r.table_index,
                 )
             )
         return preview

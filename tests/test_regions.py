@@ -439,6 +439,39 @@ def test_region_model_serialization(tmp_path: Path) -> None:
     assert r.paragraphs[0].text == "行1"
 
 
+def test_region_paragraph_runs_survive_serialization_roundtrip() -> None:
+    """区域段落里的 runs 经 to_dict/from_dict 后必须仍是 TextRun，不能退化成 dict。"""
+    from handwritesim.core.models import Paragraph, TextRun
+
+    params = HandwritingParams(
+        regions=[
+            TextRegion(
+                x=10,
+                y=10,
+                w=120,
+                h=80,
+                text="",
+                paragraphs=[
+                    Paragraph(
+                        text="",
+                        align="center",
+                        runs=[
+                            TextRun(text="永", role_id=0, font_size=30, no_math=True),
+                            TextRun(text="国", role_id=1, color="#aa0000", bold=True),
+                        ],
+                    )
+                ],
+            )
+        ]
+    )
+    restored = HandwritingParams.from_dict(params.to_dict()).regions[0]
+    para = restored.paragraphs[0]
+    assert all(isinstance(run, TextRun) for run in para.runs)
+    assert para.plain_text() == "永国"
+    assert para.runs[0].no_math is True and para.runs[0].font_size == 30
+    assert para.runs[1].role_id == 1 and para.runs[1].color == "#aa0000"
+
+
 # ---------------------------------------------------------------------------
 # GUI：表格单元格区域徽标 + 整表字体（对齐 Rust 0.5.0 RegionList/RegionDialog）
 # ---------------------------------------------------------------------------

@@ -638,21 +638,16 @@ class HandwritingParams:
                 elif isinstance(r, dict):
                     r_dict = dict(r)
                     if isinstance(r_dict.get("paragraphs"), list):
-                        r_dict["paragraphs"] = [
-                            p if isinstance(p, Paragraph) else Paragraph(**p)
-                            for p in r_dict["paragraphs"]
-                        ]
-                    # 兼容旧 region paragraphs 内的旧格式
-                    if isinstance(r_dict.get("paragraphs"), list):
                         fixed = []
                         for pp in r_dict["paragraphs"]:
                             if isinstance(pp, dict):
-                                if isinstance(pp.get("runs"), list):
-                                    pp = dict(pp)
-                                    pp["runs"] = [rr if isinstance(rr, TextRun) else TextRun(**rr) for rr in pp["runs"]]
-                                    fixed.append(Paragraph(**pp))
-                                else:
-                                    fixed.append(pp if isinstance(pp, Paragraph) else Paragraph(**pp))
+                                p_dict = dict(pp)
+                                if isinstance(p_dict.get("runs"), list):
+                                    p_dict["runs"] = [
+                                        rr if isinstance(rr, TextRun) else TextRun(**rr)
+                                        for rr in p_dict["runs"]
+                                    ]
+                                fixed.append(Paragraph(**p_dict))
                             else:
                                 fixed.append(pp)
                         r_dict["paragraphs"] = fixed

@@ -34,16 +34,18 @@ def to_portable_path(path: str) -> str:
     return rel.as_posix()
 
 
-def from_portable_path(path: str) -> str:
+def from_portable_path(path: str, *, allow_dir: bool = False) -> str:
     """预设中的相对路径按资产根目录解析为绝对路径。
 
     绝对路径原样返回；相对路径对应文件不存在时回退原字符串，
     交由参数校验提示用户手动指定。
     """
-    if not path or Path(path).is_absolute():
+    if not isinstance(path, str) or not path or Path(path).is_absolute():
         return path
     candidate = Path(assets_root()) / path
-    return str(candidate) if candidate.is_file() else path
+    if candidate.is_file() or (allow_dir and candidate.is_dir()):
+        return str(candidate)
+    return path
 
 
 def save_json(params: HandwritingParams, path: str | Path) -> None:
@@ -86,7 +88,7 @@ def load(path: str | Path) -> HandwritingParams:
         params = load_legacy(path)
     params.font_path = from_portable_path(params.font_path)
     params.background_path = from_portable_path(params.background_path)
-    params.sdt_pack_path = from_portable_path(params.sdt_pack_path)
+    params.sdt_pack_path = from_portable_path(params.sdt_pack_path, allow_dir=True)
     if params.roles:
         for role in params.roles:
             role.font_path = from_portable_path(role.font_path)

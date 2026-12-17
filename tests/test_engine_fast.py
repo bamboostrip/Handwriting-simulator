@@ -405,3 +405,70 @@ def test_region_paragraph_only_counts_as_content_for_export_validation(tmp_path:
         )
     ]
     params.validate(require_text=True)
+
+
+def test_oversized_indent_and_narrow_canvas_make_progress(tmp_path: Path) -> None:
+    """首字放不下时也不能零进度重排同一行（旧实现会无限循环/分页）。"""
+    # 窄区域 + 居中 + 2em 首行缩进：缩进超过可用宽，应退回左边界并正常出墨。
+    params = _params(tmp_path, "")
+    params.regions = [
+        TextRegion(
+            x=119,
+            y=36,
+            w=66,
+            h=62,
+            text="永国中一" * 6,
+            font_size=32,
+            align="center",
+            indent_em=2.0,
+        )
+    ]
+    preview = HandwritingEngine(seed=8).render_preview(params)
+    assert preview.size == (400, 300)
+    assert int((np.asarray(preview.convert("L")) < 128).sum()) > 0
+
+    # 混排段落超大 first_line_indent：应忽略缩进而不是首行反复空转。
+    params = _params(tmp_path, "")
+    params.paragraphs = [
+        Paragraph(
+            text="永国中一永国",
+            align="center",
+            first_line_indent=1000,
+            runs=[
+                TextRun(text="永国", role_id=0),
+                TextRun(text="中一永国", role_id=1),
+            ],
+        )
+    ]
+    mixed = np.asarray(HandwritingEngine(seed=8).render_preview(params).convert("L"))
+    assert int((mixed < 128).sum()) > 100
+
+    # 纯文本左边距大于画布宽：每行至少消费一个字并有限分页，不能 start 永远为 0。
+    params = _params(tmp_path, "永国中一")
+    params.left_margin = 380
+    params.right_margin = 0
+    params.font_size = 40
+    params.line_spacing = 55
+    pages = list(HandwritingEngine(seed=8).generate(params))
+    assert 1 <= len(pages) <= 4
+    assert all(page.size == (400, 300) for page in pages)
+
+
+def test_first_line_not_fitting_tiny_page_still_consumes_text(tmp_path: Path) -> None:
+    """背景太矮或行距/上边距过大时，每页也必须至少消费一个字符，有限分页。"""
+    bg = tmp_path / "tiny.png"
+    Image.new("RGB", (100, 20), "white").save(bg)
+    params = HandwritingParams(
+        text="永国中一",
+        font_path=_font(),
+        background_path=str(bg),
+        font_size=20,
+        top_margin=30,
+        bottom_margin=5,
+        left_margin=5,
+        right_margin=5,
+        line_spacing=40,
+    )
+    pages = list(HandwritingEngine(seed=1).generate(params))
+    assert 1 <= len(pages) <= 4
+    assert all(page.size == (100, 20) for page in pages)

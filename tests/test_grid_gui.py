@@ -11,7 +11,7 @@ from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from handwritesim.core.grid import GridLayout
-from handwritesim.core.models import HandwritingParams, InkParams, Paragraph, TextRun
+from handwritesim.core.models import HandwritingParams, InkParams, Paragraph, TextRegion, TextRun
 from handwritesim.gui.main_window import MainWindow
 
 _FONTS = (
@@ -222,6 +222,22 @@ def test_apply_params_rejects_invalid_ink_without_stuck_flags(window) -> None:
     # 合法回填后可正常再次应用
     window.apply_params(before)
     assert window._applying_params is False
+    bad_sdt = HandwritingParams(
+        font_path=_font(),
+        background_path=window._ui.lineEdit_2.text(),
+        sdt_enabled="yes",  # type: ignore[arg-type]
+    )
+    with pytest.raises(HandwritingParams.ValidationError, match="sdt_enabled"):
+        window.apply_params(bad_sdt)
+    assert window._applying_params is False
+    bad_path = HandwritingParams(
+        font_path=_font(),
+        background_path=window._ui.lineEdit_2.text(),
+        sdt_pack_path=123,  # type: ignore[arg-type]
+    )
+    with pytest.raises(HandwritingParams.ValidationError, match="sdt_pack_path"):
+        window.apply_params(bad_path)
+    assert window._applying_params is False
 
 
 def test_manual_grid_edit_updates_info_and_invalid_blocks_preview(window, monkeypatch) -> None:
@@ -260,6 +276,17 @@ def test_downsample_preserves_grid_floats_and_new_fields(window, tmp_path: Path)
     p.sdt_pack_path = str(tmp_path / "pack.zip")
     p.ink = InkParams(enabled=True, elasticity=0.4)
     p.paragraphs = [Paragraph(runs=[TextRun(text="永", no_math=True)])]
+    p.regions = [
+        TextRegion(
+            x=10, y=20, w=100, h=80,
+            paragraphs=[
+                Paragraph(
+                    runs=[TextRun(text="国", role_id=0, font_size=36, no_math=True)]
+                )
+            ],
+            table_index=2,
+        )
+    ]
     window._preview_max_width = 1000  # scale = 2/3
     preview = window._downsample_preview(p)
     scale = 1000 / 1500
@@ -273,6 +300,11 @@ def test_downsample_preserves_grid_floats_and_new_fields(window, tmp_path: Path)
     assert preview.sdt_pack_path == p.sdt_pack_path
     assert preview.ink == p.ink
     assert preview.paragraphs[0].runs[0].no_math is True
+    preview_region = preview.regions[0]
+    assert preview_region.table_index == 2
+    assert preview_region.paragraphs[0].runs[0].no_math is True
+    assert preview_region.paragraphs[0].runs[0].font_size == pytest.approx(36 * scale, abs=0.1)
+    assert p.regions[0].table_index == 2 and p.regions[0].paragraphs[0].runs[0].font_size == 36
 
 
 def test_sdt_and_ink_controls_default_off_and_roundtrip(window, tmp_path: Path) -> None:

@@ -389,7 +389,9 @@ class SdtStore:
             if len(data) > MAX_GLYPH_FILE_BYTES:
                 return None
             return data
-        except (KeyError, zipfile.BadZipFile, OSError, RuntimeError):
+        except Exception:
+            # 损坏的 deflate 流可能抛 zlib.error/EOFError 等，不在上述常见异常内；
+            # 单字轨迹读取失败必须回退字体，不能让整次渲染崩掉。
             return None
 
     def strokes(self, ch: str) -> list[np.ndarray] | None:

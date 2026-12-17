@@ -168,3 +168,29 @@ def test_plain_paragraph_after_styled_heading_code_does_not_inherit_format(windo
         p = by_text[plain]
         assert not p.runs, (plain, p.runs)
     assert by_text["print(1)"].runs and by_text["print(1)"].runs[0].no_math is True
+
+
+def test_single_styled_run_without_font_size_is_not_flattened_by_editor_roundtrip(window) -> None:
+    """单一默认角色 Run 即使未改字号，只要带字体/加粗等样式也不能退化成无 Run 纯文本。"""
+    from handwritesim.core.models import Paragraph, TextRun
+
+    window._set_paragraphs(
+        [
+            Paragraph(
+                text="",
+                runs=[
+                    TextRun(
+                        text="永国",
+                        role_id=0,
+                        font_family="楷体",
+                        font_file="example.ttf",
+                    )
+                ],
+            )
+        ]
+    )
+    got = window._collect_paragraphs()
+    assert got and got[0].runs
+    run = got[0].runs[0]
+    assert run.font_family == "楷体"
+    assert run.font_file == "example.ttf"

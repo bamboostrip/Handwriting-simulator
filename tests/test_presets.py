@@ -204,6 +204,24 @@ def test_load_resolves_portable_paths(portable_root: Path) -> None:
     assert loaded.background_path == str(portable_root / "backgrounds" / "paper.jpg")
 
 
+def test_load_resolves_portable_directory_sdt_pack(portable_root: Path) -> None:
+    """SDT 支持目录包，资产根内的目录路径也必须按便携相对路径往返。"""
+    pack_dir = portable_root / "assets" / "sdt-pack-dir"
+    pack_dir.mkdir(parents=True)
+    params = HandwritingParams(
+        font_path=str(portable_root / "fonts" / "a.ttf"),
+        sdt_pack_path=str(pack_dir),
+        sdt_enabled=True,
+    )
+    path = portable_root / "presets" / "sdt.json"
+    presets.save(path, params)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["params"]["sdt_pack_path"] == "assets/sdt-pack-dir"
+    loaded = presets.load(path)
+    assert loaded.sdt_pack_path == str(pack_dir)
+    assert Path(loaded.sdt_pack_path).is_dir()
+
+
 def test_save_does_not_mutate_caller(portable_root: Path) -> None:
     """保存预设不得改写调用方传入的参数对象。"""
     params = HandwritingParams(font_path=str(portable_root / "fonts" / "a.ttf"))
