@@ -11,6 +11,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- **格子对齐（对齐 Rust v0.6.3，P0）**：新增 `GridLayout` / `GridDetection` 与独立格子排版路径，支持纯文本、段落、多 Run/角色混排与打印体格内排版；按行列落格，保留字号扰动、错字与笔画扰动，收尾标点挤末格、CRLF、满行后换行、后文重写跨页与画布行列裁剪均按格子语义处理；格子模式不参与字距/行距扰动与页边距，框选区域不继承主文档 `grid`。
+- **背景格子识别**：新增 `core/grid.py::detect_grid`（Pillow + NumPy/SciPy，无 OpenCV 依赖），支持大图缩略识别、投影找线、漏线按序号补回、最小二乘等距校验与置信度；内置红作文纸真实回归，横线不等距稿纸与只有横线的信纸明确拒绝；GUI「按背景识别格子」一键回填参数，换背景自动作废旧格子。
+- **格子 CLI / 预设**：`handwrite-cli detect-grid --background <纸张> [--json]`；预设序列化 `grid`（旧预设缺省 `None`），新增可直接使用的示例 `presets/楷书 红作文格子 对齐.json`。
+- **Markdown 导入（P1）**：新增 `core/markdown_io.py`，将标题、段落、引用、嵌套有序/无序/任务列表、代码块/行内代码、表格、图片占位、分隔线及基础 HTML 转为现有 `Paragraph` / `TextRun` IR；GUI「导入 Markdown 正文文本 (.md)」显式选择并确认覆盖，CLI 新增 `--markdown`。公式本轮保留源码并给出去重 warning；代码/字面量 `$` 等设置 `no_math=True`，不误判为公式。
+- **SDT 轨迹渲染（实验，默认关闭）**：新增 `sdt_enabled` / `sdt_pack_path` 与 `core/sdt.py`，支持自定义 zip/目录轨迹包（`<码点>.npy`，float32 `(N,4..)`、单字与包体积限制、损坏拒绝），仅替换手写汉字字形绘制；未覆盖字符、英文数字、打印体（角色/区域）与公式回退字体，字宽/行高/分页不变。开启后同 seed 可复现。
+- **墨迹级后处理（实验，默认关闭）**：新增 `InkParams` / `params.ink` 与 `core/ink.py`，支持弹性形变、按连续墨迹行施加浓淡与干笔飞白；引擎新增局部 `uint8` alpha 覆盖率层契约与统一混合（`blend_alpha`，0~255 四舍五入混合、越界裁剪），打印体层/区域保持旧直写不参与后处理。
+- **多页预览底图复用（P1）**：FastEngine 按「背景路径 + 文件 mtime/大小 + 目标尺寸」做有界 LRU 缓存，同背景多页只解码/缩放一次；不同背景或首页尺寸不一致仍走原加载/缩放路径，逐页像素与未缓存路径一致。
+- **预设/模型实验字段**：旧 JSON/18 行文本预设缺 `grid` / `ink` / `sdt_*` 时分别按 `None` / `None` / 关闭处理；`HandwritingParams.validate` 拒绝非法 grid、越界 ink 参数及启用 SDT 却无自定义轨迹包；`handright` 可选后端对格子/SDT/墨迹明确报错，不静默错排。
+
+### Changed
+
+- **Run 字号覆盖对任意角色生效**：Markdown 标题/代码块等富文本字号在段落流式与格子排版中均生效；GUI 编辑器往返保留小数 run 字号与代码 `no_math` 标记；降采样时整数像素字号保持旧四舍五入行为，小数标题字号保留一位小数。
+
+### Docs
+
+- 新增 `docs/2026-12-17-rust-063-sync-acceptance.md`（Phase 1–5 验收、SDT 许可审计、性能记录）与 `docs/2026-12-17-pr4-triage.md`（PR #4 按需分件结论）；README 更新格子/Markdown/SDT/墨迹说明、CLI 与预设兼容性。
+- **SDT 内置轨迹包未随 Python 版分发**：上游 `assets/sdt_trajectories.zip` 的数据来源/再分发许可未明确记录，按交接文档 §6 仅保留自定义轨迹包导入；空 `sdt_pack_path` 会给出可操作报错。
+
 ## [0.5.1] - 2026-10-29
 
 ### Fixed

@@ -23,6 +23,14 @@ class HandrightEngine:
 
     def _build_template(self, params: HandwritingParams) -> Template:
         params.validate()
+        if (
+            params.grid is not None
+            or params.sdt_enabled
+            or (params.ink is not None and params.ink.enabled)
+        ):
+            raise HandwritingParams.ValidationError(
+                "handright 可选后端不支持格子对齐、SDT 轨迹渲染或墨迹级后处理；请使用默认 fast 后端"
+            )
         return Template(
             background=Image.open(params.background_path),
             font=ImageFont.truetype(params.font_path, size=int(params.font_size)),

@@ -1,0 +1,492 @@
+"""SDT 轨迹核心：读取每字一个 ``.npy`` 的自定义轨迹包并栅格化成字迹掩码。
+
+对齐 Rust v0.6.3 ``core::sdt`` 的数据格式与绘制风格：
+
+- 自定义包可以是 zip 或目录；zip 内允许 ``coords/`` 前缀；
+- 每个 ``<小写十六进制码点>.npy`` 是 float32、C 顺序、二维 ``(N, 4..)``：
+  前两列为相对 dx/dy 增量，第 4 列（下标 3）= 笔画结束，第 5 列（可选，下标 4）=
+  整字结束；
+- 轨迹只替换手写汉字的字形栅格化，未覆盖字符由引擎回退字体轮廓；打印体不走这里。
+
+**许可证约束**：上游 ``sdt_trajectories.zip`` 的轨迹数据来源/再分发许可未明确，
+本模块不提供内置轨迹包、不会读取 Rust 工作区里的资产；空路径由调用方明确报错。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import math
+import os
+import struct
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+MAX_GLYPH_FILE_BYTES = 8 * 1024 * 1024
+MAX_PACK_ENTRIES = 20000
+MAX_PACK_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+GLYPH_CACHE_LIMIT = 4096
+
+
+class SdtError(ValueError):
+    """SDT 轨迹包缺失、损坏或格式不受支持。"""
+
+
+@dataclass
+class SdtStyle:
+    stroke_width: float = 16.0
+    coordinate_jitter: float = 0.6
+    jitter_correlation: float = 10.0
+    width_jitter: float = 0.15
+    taper: float = 0.30
+    rotation_sigma_deg: float = 0.45
+
+
+def _char_from_npy_name(name: str) -> str | None:
+    lower = name.lower()
+    if not lower.endswith(".npy"):
+        return None
+    stem = lower[:-4]
+    if not stem or len(stem) > 6 or any(ch not in "0123456789abcdef" for ch in stem):
+        return None
+    try:
+        code = int(stem, 16)
+        ch = chr(code)
+    except (ValueError, OverflowError):
+        return None
+    # 拒绝代理项/控制字符，避免奇怪的索引键。
+    if 0xD800 <= code <= 0xDFFF or code == 0:
+        return None
+    return ch
+
+
+def _validate_npy_array(arr: Any) -> np.ndarray:
+    if not isinstance(arr, np.ndarray):
+        raise SdtError("轨迹不是有效的 npy 数组")
+    if arr.dtype != np.float32:
+        raise SdtError(f"不支持的 npy dtype：{arr.dtype}（只支持 float32）")
+    if arr.ndim != 2:
+        raise SdtError(f"npy 轨迹必须是二维数组（当前 shape={arr.shape}）")
+    if arr.shape[1] < 4:
+        raise SdtError(f"npy 轨迹列数不足 4（当前 {arr.shape[1]}）")
+    if arr.shape[0] > MAX_GLYPH_FILE_BYTES // (arr.shape[1] * 4) + 1:
+        raise SdtError("npy 轨迹行数异常")
+    return arr
+
+
+def parse_npy_bytes(data: bytes) -> list[np.ndarray]:
+    """解析 ``.npy`` 字节为绝对坐标笔画列表；失败抛 SdtError。"""
+    if not data:
+        raise SdtError("轨迹文件为空")
+    try:
+        arr = np.load(io.BytesIO(data), allow_pickle=False)
+    except Exception as exc:  # noqa: BLE001
+        raise SdtError(f"解析 npy 失败：{exc}") from exc
+    arr = _validate_npy_array(arr)
+    x = 0.0
+    y = 0.0
+    strokes: list[np.ndarray] = []
+    current: list[tuple[float, float]] = []
+    cols = arr.shape[1]
+    for row in arr:
+        x += float(row[0])
+        y += float(row[1])
+        stroke_end = float(row[3]) == 1.0
+        char_end = cols > 4 and float(row[4]) == 1.0
+        if char_end:
+            break
+        current.append((x, y))
+        if stroke_end and current:
+            strokes.append(np.asarray(current, dtype=np.float32))
+            current = []
+    if current:
+        strokes.append(np.asarray(current, dtype=np.float32))
+    return strokes
+
+
+def fit_strokes(strokes: list[np.ndarray], width: float, height: float, pad_ratio: float) -> list[np.ndarray]:
+    """把整字轨迹按包围盒等比缩放、居中放进字形框。"""
+    if not strokes:
+        return []
+    all_pts = np.concatenate([np.asarray(s, dtype=np.float32).reshape(-1, 2) for s in strokes], axis=0)
+    if all_pts.size == 0 or not np.isfinite(all_pts).all():
+        return []
+    min_x = float(all_pts[:, 0].min())
+    min_y = float(all_pts[:, 1].min())
+    max_x = float(all_pts[:, 0].max())
+    max_y = float(all_pts[:, 1].max())
+    ex = max(max_x - min_x, 1e-4)
+    ey = max(max_y - min_y, 1e-4)
+    pad_x = max(width * pad_ratio, 0.5)
+    pad_y = max(height * pad_ratio, 0.5)
+    scale = min(max(width - 2.0 * pad_x, 1.0) / ex, max(height - 2.0 * pad_y, 1.0) / ey)
+    used_x = ex * scale
+    used_y = ey * scale
+    off_x = (width - used_x) * 0.5
+    off_y = (height - used_y) * 0.5
+    fitted: list[np.ndarray] = []
+    for stroke in strokes:
+        pts = np.asarray(stroke, dtype=np.float32).reshape(-1, 2)
+        out = np.empty_like(pts)
+        out[:, 0] = (pts[:, 0] - min_x) * scale + off_x
+        out[:, 1] = (pts[:, 1] - min_y) * scale + off_y
+        fitted.append(out)
+    return fitted
+
+
+def resample_stroke(points: np.ndarray, spacing: float) -> np.ndarray:
+    """按弧长等距重采样，保留首尾点（对应 Rust ``resample_stroke``）。"""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
+    if len(pts) <= 1:
+        return pts.copy()
+    clean: list[tuple[float, float]] = []
+    for x, y in pts:
+        if clean:
+            dx = float(x) - clean[-1][0]
+            dy = float(y) - clean[-1][1]
+            if dx * dx + dy * dy <= 1e-10:
+                continue
+        clean.append((float(x), float(y)))
+    if len(clean) <= 1:
+        return np.asarray(clean, dtype=np.float32)
+    dist = [0.0]
+    for i in range(1, len(clean)):
+        dx = clean[i][0] - clean[i - 1][0]
+        dy = clean[i][1] - clean[i - 1][1]
+        dist.append(dist[-1] + math.hypot(dx, dy))
+    total = dist[-1]
+    if total <= 1e-5:
+        return np.asarray([clean[0]], dtype=np.float32)
+    step = max(float(spacing), 0.1)
+    out: list[tuple[float, float]] = []
+    seg = 0
+    s = 0.0
+    while s < total:
+        while seg + 2 < len(dist) and dist[seg + 1] < s:
+            seg += 1
+        d0 = dist[seg]
+        d1 = dist[seg + 1]
+        t = min(1.0, max(0.0, (s - d0) / (d1 - d0))) if d1 > d0 else 0.0
+        out.append((clean[seg][0] + (clean[seg + 1][0] - clean[seg][0]) * t,
+                    clean[seg][1] + (clean[seg + 1][1] - clean[seg][1]) * t))
+        s += step
+    last = clean[-1]
+    if not out or math.hypot(out[-1][0] - last[0], out[-1][1] - last[1]) > 1e-4:
+        out.append(last)
+    return np.asarray(out, dtype=np.float32)
+
+
+def smooth_noise(rng: np.random.Generator, count: int, sigma: float, correlation: float) -> np.ndarray:
+    if count <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if sigma <= 0.0:
+        return np.zeros(count, dtype=np.float32)
+    correlation = max(float(correlation), 1.0)
+    span = max(count - 1, 1)
+    knot_count = max(int(math.ceil(span / correlation)) + 1, 3)
+    values = rng.normal(0.0, float(sigma), knot_count).astype(np.float32)
+    out = np.empty(count, dtype=np.float32)
+    for i in range(count):
+        pos = i * (knot_count - 1) / span if count > 1 else 0.0
+        i0 = min(int(math.floor(pos)), knot_count - 1)
+        i1 = min(i0 + 1, knot_count - 1)
+        t = pos - i0
+        out[i] = values[i0] * (1.0 - t) + values[i1] * t
+    return out
+
+
+def glyph_seed(ch: str, em: float, left: float, top: float) -> int:
+    """稳定字形随机种子（不依赖 Rust DefaultHasher 的具体值，只保证可复现）。"""
+    h = hashlib.blake2b(digest_size=8)
+    h.update(b"sdt")
+    h.update(ch.encode("utf-8"))
+    for v in (float(em), float(left), float(top)):
+        h.update(struct.pack("<f", float(v)))
+    return int.from_bytes(h.digest(), "little")
+
+
+def draw_capsule(
+    mask: np.ndarray,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    radius: float,
+) -> None:
+    """把以 a-b 为轴线、半径 r 的胶囊置入 bool mask（点按像素中心 ch+0.5 判定）。"""
+    height, width = mask.shape[:2]
+    r = float(radius)
+    if width == 0 or height == 0 or not math.isfinite(r):
+        return
+    min_x = max(0, int(math.floor(min(ax, bx) - r - 0.5)))
+    min_y = max(0, int(math.floor(min(ay, by) - r - 0.5)))
+    max_x = min(width - 1, int(math.ceil(max(ax, bx) + r + 0.5)))
+    max_y = min(height - 1, int(math.ceil(max(ay, by) + r + 0.5)))
+    if max_x < min_x or max_y < min_y:
+        return
+    ys = np.arange(min_y, max_y + 1, dtype=np.float32) + 0.5
+    xs = np.arange(min_x, max_x + 1, dtype=np.float32) + 0.5
+    px, py = np.meshgrid(xs, ys)
+    dx, dy = bx - ax, by - ay
+    len2 = dx * dx + dy * dy
+    if len2 > 1e-6:
+        t = np.clip(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0)
+    else:
+        t = np.zeros_like(px)
+    qx = ax + t * dx
+    qy = ay + t * dy
+    ddx = px - qx
+    ddy = py - qy
+    inside = ddx * ddx + ddy * ddy <= r * r
+    mask[min_y : max_y + 1, min_x : max_x + 1] |= inside
+
+
+def draw_variable_stroke(
+    mask: np.ndarray,
+    points: np.ndarray,
+    widths: np.ndarray,
+    offset: tuple[float, float],
+) -> None:
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
+    ws = np.asarray(widths, dtype=np.float32).reshape(-1)
+    if len(pts) == 0:
+        return
+    ox, oy = offset
+    if len(pts) == 1:
+        draw_capsule(mask, pts[0, 0] + ox, pts[0, 1] + oy, pts[0, 0] + ox, pts[0, 1] + oy,
+                     max(float(ws[0]) * 0.5, 0.5))
+        return
+    for i in range(len(pts) - 1):
+        r = max((float(ws[i]) + float(ws[i + 1])) * 0.25, 0.5)
+        draw_capsule(
+            mask,
+            float(pts[i, 0]) + ox,
+            float(pts[i, 1]) + oy,
+            float(pts[i + 1, 0]) + ox,
+            float(pts[i + 1, 1]) + oy,
+            r,
+        )
+
+
+class SdtStore:
+    """一个自定义轨迹包（zip 或目录）及按需字形缓存。"""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.style = SdtStyle()
+        self._glyph_cache: dict[str, list[np.ndarray] | None] = {}
+        self._zip: zipfile.ZipFile | None = None
+        self._dir_index: dict[str, Path] = {}
+        self._zip_index: dict[str, str] = {}
+        if not self.path.exists():
+            raise SdtError(f"SDT 轨迹包不存在：{self.path}")
+        if self.path.is_dir():
+            self._open_dir(self.path)
+        else:
+            self._open_zip(self.path)
+
+    @classmethod
+    def open(cls, path: str | Path) -> "SdtStore":
+        return cls(path)
+
+    def _open_dir(self, root: Path) -> None:
+        index: dict[str, Path] = {}
+        for scan in (root, root / "coords"):
+            if not scan.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(scan))
+            except OSError as exc:
+                raise SdtError(f"读取 SDT 轨迹目录失败 {scan}：{exc}") from exc
+            for entry in entries:
+                if not entry.is_file() or not entry.name.lower().endswith(".npy"):
+                    continue
+                ch = _char_from_npy_name(entry.name)
+                if ch is not None and ch not in index:
+                    try:
+                        size = entry.stat().st_size
+                    except OSError:
+                        continue
+                    if size <= MAX_GLYPH_FILE_BYTES:
+                        index[ch] = Path(entry.path)
+        if not index:
+            raise SdtError(f"SDT 轨迹目录里没有找到 <码点>.npy 轨迹文件：{root}")
+        self._dir_index = index
+
+    def _open_zip(self, path: Path) -> None:
+        try:
+            archive = zipfile.ZipFile(path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise SdtError(f"读取 SDT 轨迹包失败 {path}：{exc}") from exc
+        index: dict[str, str] = {}
+        total = 0
+        infos = archive.infolist()
+        if len(infos) > MAX_PACK_ENTRIES:
+            archive.close()
+            raise SdtError("SDT 轨迹包条目过多")
+        for info in infos:
+            if info.is_dir():
+                continue
+            total += int(info.file_size)
+            if total > MAX_PACK_UNCOMPRESSED_BYTES:
+                archive.close()
+                raise SdtError("SDT 轨迹包解压后体积超过限制")
+            if not info.filename.lower().endswith(".npy"):
+                continue
+            base = info.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            ch = _char_from_npy_name(base)
+            if ch is None:
+                continue
+            if info.file_size > MAX_GLYPH_FILE_BYTES:
+                continue
+            index[ch] = info.filename
+        if not index:
+            archive.close()
+            raise SdtError(f"SDT 轨迹包里没有找到 <码点>.npy 轨迹文件：{path}")
+        self._zip = archive
+        self._zip_index = index
+
+    def close(self) -> None:
+        if self._zip is not None:
+            try:
+                self._zip.close()
+            finally:
+                self._zip = None
+
+    def __del__(self) -> None:  # pragma: no cover - 解释器退出容错
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def contains(self, ch: str) -> bool:
+        return ch in self._dir_index or ch in self._zip_index
+
+    def _read_bytes(self, ch: str) -> bytes | None:
+        if ch in self._dir_index:
+            p = self._dir_index[ch]
+            try:
+                if p.stat().st_size > MAX_GLYPH_FILE_BYTES:
+                    return None
+                return p.read_bytes()
+            except OSError:
+                return None
+        name = self._zip_index.get(ch)
+        if name is None or self._zip is None:
+            return None
+        try:
+            info = self._zip.getinfo(name)
+            if info.file_size > MAX_GLYPH_FILE_BYTES:
+                return None
+            with self._zip.open(info, "r") as fh:
+                data = fh.read(MAX_GLYPH_FILE_BYTES + 1)
+            if len(data) > MAX_GLYPH_FILE_BYTES:
+                return None
+            return data
+        except (KeyError, zipfile.BadZipFile, OSError, RuntimeError):
+            return None
+
+    def strokes(self, ch: str) -> list[np.ndarray] | None:
+        cached = self._glyph_cache.get(ch, ...)
+        if cached is not ...:
+            return cached  # type: ignore[return-value]
+        raw = self._read_bytes(ch)
+        parsed: list[np.ndarray] | None
+        if raw is None:
+            parsed = None
+        else:
+            try:
+                parsed = parse_npy_bytes(raw)
+            except SdtError:
+                parsed = None
+        if len(self._glyph_cache) >= GLYPH_CACHE_LIMIT:
+            self._glyph_cache.clear()
+        self._glyph_cache[ch] = parsed
+        return parsed
+
+    def rasterize_char(
+        self,
+        ch: str,
+        mask: np.ndarray,
+        left: float,
+        top: float,
+        box_w: float,
+        box_h: float,
+        em_size: float,
+    ) -> bool:
+        """把该字轨迹画进 bool mask；可用轨迹返回 True，未覆盖/坏轨迹返回 False。"""
+        strokes = self.strokes(ch)
+        if not strokes:
+            return False
+        if not isinstance(mask, np.ndarray) or mask.ndim != 2 or mask.size == 0:
+            return False
+        width = max(float(box_w), 1.0)
+        height = max(float(box_h), 1.0)
+        em = max(float(em_size), 1.0)
+        style = self.style
+        pen = max(style.stroke_width * em / 256.0, 0.5)
+        fitted = fit_strokes(strokes, float(round(width)), float(round(height)), 0.045)
+        if not fitted:
+            return False
+        offset = (float(round(left)), float(round(top)))
+        seed = glyph_seed(ch, em, float(round(left)), float(round(top)))
+        rng = np.random.default_rng(seed)
+        spacing = max(em / 80.0, 0.5)
+        jitter_scale = em / 256.0
+        angle = math.radians(float(rng.normal(0.0, float(style.rotation_sigma_deg))))
+        sin_a, cos_a = math.sin(angle), math.cos(angle)
+        w = float(round(width))
+        h = float(round(height))
+        cw, chh = w * 0.5, h * 0.5
+        for stroke in fitted:
+            points = resample_stroke(stroke, spacing)
+            if len(points) == 0:
+                continue
+            n = len(points)
+            dx = points[:, 0] - cw
+            dy = points[:, 1] - chh
+            points[:, 0] = cw + dx * cos_a - dy * sin_a
+            points[:, 1] = chh + dx * sin_a + dy * cos_a
+            if style.coordinate_jitter > 0.0:
+                sigma = style.coordinate_jitter * jitter_scale
+                nx = smooth_noise(rng, n, sigma, style.jitter_correlation)
+                ny = smooth_noise(rng, n, sigma, style.jitter_correlation)
+                points[:, 0] += nx
+                points[:, 1] += ny
+            pressure = np.ones(n, dtype=np.float32)
+            if style.width_jitter > 0.0:
+                noise = smooth_noise(rng, n, style.width_jitter, style.jitter_correlation)
+                global_p = float(np.clip(1.0 + rng.normal(0.0, float(style.width_jitter * 0.45)), 0.82, 1.18))
+                pressure = (1.0 + noise) * global_p
+            if n >= 4 and style.taper > 0.0:
+                edge = max(2, min(n // 3, int(math.ceil(n * 0.16))))
+                start = 1.0 - min(style.taper, 0.8)
+                for k in range(edge):
+                    t = k / (edge - 1) if edge > 1 else 0.0
+                    ramp = start + (1.0 - start) * t
+                    pressure[k] *= ramp
+                    pressure[n - 1 - k] *= ramp
+            widths = np.maximum(pen, 0.35) * np.clip(pressure, 0.62, 1.38)
+            draw_variable_stroke(mask, points, widths, offset)
+        return True
+
+
+def open_for_params(params: Any) -> SdtStore | None:
+    """按 HandwritingParams 的 sdt 字段打开自定义轨迹包；关闭返回 None。
+
+    空 ``sdt_pack_path`` 明确报错：Python 版未内置上游许可未确认的轨迹包。
+    """
+    if not getattr(params, "sdt_enabled", False):
+        return None
+    pack = str(getattr(params, "sdt_pack_path", "") or "").strip()
+    if not pack:
+        raise SdtError(
+            "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+        )
+    if not Path(pack).exists():
+        raise SdtError(f"SDT 轨迹包不存在：{pack}")
+    return SdtStore(pack)

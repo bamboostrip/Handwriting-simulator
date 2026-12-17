@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -19,6 +20,60 @@ from .core.engine import HandwritingEngine
 from .core.models import HandwritingParams
 from .core import presets
 from .core.docx_io import load_paragraphs
+from .core.grid import detect_grid
+from .core.markdown_io import load_markdown
+
+
+def _detect_grid_cli(argv: list[str]) -> int:
+    """``handwrite-cli detect-grid --background <纸张> [--json]``。"""
+    parser = argparse.ArgumentParser(
+        prog="handwrite-cli detect-grid",
+        description="从稿纸背景识别等距格子并输出 GridLayout 参数",
+    )
+    parser.add_argument("--background", required=True, help="纸张背景图片路径")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出（含识别线数与置信度）")
+    args = parser.parse_args(argv)
+    path = Path(args.background)
+    if not path.is_file():
+        print(f"错误：背景图片不存在：{path}", file=sys.stderr)
+        return 2
+    detection = detect_grid(path)
+    if detection is None:
+        print("未识别到等距稿纸格子（可能是纯白纸、横线信纸或横线不等距）；请手动填写格子参数。", file=sys.stderr)
+        return 1
+    grid = detection.grid
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "x0": grid.x0,
+                    "y0": grid.y0,
+                    "cell_w": grid.cell_w,
+                    "row_step": grid.row_step,
+                    "cell_h": grid.cell_h,
+                    "cols": grid.cols,
+                    "rows": grid.rows,
+                    "center": grid.center,
+                    "vertical_lines": detection.vertical_lines,
+                    "horizontal_lines": detection.horizontal_lines,
+                    "confidence": detection.confidence,
+                    "image_size": list(detection.image_size),
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"图像尺寸：{detection.image_size[0]}×{detection.image_size[1]} px")
+        print(
+            f"格子：起点=({grid.x0:.2f}, {grid.y0:.2f}) 格宽={grid.cell_w:.2f} "
+            f"格高={grid.cell_h:.2f} 行步进={grid.row_step:.2f}"
+        )
+        print(
+            f"行列：{grid.cols} 列 × {grid.rows} 行；"
+            f"识别线数：竖 {detection.vertical_lines} / 横 {detection.horizontal_lines}；"
+            f"置信度 {detection.confidence:.2f}"
+        )
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -28,6 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("text", nargs="?", default="", help="要处理的手写文本")
     parser.add_argument("--docx", default="", help="导入 docx 文件（解析对齐与首行缩进）")
+    parser.add_argument("--markdown", default="", help="导入 Markdown 文件（公式保留源码并提示）")
     parser.add_argument("--font", default=None, help="字体文件路径 (.ttf/.ttc)")
     parser.add_argument("--background", default=None, help="背景图片路径（未指定且无预设时使用纯白背景）")
     parser.add_argument("--width", type=int, default=800, help="背景为纯白时宽度")
@@ -67,6 +123,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "detect-grid":
+        return _detect_grid_cli(list(argv[1:]))
     args = _build_parser().parse_args(argv)
 
     # 载入预设作为基础参数
@@ -105,9 +165,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.text:
         params.text = args.text
 
-    # 段落化：优先 docx，其次纯文本
+    # 段落化：优先 docx，其次 Markdown，最后纯文本
     if args.docx:
         params.paragraphs = load_paragraphs(args.docx, params.font_size)
+    elif args.markdown:
+        try:
+            imported = load_markdown(args.markdown, params.font_size)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Markdown 导入失败：{exc}", file=sys.stderr)
+            return 2
+        params.paragraphs = imported.paragraphs
+        for warning in imported.warnings:
+            print(f"Markdown 提示：{warning}", file=sys.stderr)
     elif args.text:
         params.paragraphs = None
 
@@ -124,8 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.save_preset:
         presets.save(args.save_preset, params)
 
-    if not args.docx and not args.text:
-        print("错误：未提供文本或 docx（可用位置参数或 --docx）", file=sys.stderr)
+    if not args.docx and not args.markdown and not args.text:
+        print("错误：未提供文本、docx 或 Markdown（可用位置参数、--docx 或 --markdown）", file=sys.stderr)
         return 2
 
     if not params.font_path:

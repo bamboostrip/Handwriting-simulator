@@ -10,6 +10,8 @@ from dataclasses import dataclass, asdict, fields
 from pathlib import Path
 from typing import Any, Iterable
 
+from .grid import GridLayout
+
 
 def parse_color(value: str) -> tuple[int, int, int]:
     """解析 #RRGGBB 或 RRGGBB 颜色值为 RGB 三元组，失败抛 ValueError。"""
@@ -62,9 +64,10 @@ class TextRun:
     role_id: int = 0             # 指向 HandwritingParams.roles 的 id
     color: str | None = None     # 可选：直接 #RRGGBB 覆盖（来自 w:color），None=跟随角色/全局
     font_family: str | None = None  # 来自 docx w:rFonts（如 宋体/微软雅黑），打印体时有效
-    font_size: int | None = None    # 字号（与全局字号同坐标系：docx 按文档内比例映射），打印体时有效；None=跟随角色/全局
+    font_size: float | None = None  # 字号覆盖（与全局字号同坐标系：docx 比例/打印体、Markdown 标题/代码）；None=跟随角色/全局
     font_file: str | None = None    # 若能解析到系统字体文件，存绝对路径；否则保留 family 供后续让用户自选
     bold: bool = False              # 来自 w:b / w:bCs，打印体加粗（手写体忽略）
+    no_math: bool = False           # Markdown 代码块/行内代码等不参与公式扫描（后续接公式时生效）
 
 
 @dataclass
@@ -191,6 +194,67 @@ def default_roles() -> list[HandwritingRole]:
 
 
 @dataclass
+class InkParams:
+    """墨迹级后处理参数（实验，默认关闭；范围与默认值对齐 Rust ``InkEffects``）。
+
+    只有 ``enabled=True`` 且至少一项效果非零时才进入 alpha 后处理路径。
+    旧预设没有 ``ink`` 字段时按 ``None`` 处理，输出与旧版一致。
+    """
+
+    enabled: bool = False
+    elasticity: float = 1.0
+    density_jitter: float = 0.30
+    dry_brush_probability: float = 0.60
+    dry_brush_min_opacity: float = 0.55
+
+    def is_active(self) -> bool:
+        """是否真的会改变墨迹（关闭或全为 0/无干笔差异时走旧路径）。"""
+        return bool(self.enabled) and (
+            self.elasticity > 0.0
+            or self.density_jitter > 0.0
+            or (self.dry_brush_probability > 0.0 and self.dry_brush_min_opacity < 1.0)
+        )
+
+    def validate(self) -> None:
+        """检查 0~1 范围与布尔开关；非法抛 ValueError。"""
+        if not isinstance(self.enabled, bool):
+            raise ValueError("ink.enabled 必须是布尔值")
+        for name in (
+            "elasticity",
+            "density_jitter",
+            "dry_brush_probability",
+            "dry_brush_min_opacity",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"ink.{name} 必须是 0~1 的数值")
+            value = float(value)
+            if not (value == value and abs(value) != float("inf")) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"ink.{name} 必须在 0~1 之间：{value}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "elasticity": float(self.elasticity),
+            "density_jitter": float(self.density_jitter),
+            "dry_brush_probability": float(self.dry_brush_probability),
+            "dry_brush_min_opacity": float(self.dry_brush_min_opacity),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "InkParams":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            raise ValueError("ink 必须是对象或 null")
+        allowed = set(cls.__dataclass_fields__)
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise ValueError(f"ink 包含未知字段：{', '.join(unknown)}")
+        return cls(**data)
+
+
+@dataclass
 class HandwritingParams:
     """一次手写模拟的完整参数。"""
 
@@ -235,6 +299,16 @@ class HandwritingParams:
     miswrite_rate: float = 0.0        # 每字符被判定为错字的概率（0~1，UI 中为 0~30%）
     miswrite_rewrite_mode: str = "above"   # "above"（右上方小字重写）| "rewrite"（后文正常位置重写）
     miswrite_strikeout_style: str = "line"  # "line" | "double_line" | "slash" | "cross"
+
+    # ---- 格子对齐（可选；坐标单位：背景原图像素）----
+    grid: GridLayout | None = None
+
+    # ---- SDT 轨迹渲染（实验，默认关闭）----
+    sdt_enabled: bool = False
+    sdt_pack_path: str = ""  # 自定义 zip/目录；空值在 Rust 为内置包（Python 本轮未内置）
+
+    # ---- 墨迹级后处理（实验，默认关闭）----
+    ink: InkParams | None = None
 
     # ------------------------------------------------------------------
     # 便捷属性
@@ -415,6 +489,29 @@ class HandwritingParams:
             value = getattr(self, name)
             if not isinstance(value, int) or not 0 <= value <= 255:
                 raise self.ValidationError(f"{name} 必须在 0-255 之间")
+        if self.grid is not None:
+            if not isinstance(self.grid, GridLayout):
+                raise self.ValidationError("grid 必须是 GridLayout 或 None")
+            error = self.grid.validation_error()
+            if error:
+                raise self.ValidationError(f"格子对齐参数无效：{error}")
+        if self.ink is not None:
+            if not isinstance(self.ink, InkParams):
+                raise self.ValidationError("ink 必须是 InkParams 或 None")
+            try:
+                self.ink.validate()
+            except ValueError as exc:
+                raise self.ValidationError(str(exc)) from exc
+        if self.sdt_enabled:
+            pack = (self.sdt_pack_path or "").strip()
+            if not pack:
+                # 交接文档 §6：上游轨迹包未给出可再分发许可时禁止内置；
+                # Python 版只支持自定义轨迹包，空路径必须明确报错而非静默回退。
+                raise self.ValidationError(
+                    "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+                )
+            if not Path(pack).exists():
+                raise self.ValidationError(f"SDT 轨迹包不存在：{pack}")
 
     # ------------------------------------------------------------------
     # 序列化（保留旧版 18 行文本格式，兼容 GUI 的保存/载入预设）
@@ -458,6 +555,7 @@ class HandwritingParams:
         "perturb_x_sigma", "perturb_y_sigma", "perturb_theta_sigma",
         "end_chars", "start_chars",
         "miswrite_rate", "miswrite_rewrite_mode", "miswrite_strikeout_style",
+        "grid", "sdt_enabled", "sdt_pack_path", "ink",
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -468,6 +566,8 @@ class HandwritingParams:
         """导出预设字段：不含 text/paragraphs，颜色以 #RRGGBB 十六进制保存；包含 roles。"""
         data = {name: getattr(self, name) for name in self._PRESET_FIELDS}
         data["color"] = self.color
+        data["grid"] = self.grid.to_dict() if self.grid is not None else None
+        data["ink"] = self.ink.to_dict() if self.ink is not None else None
         if self.roles is not None:
             data["roles"] = [asdict(r) for r in self.roles]
         return data
@@ -484,6 +584,21 @@ class HandwritingParams:
         data.pop("color", None)
         known = {f.name for f in fields(cls)}
         clean: dict[str, Any] = {k: v for k, v in data.items() if k in known}
+        # grid / ink：旧预设缺字段按 None；对象先转 dict、严格校验未知字段。
+        if clean.get("grid") is not None:
+            try:
+                clean["grid"] = GridLayout.from_dict(clean["grid"])
+            except (TypeError, ValueError) as exc:
+                raise cls.ValidationError(f"预设中的 grid 无效：{exc}") from exc
+        else:
+            clean["grid"] = None
+        if clean.get("ink") is not None:
+            try:
+                clean["ink"] = InkParams.from_dict(clean["ink"])
+            except (TypeError, ValueError) as exc:
+                raise cls.ValidationError(f"预设中的 ink 无效：{exc}") from exc
+        else:
+            clean["ink"] = None
         # roles
         if isinstance(clean.get("roles"), list):
             clean["roles"] = [

@@ -21,7 +21,16 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import __version__
-from ..core.models import HandwritingParams, Paragraph, TextRegion, TextRun, HandwritingRole, default_roles
+from ..core.models import (
+    HandwritingParams,
+    Paragraph,
+    TextRegion,
+    TextRun,
+    HandwritingRole,
+    InkParams,
+    default_roles,
+)
+from ..core.grid import GridLayout, detect_grid
 from ..core import doc_render
 from ..core import presets
 from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragraphs, _is_chinese_heading, has_docx_highlights
@@ -96,6 +105,11 @@ class MainWindow(QMainWindow):
         self._preview_max_width = 4096
         # 输入防抖：停止输入后自动预览，实现实时效果
         self._auto = False
+        # 预设回填期间暂不接受“换背景作废旧 grid”的联动，回填完成后统一设置。
+        self._applying_params = False
+        self._applying_grid = False
+        # 当前启用中的 grid 对应的背景路径；背景变更时用于失效旧格子。
+        self._grid_background_path: str | None = None
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(300)
@@ -160,8 +174,10 @@ class MainWindow(QMainWindow):
         ui.pushButton.clicked.connect(self._choose_font)
         ui.pushButton_2.clicked.connect(self._choose_background)
         ui.pushButton_8.clicked.connect(self._import_document)
+        ui.btn_import_markdown.clicked.connect(self._import_markdown)
         # 手动改背景路径时自动失效文档底图状态
         ui.lineEdit_2.textChanged.connect(self._sync_doc_state)
+        ui.lineEdit_2.textChanged.connect(self._on_background_changed)
         ui.pushButton_3.clicked.connect(self._on_preview)
         ui.pushButton_5.clicked.connect(self._on_export)
         ui.pushButton_7.clicked.connect(self._on_export_pdf)
@@ -174,6 +190,24 @@ class MainWindow(QMainWindow):
         ui.btn_align_right.clicked.connect(lambda: self._set_block_align(2))
         ui.btn_indent.clicked.connect(self._indent_current_block)
         ui.btn_import_docx.clicked.connect(self._import_docx)
+        # 格子对齐 / 实验功能
+        ui.btn_detect_grid.clicked.connect(self._detect_grid_from_background)
+        ui.checkBox_grid.toggled.connect(self._on_grid_enabled_toggled)
+        for spin in (
+            ui.doubleSpinBox_grid_x0,
+            ui.doubleSpinBox_grid_y0,
+            ui.doubleSpinBox_grid_cell_w,
+            ui.doubleSpinBox_grid_row_step,
+            ui.doubleSpinBox_grid_cell_h,
+        ):
+            spin.valueChanged.connect(self._on_grid_param_edited)
+        for spin in (ui.spinBox_grid_cols, ui.spinBox_grid_rows):
+            spin.valueChanged.connect(self._on_grid_param_edited)
+        ui.checkBox_grid_center.toggled.connect(self._on_grid_param_edited)
+        ui.pushButton_sdt_pack.clicked.connect(self._choose_sdt_pack)
+        ui.checkBox_ink.toggled.connect(lambda _: self._refresh_experimental_controls())
+        self._refresh_grid_controls()
+        self._refresh_experimental_controls()
         # 预览翻页
         ui.btn_prev.clicked.connect(self._prev_page)
         ui.btn_next.clicked.connect(self._next_page)
@@ -408,6 +442,26 @@ class MainWindow(QMainWindow):
         ui.miswrite_rate_slider.valueChanged.connect(start)   # 错字率
         ui.miswrite_mode_combo.currentIndexChanged.connect(start)   # 重写方式
         ui.miswrite_style_combo.currentIndexChanged.connect(start)  # 涂改方式
+        # 格子对齐 / 实验功能控件变化也触发防抖预览
+        ui.checkBox_grid.toggled.connect(start)
+        ui.checkBox_grid_center.toggled.connect(start)
+        for spin in (
+            ui.doubleSpinBox_grid_x0,
+            ui.doubleSpinBox_grid_y0,
+            ui.doubleSpinBox_grid_cell_w,
+            ui.doubleSpinBox_grid_row_step,
+            ui.doubleSpinBox_grid_cell_h,
+            ui.spinBox_grid_cols,
+            ui.spinBox_grid_rows,
+            ui.doubleSpinBox_ink_elasticity,
+            ui.doubleSpinBox_ink_density,
+            ui.doubleSpinBox_ink_dry_probability,
+            ui.doubleSpinBox_ink_dry_opacity,
+        ):
+            spin.valueChanged.connect(start)
+        ui.checkBox_sdt.toggled.connect(start)
+        ui.lineEdit_sdt_pack.textChanged.connect(start)
+        ui.checkBox_ink.toggled.connect(start)
 
     # ------------------------------------------------------------------
     # 富文本排版工具
@@ -467,7 +521,11 @@ class MainWindow(QMainWindow):
                     if run.font_family:
                         cfmt.setProperty(QTextCharFormat.Property.UserProperty + 1, run.font_family)
                     if run.font_size:
-                        cfmt.setProperty(QTextCharFormat.Property.UserProperty + 2, int(run.font_size))
+                        fsize_val = float(run.font_size)
+                        cfmt.setProperty(
+                            QTextCharFormat.Property.UserProperty + 2,
+                            int(fsize_val) if fsize_val.is_integer() else fsize_val,
+                        )
                     if run.font_file:
                         cfmt.setProperty(QTextCharFormat.Property.UserProperty + 3, run.font_file)
                     if getattr(run, "bold", False):
@@ -477,6 +535,8 @@ class MainWindow(QMainWindow):
                         f = cfmt.font()
                         f.setBold(True)
                         cfmt.setFont(f)
+                    if getattr(run, "no_math", False):
+                        cfmt.setProperty(QTextCharFormat.Property.UserProperty + 5, True)
                     cursor.setCharFormat(cfmt)
                     cursor.insertText(run.text)
             else:
@@ -562,6 +622,46 @@ class MainWindow(QMainWindow):
         self._refresh_role_list()
         self._set_paragraphs(paras)
         self._preview_timer.start()
+
+    def _import_markdown(self) -> None:
+        """显式选择 Markdown 文件并导入为富文本正文；公式保留源码并提示。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入 Markdown",
+            "",
+            "Markdown (*.md *.markdown);;所有文件 (*)",
+        )
+        if not path:
+            return
+        ui = self._ui
+        has_existing = bool(ui.textEdit.toPlainText().strip()) or bool(self._regions)
+        if has_existing:
+            ret = QMessageBox.question(
+                self,
+                "导入 Markdown",
+                "导入 Markdown 将替换当前编辑器中的正文内容，并重新按导入结果排版；\n"
+                "已有文字区域/框选保持不动。是否继续？",
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            from ..core.markdown_io import load_markdown
+
+            imported = load_markdown(path, self._int_of(ui.lineEdit_9, 36))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        if not imported.paragraphs:
+            QMessageBox.information(self, "导入 Markdown", "该 Markdown 文件没有可导入的正文内容。")
+            return
+        self._set_paragraphs(imported.paragraphs)
+        self._preview_timer.start()
+        if imported.warnings:
+            QMessageBox.information(
+                self,
+                "Markdown 导入提示",
+                "已导入正文，但以下语法尚未完全支持：\n\n" + "\n".join(imported.warnings),
+            )
 
     # ------------------------------------------------------------------
     # 框选文字区域（手写 / 打印混排）
@@ -1116,7 +1216,162 @@ class MainWindow(QMainWindow):
         ]
         # 框选区域：深拷贝快照，避免渲染线程读到后续被编辑的同一对象及其段落列表
         p.regions = [copy.deepcopy(r) for r in self._regions]
+        # 格子对齐：未勾选时不写入任何格子参数，旧预设/默认行为保持 None。
+        p.grid = self._grid_from_ui() if ui.checkBox_grid.isChecked() else None
+        p.sdt_enabled = bool(ui.checkBox_sdt.isChecked())
+        p.sdt_pack_path = ui.lineEdit_sdt_pack.text().strip()
+        if ui.checkBox_ink.isChecked():
+            p.ink = InkParams(
+                enabled=True,
+                elasticity=float(ui.doubleSpinBox_ink_elasticity.value()),
+                density_jitter=float(ui.doubleSpinBox_ink_density.value()),
+                dry_brush_probability=float(ui.doubleSpinBox_ink_dry_probability.value()),
+                dry_brush_min_opacity=float(ui.doubleSpinBox_ink_dry_opacity.value()),
+            )
         return p
+
+    def _grid_from_ui(self) -> GridLayout:
+        """读取格子控件为 GridLayout（坐标单位均为背景原图像素）。"""
+        ui = self._ui
+        return GridLayout(
+            x0=float(ui.doubleSpinBox_grid_x0.value()),
+            y0=float(ui.doubleSpinBox_grid_y0.value()),
+            cell_w=float(ui.doubleSpinBox_grid_cell_w.value()),
+            row_step=float(ui.doubleSpinBox_grid_row_step.value()),
+            cell_h=float(ui.doubleSpinBox_grid_cell_h.value()),
+            cols=int(ui.spinBox_grid_cols.value()),
+            rows=int(ui.spinBox_grid_rows.value()),
+            center=bool(ui.checkBox_grid_center.isChecked()),
+        )
+
+    def _set_grid_controls(self, grid: GridLayout) -> None:
+        """把 GridLayout 写入控件（不触发“手动编辑”提示）。"""
+        ui = self._ui
+        previous = self._applying_grid
+        self._applying_grid = True
+        try:
+            ui.doubleSpinBox_grid_x0.setValue(float(grid.x0))
+            ui.doubleSpinBox_grid_y0.setValue(float(grid.y0))
+            ui.doubleSpinBox_grid_cell_w.setValue(float(grid.cell_w))
+            ui.doubleSpinBox_grid_row_step.setValue(float(grid.row_step))
+            ui.doubleSpinBox_grid_cell_h.setValue(float(grid.cell_h))
+            ui.spinBox_grid_cols.setValue(int(grid.cols))
+            ui.spinBox_grid_rows.setValue(int(grid.rows))
+            ui.checkBox_grid_center.setChecked(bool(grid.center))
+        finally:
+            self._applying_grid = previous
+
+    def _refresh_grid_controls(self) -> None:
+        """格子未启用时禁用几何控件，避免误导用户以为参数正在生效。"""
+        ui = self._ui
+        enabled = bool(ui.checkBox_grid.isChecked())
+        for widget in (
+            ui.doubleSpinBox_grid_x0,
+            ui.doubleSpinBox_grid_y0,
+            ui.doubleSpinBox_grid_cell_w,
+            ui.doubleSpinBox_grid_row_step,
+            ui.doubleSpinBox_grid_cell_h,
+            ui.spinBox_grid_cols,
+            ui.spinBox_grid_rows,
+            ui.checkBox_grid_center,
+        ):
+            widget.setEnabled(enabled)
+
+    def _refresh_experimental_controls(self) -> None:
+        """墨迹参数只在启用时可编辑；SDT 路径框允许预填，启用后仍需校验。"""
+        ui = self._ui
+        enabled = bool(ui.checkBox_ink.isChecked())
+        for spin in (
+            ui.doubleSpinBox_ink_elasticity,
+            ui.doubleSpinBox_ink_density,
+            ui.doubleSpinBox_ink_dry_probability,
+            ui.doubleSpinBox_ink_dry_opacity,
+        ):
+            spin.setEnabled(enabled)
+
+    def _on_grid_enabled_toggled(self, checked: bool) -> None:
+        self._refresh_grid_controls()
+        if checked:
+            self._grid_background_path = self._ui.lineEdit_2.text().strip()
+            if not self._grid_from_ui().is_valid():
+                self._ui.label_grid_info.setText("已启用格子对齐：请填写有效参数，或点击“按背景识别格子”")
+        else:
+            self._grid_background_path = None
+            self._ui.label_grid_info.setText("未启用格子对齐")
+
+    def _on_grid_param_edited(self, *_args) -> None:
+        if self._applying_grid:
+            return
+        grid = self._grid_from_ui()
+        error = grid.validation_error()
+        if error:
+            self._ui.label_grid_info.setText(f"格子参数待完善：{error}")
+        else:
+            self._ui.label_grid_info.setText(
+                f"手动参数：格宽 {grid.cell_w:.2f}，格高 {grid.cell_h or grid.row_step:.2f}，"
+                f"行步进 {grid.row_step:.2f}；{grid.cols or '自动'} 列 × {grid.rows or '自动'} 行"
+            )
+        if self._ui.checkBox_grid.isChecked():
+            self._grid_background_path = self._ui.lineEdit_2.text().strip()
+
+    def _on_background_changed(self, *_args) -> None:
+        """换背景时旧格子结果失效：取消启用并要求重新识别/手填，避免旧格距套新纸。"""
+        if self._applying_params:
+            return
+        new_bg = self._ui.lineEdit_2.text().strip()
+        if self._ui.checkBox_grid.isChecked() and self._grid_background_path != new_bg:
+            self._ui.checkBox_grid.setChecked(False)
+            self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
+
+    def _detect_grid_from_background(self) -> None:
+        """按当前背景识别格子；成功写入控件，失败/低置信度提示手填。"""
+        path_text = self._ui.lineEdit_2.text().strip()
+        if not path_text or not Path(path_text).is_file():
+            QMessageBox.information(self, "识别格子", "请先选择有效的背景图片，再按背景识别格子。")
+            self._ui.label_grid_info.setText("未找到背景图片：请先选择背景")
+            return
+        try:
+            detection = detect_grid(path_text)
+        except Exception as exc:  # noqa: BLE001
+            detection = None
+            self._ui.label_grid_info.setText(f"识别失败：{exc}")
+        if detection is None:
+            self._ui.label_grid_info.setText("未识别到等距格子：请手动填写格子参数或更换稿纸")
+            QMessageBox.information(
+                self,
+                "识别格子",
+                "未能在当前背景中识别出等距稿纸格子（纯白纸、横线信纸或横线不等距均会失败）。\n"
+                "请手动填写起点、格宽、格高、行步进与行列数。",
+            )
+            return
+        grid = detection.grid
+        self._set_grid_controls(grid)
+        self._ui.checkBox_grid.setChecked(True)
+        self._refresh_grid_controls()
+        self._grid_background_path = path_text
+        info = (
+            f"已识别：格宽 {grid.cell_w:.2f} × 格高 {grid.cell_h:.2f}，"
+            f"行步进 {grid.row_step:.2f}，{grid.cols} 列 × {grid.rows} 行，"
+            f"置信度 {detection.confidence:.0%}"
+        )
+        if detection.confidence < 0.5:
+            info += "（置信度偏低，请核对后使用）"
+        self._ui.label_grid_info.setText(info)
+        if detection.confidence < 0.5:
+            QMessageBox.information(
+                self,
+                "识别格子",
+                f"{info}\n建议人工核对起点与格距；如不正确请手动修改格子参数。",
+            )
+
+    def _choose_sdt_pack(self) -> None:
+        """为 SDT 轨迹渲染选择自定义 zip 轨迹包（目录可直接在路径框输入）。"""
+        start_dir = str(Path(assets_root()) / "assets")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 SDT 轨迹包 (.zip)", start_dir, "SDT 轨迹包 (*.zip);;所有文件 (*)"
+        )
+        if path:
+            self._ui.lineEdit_sdt_pack.setText(path)
 
     def _collect_paragraphs(self):
         """从富文本编辑器的块/字符格式收集段落（含 Run 角色）。
@@ -1186,9 +1441,15 @@ class MainWindow(QMainWindow):
                         size_val = cf.property(QTextCharFormat.Property.UserProperty + 2)
                         file_val = cf.property(QTextCharFormat.Property.UserProperty + 3)
                         bold_val = cf.property(QTextCharFormat.Property.UserProperty + 4)
+                        no_math_val = cf.property(QTextCharFormat.Property.UserProperty + 5)
+                        no_math = bool(no_math_val) if no_math_val not in (None, "") else False
                         fam = str(fam_val).strip() if isinstance(fam_val, str) and fam_val else None
                         try:
-                            fsize = int(size_val) if isinstance(size_val, int) and size_val > 0 else None
+                            if isinstance(size_val, (int, float)) and not isinstance(size_val, bool) and size_val > 0:
+                                sval = float(size_val)
+                                fsize = int(sval) if sval.is_integer() else round(sval, 1)
+                            else:
+                                fsize = None
                         except Exception:
                             fsize = None
                         ffile = str(file_val).strip() if isinstance(file_val, str) and file_val else None
@@ -1229,10 +1490,10 @@ class MainWindow(QMainWindow):
                                 except Exception:
                                     pass
                         # 合并连续同 role+字体+加粗 的片段
-                        if runs and runs[-1].role_id == rid and runs[-1].font_family == fam and runs[-1].font_size == fsize and runs[-1].font_file == ffile and getattr(runs[-1], "bold", False) == is_bold:
+                        if runs and runs[-1].role_id == rid and runs[-1].font_family == fam and runs[-1].font_size == fsize and runs[-1].font_file == ffile and getattr(runs[-1], "bold", False) == is_bold and getattr(runs[-1], "no_math", False) == no_math:
                             runs[-1].text += text
                         else:
-                            runs.append(TextRun(text=text, role_id=rid, font_family=fam, font_size=fsize, font_file=ffile, bold=is_bold))
+                            runs.append(TextRun(text=text, role_id=rid, font_family=fam, font_size=fsize, font_file=ffile, bold=is_bold, no_math=no_math))
                 it += 1
             # 若块无有效 fragment（如空行），构造空 text
             if not runs:
@@ -1242,7 +1503,13 @@ class MainWindow(QMainWindow):
                     paras.append(Paragraph(text="", align=align, first_line_indent=int(fmt.textIndent()), runs=None))
                     continue
             # 单一默认角色且文本与 raw 一致时，退化为 text 兼容模式
-            if len(runs) == 1 and runs[0].role_id == 0 and runs[0].text == raw:
+            if (
+                len(runs) == 1
+                and runs[0].role_id == 0
+                and runs[0].text == raw
+                and not getattr(runs[0], "no_math", False)
+                and not runs[0].font_size
+            ):
                 paras.append(Paragraph(text=raw, align=align, first_line_indent=int(fmt.textIndent()), runs=None))
             else:
                 # 多角色或非对齐情况，保留完整 runs
@@ -1254,6 +1521,8 @@ class MainWindow(QMainWindow):
     def apply_params(self, p: HandwritingParams) -> None:
         """将 HandwritingParams 回填到界面控件。"""
         ui = self._ui
+        previous_applying = self._applying_params
+        self._applying_params = True
         # 角色回填
         if p.roles is not None:
             self._roles = [copy.copy(r) for r in p.roles]
@@ -1285,6 +1554,43 @@ class MainWindow(QMainWindow):
         ui.miswrite_style_combo.setCurrentIndex(
             ("line", "double_line", "slash", "cross").index(p.miswrite_strikeout_style)
         )
+        # 格子 / 实验功能回填：与背景路径一起原子应用，不被“换背景失效”误清理。
+        previous_grid = self._applying_grid
+        self._applying_grid = True
+        try:
+            if p.grid is not None:
+                self._set_grid_controls(p.grid)
+                ui.checkBox_grid.setChecked(True)
+                self._grid_background_path = ui.lineEdit_2.text().strip()
+                ui.label_grid_info.setText(
+                    f"已载入预设的格子参数：{p.grid.cols or '自动'} 列 × {p.grid.rows or '自动'} 行，"
+                    f"格宽 {p.grid.cell_w:.2f}，行步进 {p.grid.row_step:.2f}"
+                )
+            else:
+                ui.checkBox_grid.setChecked(False)
+                self._grid_background_path = None
+                ui.label_grid_info.setText("未启用格子对齐")
+            self._refresh_grid_controls()
+        finally:
+            self._applying_grid = previous_grid
+
+        ui.checkBox_sdt.setChecked(bool(p.sdt_enabled))
+        ui.lineEdit_sdt_pack.setText(p.sdt_pack_path or "")
+        ink = p.ink
+        if ink is not None:
+            ui.doubleSpinBox_ink_elasticity.setValue(float(ink.elasticity))
+            ui.doubleSpinBox_ink_density.setValue(float(ink.density_jitter))
+            ui.doubleSpinBox_ink_dry_probability.setValue(float(ink.dry_brush_probability))
+            ui.doubleSpinBox_ink_dry_opacity.setValue(float(ink.dry_brush_min_opacity))
+            ui.checkBox_ink.setChecked(bool(ink.enabled))
+        else:
+            ui.checkBox_ink.setChecked(False)
+            ui.doubleSpinBox_ink_elasticity.setValue(1.0)
+            ui.doubleSpinBox_ink_density.setValue(0.30)
+            ui.doubleSpinBox_ink_dry_probability.setValue(0.60)
+            ui.doubleSpinBox_ink_dry_opacity.setValue(0.55)
+        self._refresh_experimental_controls()
+        self._applying_params = previous_applying
 
     @staticmethod
     def _int_of(widget, default: int) -> int:
@@ -1411,6 +1717,8 @@ class MainWindow(QMainWindow):
         try:
             self.apply_params(presets.load(path))
         except Exception as exc:  # noqa: BLE001
+            self._applying_params = False
+            self._applying_grid = False
             QMessageBox.warning(self, "载入失败", str(exc))
             return
         # 载入的预设位于预设文件夹内时，同步高亮下拉框
@@ -1455,6 +1763,8 @@ class MainWindow(QMainWindow):
         try:
             self.apply_params(presets.load(path))
         except Exception as exc:  # noqa: BLE001
+            self._applying_params = False
+            self._applying_grid = False
             QMessageBox.warning(self, "载入失败", str(exc))
 
     # ------------------------------------------------------------------
@@ -1474,14 +1784,25 @@ class MainWindow(QMainWindow):
         字段丢失会让预览中 docx 导入的加粗与黑体/宋体/仿宋混排
         全部回落到打印角色默认字体（导出不受影响，仅预览失真）。
         """
+        scaled_size = None
+        if r.font_size:
+            scaled = r.font_size * scale
+            # 旧 docx 字号是整数像素：保持既有四舍五入为整数；Markdown 标题/
+            # 代码块的字号带一位小数，降采样时保留一位小数避免标题失真。
+            scaled_size = (
+                max(1, round(scaled))
+                if float(r.font_size).is_integer()
+                else max(1.0, round(scaled, 1))
+            )
         return TextRun(
             text=r.text,
             role_id=r.role_id,
             color=r.color,
             font_family=r.font_family,
-            font_size=max(1, round(r.font_size * scale)) if r.font_size else None,
+            font_size=scaled_size,
             font_file=r.font_file,
             bold=r.bold,
+            no_math=getattr(r, "no_math", False),
         )
 
     def _downsample_preview(self, params: HandwritingParams) -> HandwritingParams:
@@ -1524,6 +1845,8 @@ class MainWindow(QMainWindow):
         for attr in self._SPATIAL_ATTRS:
             setattr(preview, attr, getattr(preview, attr) * scale)
         preview.font_size = max(1.0, preview.font_size)
+        # 格子几何同样按比例缩放，保留浮点不取整（行列数/居中开关不变）。
+        preview.grid = params.grid.scaled(scale) if params.grid is not None else None
         if params.roles is not None:
             preview.roles = []
             for r in params.roles:

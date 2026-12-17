@@ -17,6 +17,7 @@ import copy
 import math
 import os
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Tuple
 
@@ -24,7 +25,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 
+from .grid import GridLayout, grid_metrics, is_closing_punct
+from .ink import apply_and_blend as _ink_apply_and_blend, effect_seed as _ink_effect_seed
 from .models import HandwritingParams, Paragraph, TextRegion, TextRun, HandwritingRole, parse_color
+from .sdt import SdtStore, open_for_params as _open_sdt_for_params
 
 try:
     from .system_fonts import family_to_file as _family_to_file
@@ -34,6 +38,10 @@ except Exception:  # 导入失败时降级为空实现
 
 # 4-连通邻域结构
 _CONNECTIVITY = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+
+# 多页预览底图缓存：同一背景（路径+修改时间+大小）+ 目标尺寸跨页复用。
+_BG_CACHE_ENABLED = True
+_BG_CACHE_LIMIT = 8
 
 # 错字候选常用汉字表（与 Rust 版 layout.rs 一致）
 _COMMON_CHINESE_CHARS = (
@@ -97,6 +105,44 @@ def _wrong_char(ch: str, rand: random.Random) -> str:
             wrong = _COMMON_CHINESE_CHARS[rand.randrange(len(_COMMON_CHINESE_CHARS))]
         return wrong
     return ch
+
+
+def _is_sdt_han(ch: str) -> bool:
+    """SDT 实验后端只替换手写汉字（CJK 统一表意文字）。"""
+    return len(ch) == 1 and ("\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff")
+
+
+def _sdt_try_draw(
+    sdt: SdtStore | None,
+    ch: str,
+    x: float,
+    y: float,
+    font: ImageFont.FreeTypeFont,
+    overlay: np.ndarray | None,
+    *,
+    printed: bool = False,
+) -> bool:
+    """命中自定义 SDT 轨迹时画进 overlay 并返回 True；否则返回 False 走字体。"""
+    if printed or sdt is None or overlay is None:
+        return False
+    if not _is_sdt_han(ch) or not sdt.contains(ch):
+        return False
+    try:
+        bbox = font.getbbox(ch)
+    except Exception:
+        return False
+    left = float(round(x)) + float(bbox[0])
+    top = float(round(y)) + float(bbox[1])
+    bw = float(bbox[2] - bbox[0])
+    bh = float(bbox[3] - bbox[1])
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+    try:
+        return bool(
+            sdt.rasterize_char(ch, overlay, left, top, bw, bh, float(font.size))
+        )
+    except Exception:
+        return False
 
 
 def _bezier_strike(draw: ImageDraw.ImageDraw, rng: random.Random, x0: float, y0: float,
@@ -249,6 +295,7 @@ def _layout_text(
     width: int,
     height: int,
     force_first_line: bool = False,
+    sdt: SdtStore | None = None,
 ) -> Tuple[np.ndarray, int]:
     """在 width×height 画布内排版文字，返回前景掩码与消费的字符数。
 
@@ -258,9 +305,17 @@ def _layout_text(
     区域路径传 force_first_line=True，矩形再矮也至少排一行。
     """
     page = Image.new("1", (width, height), 0)
+    sdt_overlay = np.zeros((height, width), dtype=bool) if sdt is not None else None
+
+    def finish(consumed: int) -> Tuple[np.ndarray, int]:
+        mask = np.asarray(page, dtype=bool)
+        if sdt_overlay is not None:
+            mask = mask | sdt_overlay
+        return mask, consumed
+
     # 纯背景预览（无文字）时不加载字体，允许 font_path 为空
     if start >= len(text):
-        return np.asarray(page, dtype=bool), start
+        return finish(start)
     draw = ImageDraw.Draw(page)
     base_font = ImageFont.truetype(params.font_path, size=int(params.font_size))
     # 按字号缓存字体与字符宽度，避免每次扰动都重建字体/重新测量
@@ -308,7 +363,7 @@ def _layout_text(
         x = left
         while True:
             if i >= text_len:
-                return np.asarray(page, dtype=bool), i
+                return finish(i)
             ch = text[i]
             if ch == "\n":
                 i += 1
@@ -334,7 +389,8 @@ def _layout_text(
                 angle = rand.gauss(0, 0.15)
                 local_seed = rand.getrandbits(64)
             drawn_ch = wrong_ch if miswrite else ch
-            draw.text((round(x), yj), drawn_ch, fill=1, font=font)
+            if not _sdt_try_draw(sdt, drawn_ch, x, yj, font, sdt_overlay):
+                draw.text((round(x), yj), drawn_ch, fill=1, font=font)
             offset = _char_offset(offset_cache, size, drawn_ch, font)
             char_x = x
             x += params.word_spacing + offset + word_noise
@@ -346,14 +402,15 @@ def _layout_text(
                     resolve_font, offset_cache,
                 )
                 if mode == "rewrite":
-                    draw.text((round(x), yj), ch, fill=1, font=font)
+                    if not _sdt_try_draw(sdt, ch, x, yj, font, sdt_overlay):
+                        draw.text((round(x), yj), ch, fill=1, font=font)
                     x += _char_offset(offset_cache, size, ch, font) + params.word_spacing
 
             i += 1
             if i >= text_len:
-                return np.asarray(page, dtype=bool), i
+                return finish(i)
         y += line_spacing
-    return np.asarray(page, dtype=bool), i
+    return finish(i)
 
 
 def _split_text_rows(rows: np.ndarray) -> list[tuple[int, int]]:
@@ -414,6 +471,7 @@ def _layout_paragraph_plain(
     rand: random.Random,
     paragraph: Paragraph,
     width: int,
+    sdt: SdtStore | None = None,
 ) -> list[tuple[np.ndarray | None, float]]:
     """原 _layout_paragraph 的纯文本实现（兼容保持不变）。"""
     base_font = ImageFont.truetype(params.font_path, size=int(params.font_size))
@@ -529,6 +587,7 @@ def _layout_paragraph_plain(
     canvas_h = max(int(y + float(params.font_size) + 4 * float(params.line_spacing_sigma) + 4), 1)
     page = Image.new("1", (width, canvas_h), 0)
     draw = ImageDraw.Draw(page)
+    sdt_overlay = np.zeros((canvas_h, width), dtype=bool) if sdt is not None else None
     for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x in chars:
         font = base_font if size == font_size_int else resolve_font(size)
         shift = 0.0
@@ -537,7 +596,8 @@ def _layout_paragraph_plain(
         elif center_shifts is not None:
             shift = center_shifts[li]
         dx = cx + shift
-        draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+        if not _sdt_try_draw(sdt, wrong_ch, dx, cy, font, sdt_overlay):
+            draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
         if miswrite:
             local = random.Random(local_seed)
             wrong_advance = _char_offset(offset_cache, size, wrong_ch, font)
@@ -547,9 +607,12 @@ def _layout_paragraph_plain(
                 resolve_font, offset_cache,
             )
             if mode == "rewrite":
-                draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+                if not _sdt_try_draw(sdt, correct_ch, rewrite_x + shift, cy, font, sdt_overlay):
+                    draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
 
     mask = np.asarray(page, dtype=bool)
+    if sdt_overlay is not None:
+        mask = mask | sdt_overlay
 
     # 按行提取墨迹：先用连通行带分出每行墨迹组（行间距大于墨迹高度时
     # 每行自成一带），再按顺序归属到各非空行，避免固定中点切分裁掉墨迹。
@@ -584,6 +647,7 @@ def _layout_paragraph_mixed(
     rand: random.Random,
     paragraph: Paragraph,
     width: int,
+    sdt: SdtStore | None = None,
 ) -> list[tuple[dict[str, np.ndarray] | None, float]]:
     """多 Run 混排段落渲染，返回逐行列表 [(该行各颜色的mask字典, 偏移)]。
 
@@ -629,13 +693,13 @@ def _layout_paragraph_mixed(
                     fp = role.font_path if (role and role.font_path) else params.font_path
             else:
                 fp = role.font_path if (role and role.font_path) else params.font_path
-            if run.font_size and run.font_size > 0:
-                base_sz = int(run.font_size)
-            else:
-                base_sz = (role.font_size if (role and role.font_size > 0) else int(params.font_size))
         else:
             fp = role.font_path if (role and role.font_path) else params.font_path
-            base_sz = (role.font_size if (role and role.font_size > 0) else int(params.font_size))
+        # Run 字号覆盖对打印体与手写体都生效（Markdown 标题等富文本样式）。
+        if run.font_size and run.font_size > 0:
+            base_sz = float(run.font_size)
+        else:
+            base_sz = float(role.font_size if (role and role.font_size > 0) else params.font_size)
         col = _color_hex_for_run(params, run, role)
         printed = is_printed
         distinct_keys.add((run.role_id, col.lower()))
@@ -726,14 +790,14 @@ def _layout_paragraph_mixed(
                 break
             if printed:
                 yj = round(y)
-                size = base_sz
+                size = max(1, int(round(base_sz)))
                 word_noise = 0.0
             else:
                 ls_sigma = role.line_spacing_sigma if (role and role.line_spacing_sigma is not None) else params.line_spacing_sigma
                 fs_sigma = role.font_size_sigma if (role and role.font_size_sigma is not None) else params.font_size_sigma
                 ws_sigma = role.word_spacing_sigma if (role and role.word_spacing_sigma is not None) else params.word_spacing_sigma
                 yj = round(rand.gauss(y, ls_sigma)) if ls_sigma else round(y)
-                size = max(round(rand.gauss(base_sz, fs_sigma)), 1) if fs_sigma else base_sz
+                size = max(round(rand.gauss(base_sz, fs_sigma)), 1) if fs_sigma else max(1, int(round(base_sz)))
                 word_noise = rand.gauss(0, ws_sigma) if ws_sigma else 0.0
             miswrite = False
             wrong_ch = ch
@@ -798,6 +862,7 @@ def _layout_paragraph_mixed(
     # (role_id, color) -> PIL 1-bit 画布
     key_to_image: dict[tuple[int, str], Image.Image] = {}
     key_to_draw: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
+    sdt_overlays: dict[tuple[int, str], np.ndarray] = {}
     for rid, col in distinct_keys:
         key = (rid, col)
         img = Image.new("1", (width, canvas_h), 0)
@@ -819,8 +884,18 @@ def _layout_paragraph_mixed(
             shift = center_shifts[li]
         dx = cx + shift
         draw = key_to_draw[key]
+        printed = bool(run_bases[run_idx][4])
+        used_sdt = False
+        if not printed and sdt is not None and _is_sdt_han(wrong_ch) and sdt.contains(wrong_ch):
+            overlay = sdt_overlays.get(key)
+            if overlay is None:
+                overlay = np.zeros((canvas_h, width), dtype=bool)
+                sdt_overlays[key] = overlay
+            used_sdt = _sdt_try_draw(sdt, wrong_ch, dx, cy, font, overlay, printed=printed)
         # 加粗：打印体 bold 用描边模拟（兼容 1-bit 模式）
-        if is_bold:
+        if used_sdt:
+            pass
+        elif is_bold:
             try:
                 draw.text((round(dx), cy), wrong_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
             except TypeError:
@@ -839,7 +914,18 @@ def _layout_paragraph_mixed(
                 resolve_for_mis, {},
             )
             if mode == "rewrite":
-                if is_bold:
+                used_correct_sdt = False
+                if not printed and sdt is not None and _is_sdt_han(correct_ch) and sdt.contains(correct_ch):
+                    overlay = sdt_overlays.get(key)
+                    if overlay is None:
+                        overlay = np.zeros((canvas_h, width), dtype=bool)
+                        sdt_overlays[key] = overlay
+                    used_correct_sdt = _sdt_try_draw(
+                        sdt, correct_ch, rewrite_x + shift, cy, font, overlay, printed=printed
+                    )
+                if used_correct_sdt:
+                    pass
+                elif is_bold:
                     try:
                         draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
                     except TypeError:
@@ -850,6 +936,11 @@ def _layout_paragraph_mixed(
 
     # 转为 numpy 并求并集用于行带切分
     key_to_mask: dict[tuple[int, str], np.ndarray] = {k: np.asarray(img, dtype=bool) for k, img in key_to_image.items()}
+    for key, overlay in sdt_overlays.items():
+        if key in key_to_mask:
+            key_to_mask[key] = key_to_mask[key] | overlay
+        else:
+            key_to_mask[key] = overlay
     # union
     if key_to_mask:
         union = np.zeros((canvas_h, width), dtype=bool)
@@ -889,6 +980,7 @@ def _layout_paragraph(
     rand: random.Random,
     paragraph: Paragraph,
     width: int,
+    sdt: SdtStore | None = None,
 ) -> list[tuple[np.ndarray | None, float]] | list[tuple[dict[str, np.ndarray] | None, float]]:
     """分发：含 runs 的段落走多角色混排，否则走纯文本路径。
 
@@ -905,11 +997,444 @@ def _layout_paragraph(
             and not r0.font_family
             and not r0.font_file
             and not getattr(r0, "bold", False)
+            and not r0.font_size
+            and not getattr(r0, "no_math", False)
         ):
             plain_para = Paragraph(text=r0.text, align=paragraph.align, first_line_indent=paragraph.first_line_indent)
-            return _layout_paragraph_plain(params, rand, plain_para, width)
-        return _layout_paragraph_mixed(params, rand, paragraph, width)
-    return _layout_paragraph_plain(params, rand, paragraph, width)
+            return _layout_paragraph_plain(params, rand, plain_para, width, sdt=sdt)
+        return _layout_paragraph_mixed(params, rand, paragraph, width, sdt=sdt)
+    return _layout_paragraph_plain(params, rand, paragraph, width, sdt=sdt)
+
+
+# ---------------------------------------------------------------------------
+# 格子对齐排版（对齐 Rust v0.6.3 的 GridLayout / layout_grid_*）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _GridCharStyle:
+    """格子排版中一个字符的样式快照（按 Run 解析一次，逐字复用）。"""
+
+    font_path: str
+    base_size: float
+    color: str
+    role_id: int
+    printed: bool
+    bold: bool
+    font_size_sigma: float
+
+
+@dataclass
+class _GridPlacement:
+    """已确定格位与随机结果的一个待绘制字符。"""
+
+    ch: str
+    correct_ch: str
+    row: int
+    col: int
+    squeezed: bool
+    miswrite: bool
+    angle: float
+    local_seed: int
+    size: int
+    font_path: str
+    color: str
+    role_id: int
+    printed: bool
+    bold: bool
+    strikeout_style: str
+
+
+def _grid_default_style(params: HandwritingParams) -> _GridCharStyle:
+    return _GridCharStyle(
+        font_path=params.font_path,
+        base_size=float(params.font_size),
+        color=params.color,
+        role_id=0,
+        printed=False,
+        bold=False,
+        font_size_sigma=float(params.font_size_sigma),
+    )
+
+
+def _grid_paragraphs_need_layers(params: HandwritingParams) -> bool:
+    """段落格子是否必须按 (角色, 颜色) 分层（打印体/多 Run 样式）。"""
+    for para in params.paragraphs or []:
+        runs = para.runs
+        if runs is not None and any(r.text for r in runs):
+            if len(runs) != 1:
+                return True
+            r0 = runs[0]
+            if (
+                r0.role_id != 0
+                or r0.color
+                or r0.font_family
+                or r0.font_file
+                or r0.font_size
+                or r0.bold
+            ):
+                return True
+    return False
+
+
+def _grid_style_for_run(
+    params: HandwritingParams,
+    run: TextRun,
+    role_map: dict[int, HandwritingRole],
+) -> _GridCharStyle:
+    """按普通段落混排的同一套规则解析 Run 字体/颜色/打印体。"""
+    role = role_map.get(run.role_id)
+    is_printed = bool(role.printed) if role else False
+    is_bold = bool(getattr(run, "bold", False)) and is_printed
+    if is_printed and (run.font_family or run.font_file or run.font_size or is_bold):
+        if is_bold and (
+            not run.font_family
+            or run.font_family.strip().lower()
+            in ("仿宋", "仿宋_gb2312", "fangsong", "simfang", "宋体", "simsun")
+        ):
+            fp = str(run.font_file or (role.font_path if role and role.font_path else params.font_path))
+            try:
+                p = _family_to_file("黑体")
+                if p and Path(p).is_file():
+                    fp = str(p)
+            except Exception:
+                pass
+        elif run.font_file and Path(run.font_file).is_file():
+            fp = run.font_file
+        elif run.font_family:
+            fp = role.font_path if (role and role.font_path) else params.font_path
+            try:
+                p = _family_to_file(run.font_family)
+                if p and Path(p).is_file():
+                    fp = str(p)
+            except Exception:
+                pass
+        else:
+            fp = role.font_path if (role and role.font_path) else params.font_path
+    else:
+        fp = role.font_path if (role and role.font_path) else params.font_path
+    # Run 字号覆盖对打印体与手写体都生效（Markdown 标题/代码块）。
+    if run.font_size and run.font_size > 0:
+        base_sz = float(run.font_size)
+    else:
+        base_sz = float(role.font_size if (role and role.font_size > 0) else params.font_size)
+    sigma = 0.0
+    if not is_printed:
+        if role is not None and role.font_size_sigma is not None:
+            sigma = float(role.font_size_sigma)
+        else:
+            sigma = float(params.font_size_sigma)
+    return _GridCharStyle(
+        font_path=fp,
+        base_size=base_sz,
+        color=_color_hex_for_run(params, run, role).lower(),
+        role_id=run.role_id,
+        printed=is_printed,
+        bold=is_bold,
+        font_size_sigma=max(0.0, sigma),
+    )
+
+
+def _plan_grid_pages(
+    params: HandwritingParams,
+    rand: random.Random,
+    width: int,
+    height: int,
+    *,
+    paragraphs: bool,
+) -> list[list[_GridPlacement]]:
+    """把全文排成逐页放置清单（跨页状态连续，重写正字不会在页尾丢失）。"""
+    grid = params.grid
+    if grid is None:
+        return [[]]
+    metrics = grid_metrics(grid, width, height)
+    if metrics is None:
+        raise HandwritingParams.ValidationError(
+            "格子参数没有可用的格位：请检查起点/格宽/行列数是否落在背景画布内"
+        )
+
+    cols = metrics.cols
+    placements: list[_GridPlacement] = []
+    row = 0
+    col = 0
+    row_squeezed = False
+    end_chars = params.end_chars
+    mode = params.miswrite_rewrite_mode
+    rate = float(params.miswrite_rate)
+    style_printed = params.miswrite_strikeout_style
+
+    def consume(stream) -> None:
+        nonlocal row, col, row_squeezed
+        for ch, st in stream:
+            if ch == "\r":
+                # CRLF / 旧 Mac 换行：\r 不占格。
+                continue
+            if ch == "\n":
+                # 先处理显式换行：刚好满行时只结束当前行，不额外跳一行。
+                row += 1
+                col = 0
+                row_squeezed = False
+                continue
+            if col >= cols:
+                if not row_squeezed and is_closing_punct(ch, end_chars):
+                    # 收尾标点挤进本行末格右半，一格最多挤一个，不消费新格。
+                    placements.append(
+                        _GridPlacement(
+                            ch=ch,
+                            correct_ch=ch,
+                            row=row,
+                            col=cols - 1,
+                            squeezed=True,
+                            miswrite=False,
+                            angle=0.0,
+                            local_seed=0,
+                            size=max(int(round(st.base_size)), 1),
+                            font_path=st.font_path,
+                            color=st.color,
+                            role_id=st.role_id,
+                            printed=st.printed,
+                            bold=st.bold,
+                            strikeout_style=style_printed,
+                        )
+                    )
+                    row_squeezed = True
+                    continue
+                row += 1
+                col = 0
+                row_squeezed = False
+
+            # 字号扰动保留（仍居格心）；字距/行距扰动与页边距在格子模式不参与。
+            size_f = float(st.base_size)
+            if not st.printed and st.font_size_sigma > 0:
+                size_f = float(rand.gauss(size_f, st.font_size_sigma))
+            size = max(int(round(size_f)), 1)
+
+            draw_ch = ch
+            is_miswrite = False
+            angle = 0.0
+            local_seed = 0
+            if not st.printed and rate > 0 and rand.random() < rate:
+                is_miswrite = True
+                draw_ch = _wrong_char(ch, rand)
+                angle = rand.gauss(0, 0.15)
+                local_seed = rand.getrandbits(64)
+
+            placements.append(
+                _GridPlacement(
+                    ch=draw_ch,
+                    correct_ch=ch,
+                    row=row,
+                    col=col,
+                    squeezed=False,
+                    miswrite=is_miswrite,
+                    angle=angle,
+                    local_seed=local_seed,
+                    size=size,
+                    font_path=st.font_path,
+                    color=st.color,
+                    role_id=st.role_id,
+                    printed=st.printed,
+                    bold=st.bold,
+                    strikeout_style=style_printed,
+                )
+            )
+            col += 1
+            if is_miswrite and mode == "rewrite":
+                # 后文重写：正字占下一格（可跨行/跨页），不额外消费输入文字。
+                if col >= cols:
+                    row += 1
+                    col = 0
+                    row_squeezed = False
+                placements.append(
+                    _GridPlacement(
+                        ch=ch,
+                        correct_ch=ch,
+                        row=row,
+                        col=col,
+                        squeezed=False,
+                        miswrite=False,
+                        angle=0.0,
+                        local_seed=0,
+                        size=size,
+                        font_path=st.font_path,
+                        color=st.color,
+                        role_id=st.role_id,
+                        printed=st.printed,
+                        bold=st.bold,
+                        strikeout_style=style_printed,
+                    )
+                )
+                col += 1
+
+    if paragraphs:
+        role_map = {r.id: r for r in params.effective_roles()}
+        default_style = _grid_default_style(params)
+        for index, para in enumerate(params.paragraphs or []):
+            if index > 0:
+                # 每段另起一行；上一段恰好满行时与自然折行重合，不多空一行。
+                row += 1
+                col = 0
+                row_squeezed = False
+            runs = para.runs
+            if runs is not None and any(r.text for r in runs):
+                def run_stream(para_runs=runs):
+                    for run in para_runs:
+                        st = _grid_style_for_run(params, run, role_map)
+                        for ch in run.text:
+                            yield ch, st
+
+                consume(run_stream())
+            else:
+                consume((ch, default_style) for ch in para.text)
+    else:
+        default_style = _grid_default_style(params)
+        consume((ch, default_style) for ch in params.text)
+
+    if not placements:
+        return [[]]
+    page_count = max(p.row for p in placements) // metrics.rows + 1
+    pages: list[list[_GridPlacement]] = [[] for _ in range(page_count)]
+    for placement in placements:
+        pages[placement.row // metrics.rows].append(placement)
+    return pages
+
+
+def _grid_rasterize_pages(
+    params: HandwritingParams,
+    pages: list[list[_GridPlacement]],
+    width: int,
+    height: int,
+    *,
+    split_layers: bool,
+    sdt: SdtStore | None = None,
+) -> list[np.ndarray | dict[tuple[int, str], np.ndarray]]:
+    """把放置清单逐页栅格化；分层模式返回 (role_id, 颜色) -> bool mask。"""
+    grid = params.grid
+    if grid is None:
+        return []
+    metrics = grid_metrics(grid, width, height)
+    if metrics is None:
+        raise HandwritingParams.ValidationError(
+            "格子参数没有可用的格位：请检查起点/格宽/行列数是否落在背景画布内"
+        )
+    font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+
+    def get_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
+        key = (font_path, size)
+        cached = font_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            font = ImageFont.truetype(font_path, size=size)
+        except Exception:
+            try:
+                font = ImageFont.truetype(params.font_path, size=size)
+            except Exception:
+                font = ImageFont.load_default()
+        font_cache[key] = font
+        return font
+
+    def draw_one(
+        draw: ImageDraw.ImageDraw, p: _GridPlacement, overlay: np.ndarray | None
+    ) -> None:
+        font = get_font(p.font_path, p.size)
+        ascent, descent = font.getmetrics()
+        cell_x = float(grid.x0) + p.col * metrics.cell_w
+        cell_y = float(grid.y0) + (p.row % metrics.rows) * metrics.row_step
+        baseline = cell_y + metrics.cell_h * 0.5 + (ascent - descent) * 0.5
+        y_top = round(baseline - ascent)
+        try:
+            advance = float(font.getlength(p.ch))
+        except Exception:
+            bbox = font.getbbox(p.ch)
+            advance = float(bbox[2] - bbox[0])
+        if p.squeezed:
+            # 格心再右移 1/4 格，贴近本行最后一格的前一个字。
+            pen_x = cell_x + (metrics.cell_w - advance) * 0.5 + metrics.cell_w * 0.25
+        elif grid.center:
+            pen_x = cell_x + (metrics.cell_w - advance) * 0.5
+        else:
+            pen_x = cell_x
+        x = round(pen_x)
+        used_sdt = _sdt_try_draw(
+            sdt, p.ch, x, y_top, font, overlay, printed=p.printed
+        )
+        if used_sdt:
+            pass
+        elif p.bold and p.printed:
+            try:
+                draw.text((x, y_top), p.ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
+            except TypeError:
+                draw.text((x, y_top), p.ch, fill=1, font=font)
+                draw.text((x + 1, y_top), p.ch, fill=1, font=font)
+        else:
+            draw.text((x, y_top), p.ch, fill=1, font=font)
+        if p.miswrite:
+            local = random.Random(p.local_seed)
+
+            def resolve_font(small_size: int) -> ImageFont.FreeTypeFont:
+                return get_font(p.font_path, small_size)
+
+            _draw_miswrite(
+                draw,
+                local,
+                pen_x,
+                y_top,
+                p.size,
+                advance,
+                p.angle,
+                p.strikeout_style,
+                font,
+                p.correct_ch,
+                params.miswrite_rewrite_mode == "above",
+                resolve_font,
+                {},
+            )
+
+    result: list[np.ndarray | dict[tuple[int, str], np.ndarray]] = []
+    for page in pages:
+        if split_layers:
+            layer_imgs: dict[tuple[int, str], Image.Image] = {}
+            layer_draws: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
+            layer_overlays: dict[tuple[int, str], np.ndarray] = {}
+            for placement in page:
+                key = (placement.role_id, placement.color.lower())
+                if key not in layer_imgs:
+                    img = Image.new("1", (width, height), 0)
+                    layer_imgs[key] = img
+                    layer_draws[key] = ImageDraw.Draw(img)
+                overlay = None
+                if (
+                    sdt is not None
+                    and not placement.printed
+                    and _is_sdt_han(placement.ch)
+                    and sdt.contains(placement.ch)
+                ):
+                    overlay = layer_overlays.get(key)
+                    if overlay is None:
+                        overlay = np.zeros((height, width), dtype=bool)
+                        layer_overlays[key] = overlay
+                draw_one(layer_draws[key], placement, overlay)
+            result.append(
+                {
+                    key: (
+                        np.asarray(img, dtype=bool) | layer_overlays[key]
+                        if key in layer_overlays
+                        else np.asarray(img, dtype=bool)
+                    )
+                    for key, img in layer_imgs.items()
+                }
+            )
+        else:
+            img = Image.new("1", (width, height), 0)
+            draw = ImageDraw.Draw(img)
+            overlay = np.zeros((height, width), dtype=bool) if sdt is not None else None
+            for placement in page:
+                draw_one(draw, placement, overlay)
+            mask = np.asarray(img, dtype=bool)
+            if overlay is not None:
+                mask = mask | overlay
+            result.append(mask)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1065,6 +1590,25 @@ def _perturb_mask_colored(
     return canvas
 
 
+def _alpha_from_perturbed_mask(
+    mask: np.ndarray,
+    perturb_x_sigma: float,
+    perturb_y_sigma: float,
+    perturb_theta_sigma: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """按笔画扰动生成 uint8 alpha 覆盖率层（先做墨迹后处理前的 0/255 层）。"""
+    alpha = np.zeros(mask.shape, dtype=np.uint8)
+    if not mask.any():
+        return alpha
+    ny, nx = _perturbed_positions_with_sigmas(
+        mask, perturb_x_sigma, perturb_y_sigma, perturb_theta_sigma, rng
+    )
+    if ny.size:
+        alpha[ny, nx] = 255
+    return alpha
+
+
 # ---------------------------------------------------------------------------
 # 引擎
 # ---------------------------------------------------------------------------
@@ -1074,10 +1618,39 @@ class FastEngine:
     def __init__(self, seed: object | None = None) -> None:
         self._seed = seed
         self._rng = np.random.default_rng(seed)
+        # 底图缓存键：(路径, 目标尺寸或 None, mtime_ns, file_size)；值：只读 RGB ndarray。
+        self._bg_cache: dict[tuple, np.ndarray] = {}
+        self._bg_cache_order: list[tuple] = []
+        self._bg_file_loads = 0
+        self._bg_cache_hits = 0
+        self._bg_resizes = 0
+        self._sdt_store: SdtStore | None = None
+        self._sdt_store_key: tuple[str, int, int] | None = None
 
     def _new_rand(self) -> random.Random:
         """排版用的随机源（逐字扰动）。"""
         return random.Random(self._seed)
+
+    def _sdt_store_for(self, params: HandwritingParams) -> SdtStore | None:
+        """按参数打开（并在引擎实例内复用）自定义 SDT 轨迹包。"""
+        if not params.sdt_enabled:
+            return None
+        pack = (params.sdt_pack_path or "").strip()
+        if not pack:
+            # validate() 通常已拦截；这里兜底确保编辑器/直接调用也不静默回退。
+            raise HandwritingParams.ValidationError(
+                "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+            )
+        try:
+            st = os.stat(pack)
+            key = (pack, int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            key = (pack, 0, 0)
+        if self._sdt_store is not None and self._sdt_store_key == key:
+            return self._sdt_store
+        self._sdt_store = _open_sdt_for_params(params)
+        self._sdt_store_key = key
+        return self._sdt_store
 
     # ------------------------------------------------------------------
     # 背景（支持多页文档底图：每页一张，尺寸统一到首页）
@@ -1085,13 +1658,77 @@ class FastEngine:
     def _background_count(self, params: HandwritingParams) -> int:
         return len(params.background_pages) if params.background_pages else 0
 
+    def _background_key(self, path: str, target: tuple[int, int] | None) -> tuple:
+        """缓存键包含文件元信息，文件被替换时自动失效（对齐 Rust 思路）。"""
+        try:
+            st = os.stat(path)
+            mtime_ns, fsize = int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            mtime_ns, fsize = 0, 0
+        return (str(path), target, mtime_ns, fsize)
+
+    def _bg_cache_get(self, key: tuple) -> np.ndarray | None:
+        if not _BG_CACHE_ENABLED:
+            return None
+        value = self._bg_cache.get(key)
+        if value is None:
+            return None
+        self._bg_cache_hits += 1
+        try:
+            self._bg_cache_order.remove(key)
+        except ValueError:
+            pass
+        self._bg_cache_order.append(key)
+        return value
+
+    def _bg_cache_put(self, key: tuple, value: np.ndarray) -> None:
+        if not _BG_CACHE_ENABLED:
+            return
+        if key in self._bg_cache:
+            try:
+                self._bg_cache_order.remove(key)
+            except ValueError:
+                pass
+        self._bg_cache[key] = value
+        self._bg_cache_order.append(key)
+        while len(self._bg_cache_order) > _BG_CACHE_LIMIT:
+            oldest = self._bg_cache_order.pop(0)
+            self._bg_cache.pop(oldest, None)
+
+    def _decoded_background(self, path: str) -> np.ndarray:
+        """读取/取缓存的原尺寸 RGB 背景（不缩放）。"""
+        key = self._background_key(path, None)
+        cached = self._bg_cache_get(key)
+        if cached is not None:
+            return cached
+        if _BG_CACHE_ENABLED:
+            with Image.open(path) as image:
+                arr = np.asarray(image.convert("RGB"))
+            self._bg_file_loads += 1
+            self._bg_cache_put(key, arr)
+            return arr
+        return np.asarray(Image.open(path).convert("RGB"))
+
+    def clear_background_cache(self) -> None:
+        """清空底图缓存（测试/长驻进程手动释放内存用）。"""
+        self._bg_cache.clear()
+        self._bg_cache_order.clear()
+
+    def background_cache_stats(self) -> dict[str, int]:
+        return {
+            "entries": len(self._bg_cache),
+            "cache_hits": self._bg_cache_hits,
+            "file_loads": self._bg_file_loads,
+            "resizes": self._bg_resizes,
+        }
+
     def _first_background(self, params: HandwritingParams) -> np.ndarray:
         """首页背景数组（决定画布尺寸与排版边界）。"""
         if params.background_pages:
             path = params.background_pages[0]
         else:
             path = params.background_path
-        return np.asarray(Image.open(path).convert("RGB"))
+        return self._decoded_background(path)
 
     def _page_background(
         self, params: HandwritingParams, index: int, size: tuple[int, int]
@@ -1106,10 +1743,26 @@ class FastEngine:
             path = pages[min(index, len(pages) - 1)]
         else:
             path = params.background_path
-        image = Image.open(path).convert("RGB")
-        if tuple(image.size) != tuple(size):
-            image = image.resize(size, Image.Resampling.LANCZOS)
-        return np.asarray(image)
+        target = (int(size[0]), int(size[1]))
+        if not _BG_CACHE_ENABLED:
+            image = Image.open(path).convert("RGB")
+            if tuple(image.size) != target:
+                image = image.resize(target, Image.Resampling.LANCZOS)
+            return np.asarray(image)
+        key = self._background_key(path, target)
+        cached = self._bg_cache_get(key)
+        if cached is not None:
+            return cached
+        # 先取原尺寸解码缓存（同背景多页且尺寸一致时可直接零拷贝复用）。
+        decoded = self._decoded_background(path)
+        if (decoded.shape[1], decoded.shape[0]) == target:
+            self._bg_cache_put(key, decoded)
+            return decoded
+        image = Image.fromarray(decoded, mode="RGB").resize(target, Image.Resampling.LANCZOS)
+        self._bg_resizes += 1
+        arr = np.asarray(image)
+        self._bg_cache_put(key, arr)
+        return arr
 
     def render_preview(self, params: HandwritingParams) -> Image.Image:
         """仅渲染第一页，用于预览。"""
@@ -1132,6 +1785,8 @@ class FastEngine:
         rp.text = region.text
         rp.paragraphs = None
         rp.regions = None
+        # 格子对齐只作用于主正文；框选区域保持自身流式排版（Rust v0.6.3 语义）。
+        rp.grid = None
         # 区域内边距（以矩形自身为界）
         rp.left_margin = region.margin_left or 0
         rp.right_margin = region.margin_right or 0
@@ -1289,6 +1944,8 @@ class FastEngine:
                     and not r0.font_family
                     and not r0.font_file
                     and not getattr(r0, "bold", False)
+                    and not r0.font_size
+                    and not getattr(r0, "no_math", False)
                 ):
                     continue
                 return True
@@ -1301,21 +1958,69 @@ class FastEngine:
 
         混排时返回 list[dict[color->mask]]，纯文本返回 list[bool mask]。
         """
+        if params.grid is not None:
+            return self._grid_main_page_masks(params, width, height)
+        sdt = self._sdt_store_for(params)
         if params.paragraphs:
             if self._is_mixed(params):
-                return list(self._paragraph_page_masks_mixed(params, width, height))
-            return list(self._paragraph_page_masks(params, width, height))
+                return list(self._paragraph_page_masks_mixed(params, width, height, sdt=sdt))
+            return list(self._paragraph_page_masks(params, width, height, sdt=sdt))
         if not params.text.strip():
             return []
         rand = self._new_rand()
         masks: list[np.ndarray] = []
         start = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height)
+            mask, start = _layout_text(params, rand, params.text, start, width, height, sdt=sdt)
             masks.append(mask)
             if start >= len(params.text):
                 break
         return masks
+
+    def _grid_main_page_masks(
+        self, params: HandwritingParams, width: int, height: int
+    ) -> list[np.ndarray | dict[tuple[int, str], np.ndarray]]:
+        """主文字在格子模式下的逐页掩码（纯文本/段落/多 Run 全部走专用路径）。"""
+        if params.grid is None:
+            return []
+        has_text = bool(params.text.strip()) or bool(
+            params.paragraphs
+            and any(p.plain_text().strip() or p.text.strip() for p in params.paragraphs)
+        )
+        if not has_text:
+            return []
+        rand = self._new_rand()
+        sdt = self._sdt_store_for(params)
+        if params.paragraphs:
+            split_layers = _grid_paragraphs_need_layers(params)
+            plans = _plan_grid_pages(params, rand, width, height, paragraphs=True)
+            return _grid_rasterize_pages(
+                params, plans, width, height, split_layers=split_layers, sdt=sdt
+            )
+        plans = _plan_grid_pages(params, rand, width, height, paragraphs=False)
+        return _grid_rasterize_pages(params, plans, width, height, split_layers=False, sdt=sdt)
+
+    def _grid_pages(self, params: HandwritingParams) -> Iterator[Image.Image]:
+        """格子模式逐页输出；背景与最终扰动/合成仍复用既有公共路径。"""
+        background = self._first_background(params)
+        height, width = background.shape[:2]
+        masks = self._grid_main_page_masks(params, width, height)
+        if not masks:
+            masks = [np.zeros((height, width), dtype=bool)]
+        page_index = 0
+        for mask in masks:
+            yield self._finalize(
+                params,
+                mask,
+                self._page_background(params, page_index, (width, height)),
+                page_index=page_index,
+            )
+            page_index += 1
+        # 文档底图剩余的空白页也输出，便于用户翻页浏览后再框选。
+        while page_index < self._background_count(params):
+            canvas = self._page_background(params, page_index, (width, height))
+            yield Image.fromarray(canvas, mode="RGB")
+            page_index += 1
 
     def _pages_with_regions(
         self, params: HandwritingParams
@@ -1332,9 +2037,10 @@ class FastEngine:
         height, width = background.shape[:2]
         is_mixed_main = self._is_mixed(params)
         main_masks = self._main_page_masks(params, width, height)
+        sdt_all = self._sdt_store_for(params)
 
-        # entries: (局部参数, ox, oy, rw, rh, 单页mask, 目标页索引0基)
-        entries: list[tuple[HandwritingParams, int, int, int, int, np.ndarray, int]] = []
+        # entries: (局部参数, ox, oy, rw, rh, 单页mask, 目标页索引0基, 是否打印体)
+        entries: list[tuple[HandwritingParams, int, int, int, int, np.ndarray, int, bool]] = []
         for index, region in enumerate(params.regions or []):
             has_text = bool(region.text.strip()) or (
                 bool(region.paragraphs) and any(p.plain_text().strip() for p in region.paragraphs)
@@ -1346,6 +2052,13 @@ class FastEngine:
             rw = max(1, min(int(region.w), width - ox))
             rh = max(1, min(int(region.h), height - oy))
             rp = self._region_params(params, region)
+            printed = bool(region.printed or region.role_id == 1)
+            if not printed and region.role_id != 0:
+                bound = next(
+                    (r for r in params.effective_roles() if r.id == region.role_id), None
+                )
+                printed = bool(bound.printed) if bound else False
+            region_sdt = None if printed else sdt_all
             # 每区域独立排版随机源：由主 seed 派生的确定性字符串种子，
             # 保证相同 seed 下预览与导出的逐字扰动完全一致
             rand = random.Random(f"{self._seed}|region{index}")
@@ -1358,7 +2071,9 @@ class FastEngine:
                 # 检测区域段落是否混排
                 mixed = any(p.runs is not None and len(p.runs) > 1 for p in rp.paragraphs or [])
                 if mixed:
-                    masks_mixed = list(self._paragraph_page_masks_mixed(rp, rw, layout_h, rand=rand))
+                    masks_mixed = list(
+                        self._paragraph_page_masks_mixed(rp, rw, layout_h, rand=rand, sdt=region_sdt)
+                    )
                     # 区域仅取首页的 colored dict，转换为 union mask for region entry? 但需分色渲染，改为特殊处理：单页 dict
                     # 为兼容 entries 的单 mask 结构，区域混排时直接取 union
                     mm = masks_mixed[0] if masks_mixed else {}
@@ -1372,37 +2087,63 @@ class FastEngine:
                     else:
                         mask = np.zeros((layout_h, rw), dtype=bool)
                 else:
-                    masks = list(self._paragraph_page_masks(rp, rw, layout_h, rand=rand))
+                    masks = list(
+                        self._paragraph_page_masks(rp, rw, layout_h, rand=rand, sdt=region_sdt)
+                    )
                     mask = masks[0] if masks else np.zeros((layout_h, rw), dtype=bool)
             else:
                 mask, _ = _layout_text(
-                    rp, rand, region.text, 0, rw, layout_h, force_first_line=True
+                    rp, rand, region.text, 0, rw, layout_h, force_first_line=True, sdt=region_sdt
                 )
             target_page = max(1, int(region.page)) - 1
-            entries.append((rp, ox, oy, rw, rh, mask, target_page))
+            entries.append((rp, ox, oy, rw, rh, mask, target_page, printed))
 
         n_pages = max(
             [len(main_masks), self._background_count(params)]
             + [e[6] + 1 for e in entries]
             + [1]
         )
+        ink_active = self._ink_active(params)
         for page_index in range(n_pages):
             canvas = self._page_background(
                 params, page_index, (width, height)
             ).copy()
-            for rp, ox, oy, rw, rh, mask, target_page in entries:
+            for entry_index, (rp, ox, oy, rw, rh, mask, target_page, printed) in enumerate(entries):
                 if page_index != target_page or not mask.any():
                     continue
-                ys, xs = _perturbed_positions(mask, rp, self._rng)
-                # 排版画布给了 4 倍盒高：把墨迹裁剪回区域框内（对齐 Rust 版
-                # to_combined_mask 的盒高裁剪语义）
-                keep = ys < rh
-                ys, xs = ys[keep], xs[keep]
-                if ys.size:
-                    canvas[oy + ys, ox + xs] = np.array(rp.fill, dtype=np.uint8)
+                if ink_active and not printed:
+                    # 手写区域也进入墨迹 alpha 后处理；先按区域局部参数扰动再裁剪回框内。
+                    ys, xs = _perturbed_positions(mask, rp, self._rng)
+                    keep = ys < rh
+                    ys, xs = ys[keep], xs[keep]
+                    alpha = np.zeros((rh, rw), dtype=np.uint8)
+                    if ys.size:
+                        alpha[ys, xs] = 255
+                    _ink_apply_and_blend(
+                        alpha,
+                        params.ink,  # type: ignore[arg-type]
+                        float(rp.font_size),
+                        rp.fill,
+                        canvas,
+                        _ink_effect_seed(self._seed, "region", page_index, entry_index),
+                        ox=ox,
+                        oy=oy,
+                    )
+                else:
+                    ys, xs = _perturbed_positions(mask, rp, self._rng)
+                    # 排版画布给了 4 倍盒高：把墨迹裁剪回区域框内（对齐 Rust 版
+                    # to_combined_mask 的盒高裁剪语义）
+                    keep = ys < rh
+                    ys, xs = ys[keep], xs[keep]
+                    if ys.size:
+                        canvas[oy + ys, ox + xs] = np.array(rp.fill, dtype=np.uint8)
             if page_index < len(main_masks):
                 mm = main_masks[page_index]
-                if isinstance(mm, dict):
+                if ink_active:
+                    self._apply_ink_mask_to_canvas(
+                        canvas, params, mm, page_index, seed_tag="main_with_regions"
+                    )
+                elif isinstance(mm, dict):
                     # 混排主文字：分色扰动
                     if any(v.any() for v in mm.values()):
                         canvas = _perturb_mask_colored(mm, params, self._rng, canvas)
@@ -1415,21 +2156,19 @@ class FastEngine:
         background = self._first_background(params)
         height, width = background.shape[:2]
         page_index = 0
+        sdt = self._sdt_store_for(params)
         if self._is_mixed(params):
-            for page_dict in self._paragraph_page_masks_mixed(params, width, height):
+            for page_dict in self._paragraph_page_masks_mixed(params, width, height, sdt=sdt):
                 bg = self._page_background(params, page_index, (width, height))
-                # 空页也可能含零掩码
-                if any(v.any() for v in page_dict.values()):
-                    img = _perturb_mask_colored(page_dict, params, self._rng, bg)
-                else:
-                    img = bg.copy()
-                yield Image.fromarray(img, mode="RGB")
+                # 空页也可能含零掩码；统一走 _finalize（墨迹后处理只在启用时生效）。
+                yield self._finalize(params, page_dict, bg, page_index=page_index)
                 page_index += 1
         else:
-            for page_canvas in self._paragraph_page_masks(params, width, height):
+            for page_canvas in self._paragraph_page_masks(params, width, height, sdt=sdt):
                 yield self._finalize(
                     params, page_canvas,
                     self._page_background(params, page_index, (width, height)),
+                    page_index=page_index,
                 )
                 page_index += 1
         # 文档底图剩余的空白页也输出，便于用户翻页浏览后再框选
@@ -1439,7 +2178,12 @@ class FastEngine:
             page_index += 1
 
     def _paragraph_page_masks(
-        self, params: HandwritingParams, width: int, height: int, rand: random.Random | None = None
+        self,
+        params: HandwritingParams,
+        width: int,
+        height: int,
+        rand: random.Random | None = None,
+        sdt: SdtStore | None = None,
     ) -> Iterator[np.ndarray]:
         """按段落逐页排版，yield 每页前景掩码（不做笔画扰动）。
 
@@ -1458,7 +2202,7 @@ class FastEngine:
 
         all_lines: list[tuple[np.ndarray | None, float]] = []
         for para in params.paragraphs or []:
-            lines = _layout_paragraph_plain(params, rand, para, width)
+            lines = _layout_paragraph_plain(params, rand, para, width, sdt=sdt)
             # _layout_paragraph 可能返回混合类型，但此方法仅处理 plain，混排走 _mixed 分支
             # 为兼容，过滤 dict 类型
             filtered: list[tuple[np.ndarray | None, float]] = []
@@ -1501,7 +2245,12 @@ class FastEngine:
             yield page_canvas
 
     def _paragraph_page_masks_mixed(
-        self, params: HandwritingParams, width: int, height: int, rand: random.Random | None = None
+        self,
+        params: HandwritingParams,
+        width: int,
+        height: int,
+        rand: random.Random | None = None,
+        sdt: SdtStore | None = None,
     ) -> Iterator[dict[tuple[int, str], np.ndarray]]:
         """混排版逐页掩码：yield 每页 dict[(role_id, color_hex) -> bool mask]。"""
         if rand is None:
@@ -1513,7 +2262,7 @@ class FastEngine:
 
         all_lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
         for para in params.paragraphs or []:
-            lines = _layout_paragraph(params, rand, para, width)  # type: ignore
+            lines = _layout_paragraph(params, rand, para, width, sdt=sdt)  # type: ignore
             # 统一为 mixed 形式：plain 行转 dict[(role_id,color)]
             converted: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
             for band, off in lines:  # type: ignore
@@ -1568,8 +2317,97 @@ class FastEngine:
         if any(v.any() for v in page_dict.values()) or not yielded:
             yield page_dict
 
+    @staticmethod
+    def _ink_active(params: HandwritingParams) -> bool:
+        return params.ink is not None and params.ink.is_active()
+
+    def _apply_ink_mask_to_canvas(
+        self,
+        canvas: np.ndarray,
+        params: HandwritingParams,
+        mask: np.ndarray | dict,
+        page_index: int,
+        *,
+        seed_tag: str = "main",
+    ) -> None:
+        """按 alpha 层做墨迹后处理并混合进 canvas；打印体层保持旧直写。"""
+        effects = params.ink
+        if effects is None or not effects.is_active():
+            return
+        if isinstance(mask, dict):
+            role_by_id = {r.id: r for r in params.effective_roles()}
+            role_by_color: dict[str, HandwritingRole] = {}
+            for role in params.effective_roles():
+                if role.color:
+                    role_by_color[role.color.lower()] = role
+            for layer_index, (key, layer_mask) in enumerate(mask.items()):
+                if not isinstance(layer_mask, np.ndarray) or not layer_mask.any():
+                    continue
+                if isinstance(key, tuple):
+                    rid, col_hex = key
+                    role = role_by_id.get(rid)
+                else:
+                    col_hex = key  # type: ignore[assignment]
+                    role = role_by_color.get(str(col_hex).lower())
+                    rid = role.id if role else 0
+                printed = rid == 1 or (role is not None and role.printed)
+                try:
+                    fill = parse_color(str(col_hex))
+                except ValueError:
+                    fill = params.fill
+                if printed:
+                    ys, xs = np.nonzero(layer_mask)
+                    if ys.size:
+                        canvas[ys, xs] = np.array(fill, dtype=np.uint8)
+                    continue
+                if role is not None and not printed:
+                    px = role.perturb_x_sigma if role.perturb_x_sigma is not None else params.perturb_x_sigma
+                    py = role.perturb_y_sigma if role.perturb_y_sigma is not None else params.perturb_y_sigma
+                    pt = role.perturb_theta_sigma if role.perturb_theta_sigma is not None else params.perturb_theta_sigma
+                else:
+                    px, py, pt = params.perturb_x_sigma, params.perturb_y_sigma, params.perturb_theta_sigma
+                alpha = _alpha_from_perturbed_mask(
+                    layer_mask, float(px), float(py), float(pt), self._rng
+                )
+                _ink_apply_and_blend(
+                    alpha,
+                    effects,
+                    float(params.font_size),
+                    fill,
+                    canvas,
+                    _ink_effect_seed(self._seed, seed_tag, page_index, layer_index),
+                )
+            return
+        if not isinstance(mask, np.ndarray) or not mask.any():
+            return
+        alpha = _alpha_from_perturbed_mask(
+            mask,
+            float(params.perturb_x_sigma),
+            float(params.perturb_y_sigma),
+            float(params.perturb_theta_sigma),
+            self._rng,
+        )
+        _ink_apply_and_blend(
+            alpha,
+            effects,
+            float(params.font_size),
+            params.fill,
+            canvas,
+            _ink_effect_seed(self._seed, seed_tag, page_index, 0),
+        )
+
     # _finalize 使用 self._rng，与 generate_pages 共用同一随机源
-    def _finalize(self, params, mask, background):
+    def _finalize(
+        self,
+        params: HandwritingParams,
+        mask,
+        background,
+        page_index: int = 0,
+    ):
+        if self._ink_active(params):
+            canvas = np.asarray(background).copy()
+            self._apply_ink_mask_to_canvas(canvas, params, mask, page_index)
+            return Image.fromarray(canvas, mode="RGB")
         if isinstance(mask, dict):
             return Image.fromarray(_perturb_mask_colored(mask, params, self._rng, background), mode="RGB")
         return Image.fromarray(_perturb_mask(mask, params, self._rng, background), mode="RGB")
@@ -1584,21 +2422,27 @@ class FastEngine:
         if params.regions:
             yield from self._pages_with_regions(params)
             return
+        if params.grid is not None:
+            yield from self._grid_pages(params)
+            return
         if params.paragraphs:
             yield from self._paragraph_pages(params)
             return
         background = self._first_background(params)
         height, width = background.shape[:2]
         rand = self._new_rand()
+        sdt = self._sdt_store_for(params)
         start = 0
         page_index = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height)
-            canvas = _perturb_mask(
-                mask, params, self._rng,
+            mask, start = _layout_text(params, rand, params.text, start, width, height, sdt=sdt)
+            image = self._finalize(
+                params,
+                mask,
                 self._page_background(params, page_index, (width, height)),
+                page_index=page_index,
             )
-            yield Image.fromarray(canvas, mode="RGB")
+            yield image
             page_index += 1
             if start >= len(params.text):
                 break

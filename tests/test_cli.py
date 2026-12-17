@@ -115,3 +115,66 @@ def test_cli_pdf_export(tmp_path: Path) -> None:
     ret = cli.main(["--preset", str(preset_file), "--pdf", str(pdf_out), "PDF 导出测试"])
     assert ret == 0
     assert pdf_out.is_file()
+
+
+def test_cli_detect_grid_json_on_real_paper(capsys) -> None:
+    import json
+
+    bg = Path(__file__).resolve().parent.parent / "backgrounds" / "红作文 格子.webp"
+    if not bg.is_file():
+        pytest.skip("缺少真实稿纸背景")
+    ret = cli.main(["detect-grid", "--background", str(bg), "--json"])
+    assert ret == 0
+    data = json.loads(capsys.readouterr().out)
+    assert (data["cols"], data["rows"]) == (20, 20)
+    assert abs(data["cell_w"] - 178.3) < 2.0
+    assert abs(data["row_step"] - 292.7) < 2.0
+    assert data["center"] is True
+    assert 0.0 <= data["confidence"] <= 1.0
+    assert data["image_size"] == list(Image.open(bg).size)
+    # 输出可直接写回模型/预设并渲染
+    from handwritesim.core.grid import GridLayout
+    grid = GridLayout(
+        x0=data["x0"], y0=data["y0"], cell_w=data["cell_w"],
+        row_step=data["row_step"], cell_h=data["cell_h"],
+        cols=data["cols"], rows=data["rows"], center=data["center"],
+    )
+    assert grid.is_valid()
+
+
+def test_cli_detect_grid_rejects_lined_paper(capsys) -> None:
+    bg = Path(__file__).resolve().parent.parent / "backgrounds" / "实线信纸.webp"
+    if not bg.is_file():
+        pytest.skip("缺少真实信纸背景")
+    ret = cli.main(["detect-grid", "--background", str(bg)])
+    assert ret == 1
+    err = capsys.readouterr().err
+    assert "未识别" in err and "手动填写" in err
+
+
+def test_cli_detect_grid_missing_background(capsys, tmp_path: Path) -> None:
+    ret = cli.main(["detect-grid", "--background", str(tmp_path / "missing.png")])
+    assert ret == 2
+    assert "背景图片不存在" in capsys.readouterr().err
+
+
+def test_cli_markdown_import_renders_and_prints_warnings(tmp_path: Path, capsys) -> None:
+    md = tmp_path / "doc.md"
+    md.write_text("# 标题\n\n正文与 `code`，以及 $x^2$。\n", encoding="utf-8")
+    out_dir = tmp_path / "out_md"
+    ret = cli.main([
+        "--markdown", str(md), "--font", _font(), "--font-size", "36",
+        "--out", str(out_dir),
+    ])
+    assert ret == 0
+    captured = capsys.readouterr()
+    assert "公式" in captured.err
+    assert len(list(out_dir.glob("*.png"))) >= 1
+
+
+def test_cli_markdown_missing_file_fails_cleanly(tmp_path: Path) -> None:
+    ret = cli.main([
+        "--markdown", str(tmp_path / "missing.md"), "--font", _font(),
+        "--out", str(tmp_path / "out"),
+    ])
+    assert ret != 0

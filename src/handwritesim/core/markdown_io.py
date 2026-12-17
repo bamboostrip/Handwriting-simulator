@@ -1,0 +1,1137 @@
+"""原生 Markdown 导入：Markdown → 现有 ``Paragraph`` / ``TextRun`` IR。
+
+对齐 Rust v0.6.3 ``core::markdown_io``，但不引入第三方 Markdown 依赖：
+
+- 标题（按级别放大字号）、正文（默认首行缩进 2em）、引用、分隔线；
+- 有序/无序/任务列表（可嵌套）；可保留列表前缀与续行缩进；
+- 围栏/缩进代码块（字号 ×0.85、整段 ``no_math``）与行内代码；
+- 表格（按显示宽度等宽文本近似，字号 ×0.9，保留对齐与行内代码空格）；
+- 图片占位（``［图片：alt］``）、链接保留文字、基础 HTML；
+- 行内/块级公式识别：Python 本轮未接公式排版，**保留公式源码并给出 warning**；
+  代码块/行内代码/HTML 属性/转义 ``\\$`` 中的 ``$`` 不会被误判成公式，
+  代码类 run 的 ``no_math=True`` 为后续公式扫描直接生效。
+- ``<newpage>`` 忽略并 warning，不做强制分页。
+
+粗体/斜体/删除线在现有 IR 没有字形级样式，按 Rust 约定去掉标记保留文字；标题只映射
+字号覆盖，不伪造打印体或其它不存在的样式。
+"""
+
+from __future__ import annotations
+
+import html as _html
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .models import Paragraph, TextRun
+
+BODY_INDENT_EM = 2.0
+CODE_FONT_SCALE = 0.85
+TABLE_FONT_SCALE = 0.9
+NEWPAGE_WARNING = "已忽略 <newpage>：当前版本不支持强制分页"
+MATH_WARNING_PREFIX = "尚未支持公式渲染，已保留公式源码："
+
+
+@dataclass
+class MarkdownImport:
+    """Markdown 导入结果；``paragraphs`` 可直接放入 HandwritingParams。"""
+
+    paragraphs: list[Paragraph] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def heading_scale(level: int) -> float:
+    return {1: 1.6, 2: 1.4, 3: 1.25}.get(level, 1.12)
+
+
+def char_display_width(ch: str) -> int:
+    """等宽近似宽度：全角/CJK/emoji 记 2，组合符记 0，其它记 1。"""
+    if not ch:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    code = ord(ch)
+    if (
+        0x1100 <= code <= 0x115F
+        or 0x2E80 <= code <= 0xA4CF
+        or 0xAC00 <= code <= 0xD7A3
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFE10 <= code <= 0xFE19
+        or 0xFE30 <= code <= 0xFE6F
+        or 0xFF00 <= code <= 0xFF60
+        or 0xFFE0 <= code <= 0xFFE6
+        or 0x1F300 <= code <= 0x1FAFF
+        or 0x20000 <= code <= 0x3FFFD
+        or unicodedata.east_asian_width(ch) in ("W", "F")
+    ):
+        return 2
+    return 1
+
+
+def display_width(text: str) -> int:
+    return sum(char_display_width(c) for c in text)
+
+
+def _font_size_scaled(base: float, scale: float) -> float:
+    return max(1.0, round(base * scale, 1))
+
+
+def _single_line_math(src: str) -> str:
+    return " ".join(src.split())
+
+
+def _unescape_markdown(src: str) -> str:
+    """还原 CommonMark 反斜杠转义（用于保留下来的公式源码）。"""
+    out: list[str] = []
+    i = 0
+    while i < len(src):
+        if src[i] == "\\" and i + 1 < len(src) and src[i + 1] in r"!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~\\":
+            out.append(src[i + 1])
+            i += 2
+        else:
+            out.append(src[i])
+            i += 1
+    return "".join(out)
+
+
+def _image_placeholder(alt: str) -> str:
+    label = " ".join(alt.split())
+    return f"［图片：{label}］" if label else "［图片］"
+
+
+def _extract_attr(tag: str, attr: str) -> str | None:
+    pattern = rf"""(?:^|\s){re.escape(attr.lower())}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))"""
+    m = re.search(pattern, tag, flags=re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+
+
+def _find_tag_end(text: str, start: int) -> int | None:
+    """从 ``<`` 后寻找标签的 ``>``，跳过引号里的 ``>``。"""
+    quote = ""
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ">":
+            return i
+        i += 1
+    return None
+
+
+@dataclass
+class _InlineFlags:
+    noindent: bool = False
+    noindent_after_body: bool = False
+    used_html: bool = False
+
+
+class _MarkdownParser:
+    def __init__(self, font_size: float) -> None:
+        self.font_size = font_size
+        self.warnings: list[str] = []
+
+    # ---- warning -----------------------------------------------------------
+    def warn(self, message: str) -> None:
+        if message not in self.warnings:
+            self.warnings.append(message)
+
+    def warn_math(self, source: str) -> None:
+        self.warn(MATH_WARNING_PREFIX + source)
+
+    # ---- top-level ---------------------------------------------------------
+    def parse(self, source: str) -> MarkdownImport:
+        text = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        paragraphs = self._parse_blocks(lines, depth=0)
+        return MarkdownImport(paragraphs=paragraphs, warnings=list(self.warnings))
+
+    # ---- indentation helpers ----------------------------------------------
+    @staticmethod
+    def _indent_of(line: str) -> int:
+        return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
+
+    @staticmethod
+    def _strip_indent(line: str, amount: int) -> str:
+        """去掉最多 amount 个前导空格（tab 按 4 空格近似展开）。"""
+        expanded = line.expandtabs(4)
+        i = 0
+        while i < amount and i < len(expanded) and expanded[i] == " ":
+            i += 1
+        return expanded[i:]
+
+    @staticmethod
+    def _list_match(line: str):
+        return re.match(r"^( *)([-+*]|\d+[.)])([ \t]+)(.*)$", line)
+
+    @staticmethod
+    def _is_hr(line: str) -> bool:
+        s = line.strip()
+        if len(s) < 3:
+            return False
+        c = s[0]
+        if c not in "*-_":
+            return False
+        compact = s.replace(" ", "").replace("\t", "")
+        return len(compact) >= 3 and all(ch == c for ch in compact)
+
+    @staticmethod
+    def _is_table_delimiter(line: str) -> bool:
+        s = line.strip()
+        if "|" not in s and "-" not in s:
+            return False
+        cells = _split_table_cells(s)
+        if not cells:
+            return False
+        for cell in cells:
+            c = cell.strip()
+            if not re.fullmatch(r":?-{1,}:?", c):
+                return False
+        return True
+
+    # ---- block parsing -----------------------------------------------------
+    def _parse_blocks(self, lines: list[str], *, depth: int = 0) -> list[Paragraph]:
+        out: list[Paragraph] = []
+        i = 0
+        n = len(lines)
+        noindent_next = False
+        while i < n:
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
+            stripped = line.lstrip(" ")
+            indent = self._indent_of(line)
+
+            # 缩进代码块（4 空格）——在其它块识别之前处理。
+            if indent >= 4:
+                code_lines: list[str] = []
+                while i < n:
+                    cur = lines[i]
+                    if cur.strip() and self._indent_of(cur) < 4:
+                        break
+                    if not cur.strip():
+                        # 只有后面仍是缩进代码时才把空行纳入代码
+                        j = i + 1
+                        while j < n and not lines[j].strip():
+                            j += 1
+                        if j < n and self._indent_of(lines[j]) >= 4:
+                            code_lines.append("")
+                            i += 1
+                            continue
+                        break
+                    code_lines.append(self._strip_indent(cur, 4))
+                    i += 1
+                content = "\n".join(code_lines).rstrip("\n")
+                if content.strip():
+                    out.append(self._styled_paragraph(content, "left", CODE_FONT_SCALE, force_no_math=True))
+                continue
+
+            # <newpage> 作为独立行
+            if re.fullmatch(r"<newpage\s*/?>", stripped, flags=re.IGNORECASE):
+                self.warn(NEWPAGE_WARNING)
+                i += 1
+                continue
+
+            # ATX 标题
+            m = re.match(r"^(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$", stripped)
+            if m:
+                level = len(m.group(1))
+                raw_heading = (m.group(2) or "").strip()
+                spans, flags = self._parse_inline(raw_heading)
+                size = _font_size_scaled(self.font_size, heading_scale(level))
+                p = self._paragraph_from_spans(
+                    spans, "left", 0.0, run_font_size=size,
+                )
+                if flags.noindent_after_body:
+                    noindent_next = True
+                else:
+                    noindent_next = False
+                out.append(p)
+                i += 1
+                continue
+
+            # 围栏代码块
+            fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+            if fence_match:
+                fence = fence_match.group(1)
+                fch = fence[0]
+                flen = len(fence)
+                strip_n = min(indent, 3)
+                code_lines = []
+                i += 1
+                while i < n:
+                    cur = lines[i]
+                    mclose = re.match(rf"^ {{0,3}}{re.escape(fch)}{{{flen},}}[ \t]*$", cur)
+                    if mclose:
+                        i += 1
+                        break
+                    code_lines.append(self._strip_indent(cur, strip_n) if strip_n else cur)
+                    i += 1
+                content = "\n".join(code_lines).rstrip("\n")
+                if content.strip():
+                    out.append(self._styled_paragraph(content, "left", CODE_FONT_SCALE, force_no_math=True))
+                noindent_next = False
+                continue
+
+            # 引用
+            if stripped.startswith(">"):
+                quote_lines: list[str] = []
+                while i < n:
+                    s = lines[i].lstrip(" ")
+                    if s.startswith(">"):
+                        rest = s[1:]
+                        if rest.startswith(" "):
+                            rest = rest[1:]
+                        quote_lines.append(rest)
+                        i += 1
+                    else:
+                        break
+                inner = self._parse_blocks(quote_lines, depth=depth)
+                for p in inner:
+                    self._apply_prefix(p, "＞ ", "＞ ", prefer_cont=False)
+                out.extend(inner)
+                continue
+
+            # 分隔线（必须在列表之前判断 ---）
+            if self._is_hr(stripped):
+                if stripped.startswith(">"):
+                    pass
+                p = Paragraph(text="────────", align="center", first_line_indent=0.0, runs=None)
+                out.append(p)
+                i += 1
+                noindent_next = False
+                continue
+
+            # 列表
+            if self._list_match(line):
+                parsed, i = self._parse_list(lines, i, depth=depth)
+                out.extend(parsed)
+                continue
+
+            # 块级公式（以 $$ 开头，可能跨行）
+            if stripped.startswith("$$"):
+                blocks, new_i = self._parse_display_math_block(lines, i)
+                out.extend(blocks)
+                i = new_i
+                continue
+
+            # 表格：表头 + 分隔行
+            if "|" in stripped and i + 1 < n and self._is_table_delimiter(lines[i + 1]):
+                parsed, i = self._parse_table(lines, i)
+                out.extend(parsed)
+                continue
+
+            # 普通段落：直到空行或另一个块开始
+            para_lines: list[str] = [lines[i]]
+            i += 1
+            while i < n and lines[i].strip():
+                if self._is_block_start(lines, i):
+                    break
+                para_lines.append(lines[i])
+                i += 1
+            raw = "\n".join(para_lines).strip()
+            if not raw:
+                continue
+
+            # 行内 $$…$$：CommonMark math 视作独立块级公式（前后文字拆段）。
+            pieces = self._split_inline_display_math(raw)
+            if len(pieces) == 1:
+                spans, flags = self._parse_inline(raw)
+                zero_indent = noindent_next or flags.noindent
+                indent = 0.0 if zero_indent else self.font_size * BODY_INDENT_EM
+                p = self._paragraph_from_spans(spans, "left", indent)
+                out.append(p)
+                noindent_next = bool(flags.noindent_after_body)
+            else:
+                for kind, content in pieces:
+                    if kind == "display":
+                        src = _single_line_math(_unescape_markdown(content))
+                        if not src:
+                            continue
+                        self.warn_math(src)
+                        out.append(Paragraph(text=f"\\[{src}\\]", align="center", first_line_indent=0.0, runs=None))
+                        noindent_next = False
+                    else:
+                        content = content.strip()
+                        if not content:
+                            continue
+                        spans, flags = self._parse_inline(content)
+                        zero_indent = noindent_next or flags.noindent
+                        indent = 0.0 if zero_indent else self.font_size * BODY_INDENT_EM
+                        out.append(self._paragraph_from_spans(spans, "left", indent))
+                        noindent_next = bool(flags.noindent_after_body)
+        return out
+
+    def _is_block_start(self, lines: list[str], i: int) -> bool:
+        line = lines[i]
+        if not line.strip():
+            return True
+        stripped = line.lstrip(" ")
+        if self._indent_of(line) >= 4:
+            return True
+        if re.fullmatch(r"<newpage\s*/?>", stripped, re.IGNORECASE):
+            return True
+        if re.match(r"^#{1,6}(?:[ \t]+|$)", stripped):
+            return True
+        if re.match(r"^(`{3,}|~{3,})", stripped):
+            return True
+        if stripped.startswith(">"):
+            return True
+        if self._is_hr(stripped):
+            return True
+        if self._list_match(line):
+            return True
+        if stripped.startswith("$$"):
+            return True
+        if "|" in stripped and i + 1 < len(lines) and self._is_table_delimiter(lines[i + 1]):
+            return True
+        return False
+
+    # ---- display math ------------------------------------------------------
+    def _emit_display_math(self, content: str) -> Paragraph | None:
+        src = _single_line_math(_unescape_markdown(content))
+        if not src:
+            return None
+        self.warn_math(src)
+        return Paragraph(text=f"\\[{src}\\]", align="center", first_line_indent=0.0, runs=None)
+
+    def _parse_display_math_block(self, lines: list[str], i: int) -> tuple[list[Paragraph], int]:
+        out: list[Paragraph] = []
+        stripped = lines[i].lstrip(" ").lstrip("$")
+        # 计算开头 $$ 后剩余内容（保留空格）
+        after_open = lines[i].lstrip(" ")[2:]
+        # 单行闭合：$$...$$
+        if "$$" in after_open:
+            content, remainder = after_open.split("$$", 1)
+            p = self._emit_display_math(content)
+            if p is not None:
+                out.append(p)
+            i += 1
+            if remainder.strip():
+                spans, flags = self._parse_inline(remainder.strip())
+                indent = 0.0 if flags.noindent else self.font_size * BODY_INDENT_EM
+                out.append(self._paragraph_from_spans(spans, "left", indent))
+            return out, i
+        content_lines = [after_open]
+        i += 1
+        n = len(lines)
+        remainder = ""
+        while i < n:
+            cur = lines[i]
+            if "$$" in cur:
+                before, remainder = cur.split("$$", 1)
+                if before:
+                    content_lines.append(before)
+                i += 1
+                break
+            content_lines.append(cur)
+            i += 1
+        p = self._emit_display_math("\n".join(content_lines))
+        if p is not None:
+            out.append(p)
+        if remainder.strip():
+            spans, flags = self._parse_inline(remainder.strip())
+            indent = 0.0 if flags.noindent else self.font_size * BODY_INDENT_EM
+            out.append(self._paragraph_from_spans(spans, "left", indent))
+        return out, i
+
+    def _split_inline_display_math(self, raw: str) -> list[tuple[str, str]]:
+        """查找不在代码/转义里的行内 ``$$…$$``，拆成 文本/公式 块。"""
+        hits: list[tuple[int, int, str]] = []
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if ch == "`":
+                run = 1
+                while i + run < n and raw[i + run] == "`":
+                    run += 1
+                end = self._find_backtick_close(raw, i + run, run)
+                if end is not None:
+                    i = end + run
+                    continue
+                i += run
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+            if raw.startswith("$$", i):
+                j = raw.find("$$", i + 2)
+                if j != -1:
+                    hits.append((i, j + 2, raw[i + 2 : j]))
+                    i = j + 2
+                    continue
+            i += 1
+        if not hits:
+            return [("text", raw)]
+        pieces: list[tuple[str, str]] = []
+        last = 0
+        for start, end, src in hits:
+            if start > last:
+                pieces.append(("text", raw[last:start]))
+            pieces.append(("display", src))
+            last = end
+        if last < len(raw):
+            pieces.append(("text", raw[last:]))
+        return pieces
+
+    @staticmethod
+    def _find_backtick_close(text: str, start: int, run: int) -> int | None:
+        i = start
+        n = len(text)
+        while i < n:
+            if text[i] == "`":
+                j = i
+                while j < n and text[j] == "`":
+                    j += 1
+                if j - i == run:
+                    return i
+                i = j
+            else:
+                i += 1
+        return None
+
+    # ---- lists -------------------------------------------------------------
+    def _parse_list(self, lines: list[str], i: int, *, depth: int) -> tuple[list[Paragraph], int]:
+        first_m = self._list_match(lines[i])
+        assert first_m is not None
+        base_indent = len(first_m.group(1))
+        marker0 = first_m.group(2)
+        ordered = marker0[0].isdigit()
+        current = int(re.match(r"\d+", marker0).group(0)) if ordered else 1
+        out: list[Paragraph] = []
+        n = len(lines)
+        list_depth = depth + 1
+        cont_prefix = "　" * list_depth
+
+        while i < n:
+            # 跳过列表项之间的空行
+            while i < n and not lines[i].strip():
+                i += 1
+            if i >= n:
+                break
+            m = self._list_match(lines[i])
+            if m is None:
+                break
+            if len(m.group(1)) != base_indent:
+                break
+            mk = m.group(2)
+            if mk[0].isdigit() != ordered:
+                break
+            prefix_len = len(m.group(1)) + len(m.group(2)) + len(m.group(3))
+            content_indent = max(base_indent + 1, prefix_len)
+            first_rest = m.group(4)
+            item_lines: list[str] = []
+            # 任务列表标记：- [ ] / - [x]（有序项保留序号）
+            task: bool | None = None
+            tm = re.match(r"^\[([ xX])\](?:\s+|$)(.*)$", first_rest)
+            if tm:
+                task = tm.group(1).lower() == "x"
+                first_rest = tm.group(2)
+            item_lines.append(first_rest)
+            i += 1
+            while i < n:
+                cur = lines[i]
+                if not cur.strip():
+                    # 空行后若是缩进续行（非同级 marker），属于当前项；否则本项结束。
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j >= n:
+                        i = j
+                        break
+                    nxt = lines[j]
+                    nm = self._list_match(nxt)
+                    if self._indent_of(nxt) > base_indent:
+                        # 嵌套/续行：保留一个空行供递归解析生成段落分隔
+                        item_lines.append("")
+                        i += 1
+                        continue
+                    if nm is not None and len(nm.group(1)) == base_indent:
+                        i = j
+                        break
+                    i = j
+                    break
+                nm_sibling = self._list_match(cur)
+                if nm_sibling is not None and len(nm_sibling.group(1)) == base_indent:
+                    break
+                ind = self._indent_of(cur)
+                if ind < base_indent:
+                    break
+                if ind == base_indent:
+                    # 列表项内懒续行（例如 1. $$ 后未缩进的公式行）：不是同级新项、
+                    # 也不是明显的外层新块时，继续属于当前项。
+                    if self._is_lazy_list_break(cur):
+                        break
+                    item_lines.append(cur)
+                    i += 1
+                    continue
+                dedented = self._strip_indent(cur, content_indent)
+                item_lines.append(dedented)
+                i += 1
+
+            inner = self._parse_blocks(item_lines, depth=list_depth)
+
+            if ordered:
+                marker = f"{current}. "
+                if task is not None:
+                    marker = f"{current}. [x] " if task else f"{current}. [ ] "
+                current += 1
+            else:
+                if task is not None:
+                    marker = "[x] " if task else "[ ] "
+                else:
+                    marker = "· "
+
+            for idx, p in enumerate(inner):
+                if idx == 0:
+                    self._apply_prefix(p, marker, cont_prefix, prefer_cont=False)
+                elif not getattr(p, "_md_list_cont", False):
+                    self._apply_prefix(p, cont_prefix, cont_prefix, prefer_cont=True)
+                    try:
+                        setattr(p, "_md_list_cont", True)
+                    except Exception:
+                        pass
+            out.extend(inner)
+        return out, i
+
+    # ---- tables ------------------------------------------------------------
+    def _is_lazy_list_break(self, line: str) -> bool:
+        """列表项内未缩进行是否明显开启了一个外层新块（``$$`` 与普通续行不算）。"""
+        stripped = line.lstrip(" ")
+        if not stripped.strip():
+            return True
+        if re.match(r"^#{1,6}(?:[ \t]+|$)", stripped):
+            return True
+        if re.match(r"^(`{3,}|~{3,})", stripped):
+            return True
+        if stripped.startswith(">"):
+            return True
+        if self._is_hr(stripped):
+            return True
+        if re.fullmatch(r"<newpage\s*/?>", stripped, re.IGNORECASE):
+            return True
+        if self._indent_of(line) >= 4:
+            return True
+        return False
+
+    def _parse_table(self, lines: list[str], i: int) -> tuple[list[Paragraph], int]:
+        header_cells = [c.strip() for c in _split_table_cells(lines[i].strip())]
+        delim_cells = [c.strip() for c in _split_table_cells(lines[i + 1].strip())]
+        n = len(lines)
+        i += 2
+        body_rows: list[list[str]] = []
+        while i < n and lines[i].strip() and "|" in lines[i]:
+            if self._is_block_start(lines, i) and not lines[i].lstrip().startswith("|"):
+                # 允许无前导 | 的表格行；仅明显的其他块才中断
+                pass
+            body_rows.append([c.strip() for c in _split_table_cells(lines[i].strip())])
+            i += 1
+        ncols = max([len(header_cells), len(body_rows[0]) if body_rows else 0] + [len(r) for r in body_rows] + [len(delim_cells)])
+        if ncols == 0:
+            return [], i
+        aligns: list[str] = []
+        for cidx in range(ncols):
+            spec = delim_cells[cidx] if cidx < len(delim_cells) else "---"
+            if spec.startswith(":") and spec.endswith(":"):
+                aligns.append("center")
+            elif spec.endswith(":"):
+                aligns.append("right")
+            else:
+                aligns.append("left")
+        rows = [header_cells] + body_rows
+        # 先解析每个单元格的 inline spans，再按显示宽度补齐
+        parsed_rows: list[list[list[tuple[str, bool]]]] = []
+        cell_widths = [1] * ncols
+        for row in rows:
+            parsed_cells: list[list[tuple[str, bool]]] = []
+            for cidx in range(ncols):
+                raw_cell = row[cidx] if cidx < len(row) else ""
+                spans, _flags = self._parse_inline(raw_cell.strip())
+                plain = "".join(s for s, _ in spans)
+                cell_widths[cidx] = max(cell_widths[cidx], display_width(plain))
+                parsed_cells.append(spans)
+            parsed_rows.append(parsed_cells)
+
+        table_size = _font_size_scaled(self.font_size, TABLE_FONT_SCALE)
+        out: list[Paragraph] = []
+
+        def make_row(row_spans: list[list[tuple[str, bool]]]) -> Paragraph:
+            final_spans: list[tuple[str, bool]] = []
+            for cidx, spans in enumerate(row_spans):
+                if cidx:
+                    final_spans.append((" │ ", False))
+                width = cell_widths[cidx]
+                plain = "".join(s for s, _ in spans)
+                pad = max(0, width - display_width(plain))
+                align = aligns[cidx]
+                if align == "right":
+                    left, right = pad, 0
+                elif align == "center":
+                    left = pad // 2
+                    right = pad - left
+                else:
+                    left, right = 0, pad
+                if left:
+                    final_spans.append((" " * left, False))
+                final_spans.extend(spans)
+                if right:
+                    final_spans.append((" " * right, False))
+            return self._paragraph_from_spans(
+                final_spans, "left", 0.0, run_font_size=table_size
+            )
+
+        for ridx, row_spans in enumerate(parsed_rows):
+            out.append(make_row(row_spans))
+            if ridx == 0:
+                sep = "─┼─".join("─" * max(1, (w + 1) // 2) for w in cell_widths)
+                out.append(self._styled_paragraph(sep, "left", TABLE_FONT_SCALE, force_no_math=False))
+        return out, i
+
+    # ---- paragraph constructors -------------------------------------------
+    def _paragraph_from_spans(
+        self,
+        spans: list[tuple[str, bool]],
+        align: str,
+        indent: float,
+        *,
+        run_font_size: float | None = None,
+    ) -> Paragraph:
+        # 合并相邻同属性 span；去掉全空首尾 span。
+        merged: list[tuple[str, bool]] = []
+        for text, no_math in spans:
+            if not text:
+                continue
+            if merged and merged[-1][1] == no_math:
+                merged[-1] = (merged[-1][0] + text, no_math)
+            else:
+                merged.append((text, no_math))
+        full_text = "".join(s for s, _ in merged)
+        need_runs = run_font_size is not None or any(nm for _, nm in merged)
+        runs = None
+        if need_runs:
+            runs = [
+                TextRun(
+                    text=s,
+                    role_id=0,
+                    font_size=run_font_size if run_font_size is not None else None,
+                    no_math=nm,
+                )
+                for s, nm in merged
+                if s
+            ]
+        return Paragraph(text=full_text, align=align, first_line_indent=indent, runs=runs)
+
+    def _styled_paragraph(
+        self,
+        raw: str,
+        align: str,
+        scale: float,
+        *,
+        force_no_math: bool,
+    ) -> Paragraph:
+        size = _font_size_scaled(self.font_size, scale)
+        spans: list[tuple[str, bool]] = [(raw, force_no_math)]
+        return self._paragraph_from_spans(spans, align, 0.0, run_font_size=size)
+
+    # ---- prefixing ---------------------------------------------------------
+    def _apply_prefix(
+        self,
+        p: Paragraph,
+        prefix: str,
+        cont_prefix: str,
+        *,
+        prefer_cont: bool,
+    ) -> None:
+        """给段落/代码/表格/公式加引用或列表前缀，并把缩进归零。"""
+        if not prefix:
+            p.first_line_indent = 0.0
+            return
+        is_code = (
+            p.runs is not None
+            and len(p.runs) > 0
+            and all(r.no_math for r in p.runs)
+            and "\n" in p.text
+        )
+        if is_code:
+            lines = p.text.split("\n")
+            if prefer_cont:
+                new_lines = [prefix + ln for ln in lines]
+            else:
+                new_lines = [prefix + lines[0]] + [cont_prefix + ln for ln in lines[1:]]
+            new_text = "\n".join(new_lines)
+            p.text = new_text
+            p.runs = [
+                TextRun(
+                    text=new_text,
+                    role_id=0,
+                    font_size=p.runs[0].font_size if p.runs else None,
+                    no_math=True,
+                )
+            ]
+        else:
+            p.text = prefix + p.text
+            if p.runs:
+                first = p.runs[0]
+                first.text = prefix + first.text
+            # 纯文本段（runs=None）修改 text 即可；所有样式字段不变。
+        p.first_line_indent = 0.0
+        # 引用/列表内的居中公式与分隔线按 Rust 语义改为左对齐。
+        if p.align == "center":
+            p.align = "left"
+
+    # ---- inline parsing ----------------------------------------------------
+    def _parse_inline(self, raw: str) -> tuple[list[tuple[str, bool]], _InlineFlags]:
+        flags = _InlineFlags()
+        spans: list[list] = []  # [text, no_math]
+        state = {"has_body": False}
+
+        def add(text: str, no_math: bool = False) -> None:
+            if not text:
+                return
+            if spans and spans[-1][1] == no_math:
+                spans[-1][0] += text
+            else:
+                spans.append([text, no_math])
+            if text.strip():
+                state["has_body"] = True
+
+        def tail_char() -> str | None:
+            for text, _ in reversed(spans):
+                if text:
+                    return text[-1]
+            return None
+
+        def last_char() -> str | None:
+            for text, _ in reversed(spans):
+                if text:
+                    return text[-1]
+            return None
+
+        def parse_sequence(s: str, allow_html: bool = True) -> None:
+            i = 0
+            n = len(s)
+            while i < n:
+                ch = s[i]
+                # ---- 反斜杠：公式定界符 / 转义 / 硬换行 ----
+                if ch == "\\":
+                    if i + 1 < n and s[i + 1] in "([":
+                        close = ")" if s[i + 1] == "(" else "]"
+                        j = s.find("\\" + close, i + 2)
+                        if j != -1:
+                            inner = _unescape_markdown(s[i + 2 : j]).replace("\r", " ").replace("\n", " ")
+                            if inner.strip():
+                                out = "\\(" + inner + "\\)" if close == ")" else "\\[" + inner + "\\]"
+                                add(out)
+                                self.warn_math(_single_line_math(inner))
+                                i = j + 2
+                                continue
+                    if i + 1 < n and s[i + 1] == "\n":
+                        if state["has_body"]:
+                            add("\n")
+                        i += 2
+                        continue
+                    if i + 1 < n and s[i + 1] in r"!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~\\":
+                        # 转义的字面量 $ 同样包进 no_math（避免未来公式扫描误配）。
+                        add(s[i + 1], s[i + 1] == "$")
+                        i += 2
+                        continue
+                    add("\\")
+                    i += 1
+                    continue
+
+                # ---- 行内代码 ----
+                if ch == "`":
+                    run = 1
+                    while i + run < n and s[i + run] == "`":
+                        run += 1
+                    end = self._find_backtick_close(s, i + run, run)
+                    if end is not None:
+                        code = s[i + run : end].replace("\n", " ")
+                        if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+                            code = code[1:-1]
+                        if code:
+                            add(code, True)
+                        i = end + run
+                        continue
+                    add("`" * run)
+                    i += run
+                    continue
+
+                # ---- 图片 / 链接 ----
+                if ch == "!" and i + 1 < n and s[i + 1] == "[":
+                    parsed = self._parse_bracket_target(s, i + 2)
+                    if parsed is not None:
+                        alt_raw, after = parsed
+                        alt_spans, _ = self._parse_inline(alt_raw)
+                        alt_text = "".join(t for t, _ in alt_spans)
+                        add(_image_placeholder(alt_text))
+                        i = after
+                        continue
+                if ch == "[":
+                    # 脚注引用保留字面量
+                    if i + 1 < n and s[i + 1] == "^":
+                        fm = re.match(r"\[\^([^\]]+)\]", s[i:])
+                        if fm:
+                            add(fm.group(0))
+                            i += fm.end()
+                            continue
+                    parsed = self._parse_bracket_target(s, i + 1)
+                    if parsed is not None:
+                        label_raw, after = parsed
+                        parse_sequence(label_raw, allow_html=False)
+                        i = after
+                        continue
+
+                # ---- 行内公式 ----
+                if ch == "$":
+                    if i + 1 < n and s[i + 1] == "$":
+                        # 此处若仍见到 $$，说明未能组成独立块（例如跨段）；按字面保护。
+                        add("$$", True)
+                        i += 2
+                        continue
+                    # 找下一个未转义 $
+                    j = i + 1
+                    found = -1
+                    while j < n:
+                        if s[j] == "\\":
+                            j += 2
+                            continue
+                        if s[j] == "$":
+                            found = j
+                            break
+                        j += 1
+                    if found != -1:
+                        inner = s[i + 1 : found]
+                        if inner and not inner[0].isspace() and not inner[-1].isspace():
+                            src = _single_line_math(_unescape_markdown(inner))
+                            add("\\(" + src + "\\)")
+                            self.warn_math(src)
+                            i = found + 1
+                            continue
+                    # 字面量 $：包入 no_math，避免未来公式扫描误配
+                    add("$", True)
+                    i += 1
+                    continue
+
+                # ---- HTML ----
+                if ch == "<" and allow_html:
+                    if s.startswith("<!--", i):
+                        end = s.find("-->", i + 4)
+                        if end != -1:
+                            i = end + 3
+                            continue
+                    end = _find_tag_end(s, i + 1)
+                    if end is not None:
+                        tag = s[i + 1 : end].strip()
+                        low = tag.lower()
+                        closing = low.startswith("/")
+                        name = low.lstrip("/").strip()
+                        name = re.split(r"[\s/>]", name, maxsplit=1)[0] if name else ""
+                        if name == "br" and not closing:
+                            if state["has_body"]:
+                                add("\n")
+                        elif name == "img" and not closing:
+                            alt = _extract_attr(tag, "alt") or ""
+                            add(_image_placeholder(_html.unescape(alt)))
+                        elif name == "noindent" and not closing:
+                            flags.used_html = True
+                            if state["has_body"]:
+                                flags.noindent_after_body = True
+                            else:
+                                flags.noindent = True
+                        elif name == "newpage" and not closing:
+                            self.warn(NEWPAGE_WARNING)
+                        elif name == "p":
+                            flags.used_html = True
+                        # 其它 HTML 标签：剥离标签本身，保留标签内文本。
+                        i = end + 1
+                        continue
+
+                # ---- 强调 / 删除线：去掉标记保留文字 ----
+                if ch in "*_~":
+                    marker = ch * 2 if i + 1 < n and s[i + 1] == ch else ch
+                    if marker in ("**", "__", "~~", "*", "_"):
+                        # 单下划线不当作行内强调（避免误伤 snake_case）
+                        if len(marker) == 1 and marker == "_":
+                            add("_")
+                            i += 1
+                            continue
+                        j = s.find(marker, i + len(marker))
+                        if j != -1 and j > i + len(marker):
+                            inner = s[i + len(marker) : j]
+                            parse_sequence(inner, allow_html=allow_html)
+                            i = j + len(marker)
+                            continue
+                    add(marker)
+                    i += len(marker)
+                    continue
+
+                # ---- 软换行 / 硬换行 ----
+                if ch == "\n":
+                    prev = last_char()
+                    nxt = s[i + 1] if i + 1 < n else None
+                    # CommonMark 行尾两个以上空格 / 反斜杠 = 硬换行
+                    trailing_spaces = 0
+                    if spans:
+                        txt = spans[-1][0]
+                        trailing_spaces = len(txt) - len(txt.rstrip(" "))
+                    if trailing_spaces >= 2 or (prev == "\\"):
+                        if trailing_spaces >= 2:
+                            spans[-1][0] = spans[-1][0].rstrip(" ")
+                            if not spans[-1][0]:
+                                spans.pop()
+                        elif prev == "\\":
+                            spans[-1][0] = spans[-1][0][:-1]
+                            if not spans[-1][0]:
+                                spans.pop()
+                        if state["has_body"]:
+                            add("\n")
+                    else:
+                        prev = last_char()
+                        if (
+                            prev is not None
+                            and nxt is not None
+                            and not prev.isspace()
+                            and not nxt.isspace()
+                            and char_display_width(prev) < 2
+                            and char_display_width(nxt) < 2
+                        ):
+                            add(" ")
+                    i += 1
+                    continue
+
+                # ---- 普通文字（合并到下一个特殊字符前）----
+                specials = "\\`$<!*_~\n[]"
+                if "!" not in specials:
+                    specials += "!"
+                j = i + 1
+                while j < n and s[j] not in specials:
+                    j += 1
+                chunk = s[i:j]
+                # 解码 HTML 实体（不会回扫成新 Markdown，避免把 &lt; 变成标签）
+                if "&" in chunk:
+                    chunk = _html.unescape(chunk)
+                add(chunk)
+                i = j
+
+        parse_sequence(raw)
+        # 去掉首尾空白 span 两端的空白；尾部空白不参与排版。
+        while spans and not spans[0][0].strip():
+            spans.pop(0)
+        if spans:
+            spans[0][0] = spans[0][0].lstrip()
+            spans[-1][0] = spans[-1][0].rstrip()
+        out = [(t, nm) for t, nm in spans if t]
+        return out, flags
+
+    def _parse_bracket_target(self, s: str, start: int) -> tuple[str, int] | None:
+        """从 ``[`` 后（start）解析 label 与后续 ``(url)``；返回 (label, 结束后下标)。"""
+        depth = 1
+        i = start
+        while i < len(s):
+            if s[i] == "\\":
+                i += 2
+                continue
+            if s[i] == "[":
+                depth += 1
+            elif s[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0 or i + 1 >= len(s) or s[i + 1] != "(":
+            return None
+        label = s[start:i]
+        j = i + 2
+        pdepth = 1
+        while j < len(s):
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == "(":
+                pdepth += 1
+            elif s[j] == ")":
+                pdepth -= 1
+                if pdepth == 0:
+                    return label, j + 1
+            j += 1
+        return None
+
+
+def _split_table_cells(row: str) -> list[str]:
+    """按未转义、且不在行内代码里的 ``|`` 拆分表格行，去掉首尾可选竖线。"""
+    text = row.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(text)
+    code_run = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            run = j - i
+            if code_run == 0:
+                code_run = run
+            elif run == code_run:
+                code_run = 0
+            cur.append(text[i:j])
+            i = j
+            continue
+        if ch == "|" and code_run == 0:
+            cells.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    cells.append("".join(cur))
+    return cells
+
+
+def parse_markdown(source: str, font_size: float = 36.0) -> MarkdownImport:
+    """把 Markdown 文本转换为 Python 段落 IR。"""
+    try:
+        size = float(font_size)
+    except (TypeError, ValueError):
+        size = 36.0
+    if not (size == size and abs(size) != float("inf")) or size <= 0:
+        size = 36.0
+    return _MarkdownParser(max(size, 1.0)).parse(source)
+
+
+def load_markdown(path: str | Path, font_size: float = 36.0) -> MarkdownImport:
+    """读取 UTF-8（允许 BOM）Markdown 文件并转换。"""
+    p = Path(path)
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"读取 Markdown {str(p)!r} 失败：{exc}") from exc
+    try:
+        source = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Markdown 文件不是 UTF-8 编码：{str(p)!r}") from exc
+    return parse_markdown(source, font_size)
+
+
+# Rust 命名兼容别名
+load_paragraphs = load_markdown

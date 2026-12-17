@@ -210,3 +210,22 @@ def test_save_does_not_mutate_caller(portable_root: Path) -> None:
     path = portable_root / "presets" / "p.json"
     presets.save(path, params)
     assert params.font_path == str(portable_root / "fonts" / "a.ttf")
+
+
+def test_sample_grid_preset_is_loadable_and_valid() -> None:
+    """仓库内置的红作文格子对齐示例：grid 有效、新字段可载入、旧字段仍兼容。"""
+    from handwritesim.core.grid import GridLayout
+    from handwritesim.core.models import HandwritingParams
+
+    path = Path(__file__).resolve().parent.parent / "presets" / "楷书 红作文格子 对齐.json"
+    assert path.is_file()
+    params = presets.load_json(path)
+    assert isinstance(params.grid, GridLayout)
+    assert params.grid.is_valid()
+    assert (params.grid.cols, params.grid.rows) == (20, 20)
+    assert params.grid.cell_w > 170 and params.grid.row_step > 280
+    assert params.sdt_enabled is False and params.sdt_pack_path == ""
+    assert params.ink is None
+    assert params.font_path.endswith("汉呈吴红生钢笔楷书.ttf")
+    assert params.background_path.endswith("红作文 格子.webp")
+    assert isinstance(params, HandwritingParams)

@@ -1,0 +1,110 @@
+# Rust v0.6.3 同步验收记录（Python）
+
+> 日期：2026-12-17
+> Python 基线：`main` @ `6f7263d`（v0.5.1）
+> 同步分支：`feat/rust-063-sync`（从 `6f7263d` 切出）
+> Rust 参考：`D:\AllCode\rust\handwrite-sim` `master` @ `a6cefa7`（tag `v0.6.3`）
+> PR #4：head `b005607`，**保持 Open，未合并、未 cherry-pick**；分件结论见 [PR #4 triage](2026-12-17-pr4-triage.md)
+
+## 1. 验收摘要
+
+| 测试 | 结果 |
+| --- | --- |
+| M0 基线（`main@6f7263d`） | `289 passed, 1 skipped in 40.17s`（记录见 `docs/2026-12-17-baseline-pytest.txt`） |
+| Phase 1 后阶段性全量 | `417 passed, 1 skipped in 42.31s` |
+| 最终全量 | **`420 passed, 1 skipped in 44.54s`**（唯一 skip 为仓库原有跳过项） |
+| Windows 打包 | `build.ps1` 成功；`dist/HandWriteSim.exe` 59.6 MB + `dist/HandWriteSim-windows-x86_64.zip`；打包 GUI 以 `QT_QPA_PLATFORM=offscreen` 启动后运行 10 秒未退出（随后清理进程） |
+
+**默认行为回归**：不启用 `grid` / `sdt_enabled` / `ink` 时，旧预设与旧渲染路径保持原行为；关闭/无效果 ink 时与旧输出逐像素一致，并已用开关对照测试锁定。
+
+## 2. 本轮完成范围
+
+### Phase 1（P0）：格子对齐 + 背景格子识别
+
+- **模型与校验**：`core/grid.py::GridLayout` / `GridDetection`；`HandwritingParams.grid: GridLayout | None`（旧预设缺省 `None`）；校验有限/非负、格宽 >1、行步进或格高 >1、行列 0~500、浮点行列/布尔类型；预设 JSON `grid` 往返并拒绝未知/非法字段。旧 18 行文本预设不受影响。
+- **纯文本格子排版**：独立按行列落格路径，不用字宽/字距/行距/页边距；保留字号扰动、错字、后文重写与笔画扰动；收尾标点（`end_chars` ∪ 常见全角收尾标点）满行挤末格右半、一格最多一个；CRLF 不占格；满行后 `\n` 不额外跳行；后文重写正字占下一格并可跨页，不丢字；按 `cols/rows` 折行分页并把显式行列裁剪到画布可容纳范围。
+- **段落 / runs / 打印体**：段落每段另起一行；纯文本段落、多 Run 分层、打印体角色（保留独立颜色/字体/零扰动）与手势字颜色均按 `(role_id,color)` 逐层保留；框选区域不继承主文档 `grid`。
+- **检测**：`detect_grid(path|Image|ndarray)`：1100px 工作宽、亮度 <205 投影找线、漏线按序号补回、最小二乘等距拟合、格子行横带竖线贯穿判定、画布裁剪、置信度。真实红作文纸回归：
+
+  | 内置背景 | 检出 x0 | 格宽 | 格高 | 行步进 | 行列 | 置信度 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `红作文格子.webp` | 333.59 | 178.37 | 175.60 | 292.69 | 20×20 | 0.849 |
+  | `红作文 格子.webp` | 331.09 | 178.36 | 179.42 | 292.73 | 20×20 | 0.846 |
+
+  两者均在交接容差内（格宽/行步进 ±2、格高/x0 ±4、置信度 >0.5）；`作文 格子.webp`（横线 70~84px 不等距）与 `实线信纸.webp` 均返回 `None`。
+- **GUI**：在原有「笔迹仿真与版式」组新增「格子对齐」子组：启用开关、起点 X/Y、格宽/格高/行步进（`QDoubleSpinBox`，单位背景原图像素）、列/行（0 显示「自动」）、格内居中开关、「按背景识别格子」按钮与状态行（置信度低/失败提示手填）。字段未启用时禁用；手动改字段更新状态；**换背景自动取消启用并作废旧格子**；载入无 grid 的旧预设清除旧格子；`_scaled_run` / `_downsample_preview` 对 grid 等比缩放并保留浮点；`_collect_paragraphs` / `_set_paragraphs` 保留小数 run 字号与 `no_math`。
+- **CLI**：`handwrite-cli detect-grid --background <纸张> [--json]`；失败退出码 1 并提示手填、缺背景文件退出码 2；JSON 字段可直接写入 `GridLayout`/预设。
+- **示例与测试**：`presets/楷书 红作文格子 对齐.json`；新增 `test_grid.py`（37 项）、`test_grid_detect.py`（9 项）、`test_grid_gui.py`（9 项）与 CLI 检测测试。
+- **依赖**：无新增第三方依赖；检测使用已安装的 Pillow + NumPy，**未引入 OpenCV**。
+
+### Phase 2（P1）：Markdown 导入
+
+- 新增 `core/markdown_io.py`（标准库实现，不新增依赖）：`MarkdownImport(paragraphs, warnings)`、`parse_markdown`、`load_markdown`（UTF-8/BOM；读取/编码失败给中文异常）。
+- 支持：ATX 标题（1.6/1.4/1.25/1.12 字号）、正文 2em 缩进、引用、有序/无序/嵌套/任务列表与续行、围栏/缩进代码块（×0.85、`no_math`）、行内代码、表格（×0.9、显示宽度对齐、行内代码空格保留）、图片占位、链接文字、分隔线、基础 HTML（`<br>`/`<p>`/`<noindent>`/`<img>`/`<newpage>` 忽略并 warning）；围栏代码/行内代码/HTML 属性/转义 `\$` 中的 `$` 不误判为公式。
+- **公式边界**：`$…$`、`$$…$$`、`\(…\)`、`\[…\]` 保留源码输出（`\(…\)` / `\[…\]` 形式）并加入去重 warning（“尚未支持公式渲染，已保留公式源码：…”）；`$$…$$` 独立成居中段（在列表/引用中按前缀规则左对齐），不进行公式排版。代码类和字面量 `$` 标记 `TextRun.no_math=True`，为后续接公式扫描直接生效。
+- **引擎/GUI/CLI 接入**：Run 的 `font_size` 覆盖对打印体与手写体均生效（标题/代码块在普通流式与格子排版中真实放大/缩小）；GUI「导入素材」组新增 `btn_import_markdown`，显式选择 `.md`；已有正文时先确认，取消不改内容；导入替换正文、保留已有文字区域；显示 warnings。CLI 新增 `--markdown`（与 `--docx`/位置文本互斥优先级：docx > markdown > text），公式/HTML 提示写 stderr，文件缺失返回 2。
+- **差异**：使用标准库解析 Markdown 子集而非 `pulldown-cmark`，覆盖交接所列语法与 Rust 测试场景，极边缘 CommonMark 规则不保证逐条等价。
+
+### Phase 3（P1，实验默认关闭）：SDT 轨迹渲染
+
+- 新增 `core/sdt.py`：`SdtStore` 支持自定义轨迹目录/zip（`<码点>.npy`，zip 允许 `coords/` 前缀；目录支持 `coords/` 子目录）；float32 `(N,4..)`，累计 dx/dy，按 stroke_end/可选 char_end 切笔画；单字形 ≤8 MiB、包条目 ≤20000、解压总量 ≤256 MiB；坏包/坏轨迹可读拒绝/回退；字形缓存 4096；稳定 `glyph_seed`、`fit_strokes`、等距重采样、平滑坐标扰动、笔宽抖动、起收笔渐细、轻旋转与胶囊栅格化；`open_for_params` 支持按参数打开。
+- 引擎接线：`sdt_enabled` 开启后对**手写 CJK 统一表意文字**且 `store.contains` 的字符，在既有字形墨迹框内用轨迹绘制替代 `draw.text`；未覆盖字符、ASCII/英文数字、打印体角色/区域与公式均回退字体轮廓；字宽/行高/分页不受影响；同 seed 确定。覆盖纯文本、段落、混合 runs、格子、框选区域与 ink 组合路径；`handright` 后端明确拒绝 SDT。
+- **许可审计与交付范围**：上游轨迹包 `D:\AllCode\rust\handwrite-sim\assets\sdt_trajectories.zip` 包含 6763 个 npy，但仓库 LICENSE/README/docs 只说明**应用代码 MIT**，未给出轨迹数据来源或再分发许可（zip 也无元数据/版权说明）。按交接文档 §6 的硬要求，**不复制、不内置、不在运行时读取该 zip**；Python 版本轮只支持自定义轨迹包，`sdt_pack_path=""` 且启用时 `HandwritingParams.validate` 会明确报错：“未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path”。因此“内置轨迹包”子项**阻塞于上游数据许可确认**，需负责人取得/补全授权后再单独纳入资产；本实现可复用同一 `SdtStore`，接入内置包时只需新增资产与空路径回退策略。
+- **GUI**：新增「SDT 轨迹渲染（实验）」子组：默认关闭的 `checkBox_sdt`、自定义包路径输入 `lineEdit_sdt_pack` 与 `pushButton_sdt_pack` 文件选择（zip；目录可直接粘贴路径），提示明确不内置轨迹包。预设 `sdt_enabled` / `sdt_pack_path` 往返（路径支持资产目录内便携相对化）。
+- **测试**：`test_sdt.py`（11 项，解析/目录/zip/坏包/超限/确定性/空路径）、`test_sdt_engine.py`（7 项，替换/回退/ASCII 忽略/打印体角色与区域/分页确定/与 ink 组合/损坏包抛错）。
+
+### Phase 4（P1，实验默认关闭）：墨迹级后处理
+
+- 模型：`InkParams(enabled=False, elasticity=1.0, density_jitter=0.30, dry_brush_probability=0.60, dry_brush_min_opacity=0.55)`；`HandwritingParams.ink: InkParams | None = None`；校验布尔与 0~1 范围；旧预设缺省 `None`；GUI 新增默认关闭的「墨迹后处理（实验）」子组（四项 0~1 输入）并往返预设。
+- alpha 契约：`core/ink.py` 提供 `blend_alpha(alpha, fill, canvas, ox, oy)`（uint8 0..255、四舍五入整数混合、越界/负偏移裁剪、a==255 旧直写等价）、`apply_and_blend`、`postprocess_alpha`、`ink_bbox`、`ink_bands`、`effect_seed`（blake2b 稳定 64 位，跨进程确定）。
+- 算法：弹性形变采用平滑随机场 + 前向双线性 splat；按连续非空行切墨迹带，逐带独立随机相位/增益做水平正弦浓淡；飞白按行概率触发（0 必不触发、1 必触发），四方向线性渐浓 × 低分辨率纹理 n³，`dry_brush_min_opacity` 生效；空层/关闭直通。
+- 引擎接线：仅 `ink.is_active()` 时进入；对笔画扰动后的 bool 掩码生成初始 0/255 alpha 层再处理（`blend_alpha` 与整个后处理契约已支持任意 0..255 覆盖率输入）；纯文本/段落/混合 runs/格子/框选区域均接入；**打印体角色层与打印体区域保持旧直写、完全不参与后处理**；每个主层/区域按 `effect_seed(seed, tag, page_index, part)` 独立确定；不改变页数/画布尺寸。关闭/无效果时仍走原 `_perturb_mask*` 二值直写路径，**逐像素不变**。
+- **限制说明**：现有字形栅格仍主要二值，初始 alpha 为 0/255；经过 ink 的形变/浓淡/飞白后才产生中间透明度。本轮未移植 PR #4 的 `pdf_overlay`，未引入 OpenCV；`handright` 后端明确拒绝 ink。初始栅格抗锯齿覆盖率与 PDF 叠加导出留待后续独立设计。
+- **测试**：`test_ink.py`（11 项核心算法/公式/bands/确定性/边界）、`test_ink_engine.py`（8 项关闭逐像素、启用确定性与半透明、分页不变、打印体角色/区域隔离、多行差异、格子组合）。
+
+### Phase 5（P1）：多页预览底图复用
+
+- FastEngine 新增有界 LRU（上限 8 项），键为 `(路径, 目标尺寸或 None, mtime_ns, file_size)`：`_first_background` 与 `_page_background` 共用原尺寸解码缓存；同路径同尺寸跨页直接复用；尺寸不同的文档页回退原 LANCZOS 缩放并缓存结果；文件被覆盖/触摸 mtime 后缓存自动失效；`clear_background_cache()`、`background_cache_stats()` 可观测/释放。
+- 测试（`test_background_cache.py`，6 项）：单背景 ≥10 页只解码 1 次、0 次缩放、命中 ≥ 页数，与关闭缓存的旧路径逐页逐像素一致；`background_pages` 同路径复用；三种不同尺寸背景加载 3 次/缩放 2 次且逐页像素一致；文件替换后重新解码；LRU 条目 ≤8；清空后同 seed 输出一致。
+- **基准记录**（本机 Windows、Python 3.14.6，单次运行，仅作量级参考）：1240×1754 白底、32px 微软雅黑、正文 7200 字、开启轻微笔画扰动，共 10 页：
+  - 缓存启用：`1.045 s`，`tracemalloc` 峰值 `43.1 MiB`，`file_loads=1`、`cache_hits=10`、`resizes=0`
+  - 关闭缓存（旧路径）：`1.352 s`，峰值 `49.2 MiB`
+  - 约 23% 墙钟时间下降；测试对像素一致性要求严格，不依赖耗时阈值。
+
+## 3. 与 Rust / 交接文档的有意差异与未决项
+
+1. **SDT 内置包未交付**：上游轨迹数据许可未确认，按 §6 只做自定义导入；启用但路径为空明确报错，不静默回退。负责人若确认许可并补全声明/授权，可在后续小变更中打包内置包。
+2. **公式只保留源码 + warning**：未同步 Rust v0.6.0–v0.6.2 的公式/符号图形/预览缩放引导/MCP/CLI 全套；公式在普通段落/格子中按字符占位，代码/字面量 `$` 带 `no_math` 保护。`no_math` 已贯通解析器和 GUI 编辑器，但 Python 尚无公式扫描器消费它。
+3. **Markdown 解析器**：标准库子集实现，语法覆盖按交接范围与 Rust 用例移植；不等同于 `pulldown-cmark` 的全部边缘规则。
+4. **alpha 初始覆盖率**：新增层契约与混合支持 0..255，但字形绘制仍以二值掩码起步，未做 glyph 抗锯齿覆盖率生成；ink 效果本身产生中间覆盖率。
+5. **PR #4 未合入任何代码**：未引入 `fixed_advance`、OpenCV、背景二级窗口、PDF overlay、证书/主题重构；详见表决文档 `docs/2026-12-17-pr4-triage.md`。
+6. **handright 可选后端**：仅 fast 后端支持 grid/SDT/ink；handright 对启用这些特性的参数抛出明确 `ValidationError`，不静默产生错误排版。
+
+## 4. 复现命令
+
+```powershell
+# 全部测试
+.\.venv\Scripts\python.exe -m pytest -q
+
+# 关键新增分组
+.\.venv\Scripts\python.exe -m pytest -q tests/test_grid.py tests/test_grid_detect.py tests/test_grid_gui.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_markdown_io.py tests/test_markdown_engine.py tests/test_markdown_gui.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_sdt.py tests/test_sdt_engine.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_ink.py tests/test_ink_engine.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_background_cache.py
+
+# 识别真实稿纸 / 导入 Markdown
+.\.venv\Scripts\python.exe -m handwritesim.cli detect-grid --background "backgrounds\红作文 格子.webp" --json
+.\.venv\Scripts\python.exe -m handwritesim.cli --markdown 笔记.md --font C:\Windows\Fonts\msyh.ttc --out output\markdown
+
+# 打包
+.\build.ps1
+```
+
+## 5. 交付文件清单（主要）
+
+- 核心新增：`src/handwritesim/core/{grid,markdown_io,sdt,ink}.py`
+- 核心修改：`models.py`（GridLayout/InkParams/sdt/no_math/run 字号）、`presets.py`（grid/sdt/ink 与便携路径）、`engine_fast.py`（格子排版/检测后处理接线/SDT/alpha ink/底图缓存）、`engine_handright.py`（不支持特性明确拒绝）、`cli.py`（`detect-grid`、`--markdown`）
+- GUI：`gui/ui.py`（格子/SDT/墨迹子组、Markdown 导入按钮）、`gui/main_window.py`（模型映射、检测与换背景失效、Markdown 导入、预设回填、降采样缩放、no_math/小数 run 字号往返）
+- 测试：`tests/test_grid*.py`、`tests/test_markdown_*.py`、`tests/test_sdt*.py`、`tests/test_ink*.py`、`tests/test_background_cache.py`，以及 `test_cli.py` / `test_presets.py` 增补
+- 文档：本验收记录、`docs/2026-12-17-pr4-triage.md`、README、CHANGELOG `[Unreleased]`、`presets/楷书 红作文格子 对齐.json`

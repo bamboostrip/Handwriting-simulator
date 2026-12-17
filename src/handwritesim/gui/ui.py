@@ -1296,6 +1296,13 @@ class Ui_Form(object):
         body_import.addWidget(
             _hint_label(panel, "导入为待处理文本，保留文档中的高亮 / 角色标记")
         )
+        self.btn_import_markdown = QtWidgets.QPushButton(panel)
+        self.btn_import_markdown.setObjectName("btn_import_markdown")
+        self.btn_import_markdown.setText("导入 Markdown 正文文本 (.md)")
+        body_import.addWidget(self.btn_import_markdown)
+        body_import.addWidget(
+            _hint_label(panel, "显式选择 Markdown 文件导入；公式本轮保留源码并提示，不自动探测")
+        )
 
         # (2) 文档底图 / (3) 背景图片 / (4) 字体：标签 + 路径框 + 选择按钮 + 一句说明
         grid_file = QtWidgets.QGridLayout()
@@ -1404,6 +1411,157 @@ class Ui_Form(object):
         gl.addWidget(self.spinBox_3, 3, 3)
         gl.setColumnStretch(1, 1)
         body_sim.addWidget(self.group_layout)
+
+        # 格子对齐（背景原图像素坐标；仅主正文生效，覆盖普通流式排版）
+        self.group_grid = QtWidgets.QGroupBox(panel)
+        self.group_grid.setObjectName("group_grid")
+        gg = QtWidgets.QGridLayout(self.group_grid)
+        gg.setSpacing(6)
+        self.checkBox_grid = QtWidgets.QCheckBox(self.group_grid)
+        self.checkBox_grid.setObjectName("checkBox_grid")
+        self.checkBox_grid.setChecked(False)
+        gg.addWidget(self.checkBox_grid, 0, 0, 1, 4)
+
+        def _grid_spin(name: str, label: str, tooltip: str, row: int, col: int) -> None:
+            lbl = QtWidgets.QLabel(label, self.group_grid)
+            spin = NoWheelDoubleSpinBox(self.group_grid)
+            spin.setObjectName(name)
+            spin.setDecimals(3)
+            spin.setRange(0.0, 100000.0)
+            spin.setSingleStep(1.0)
+            spin.setToolTip(tooltip)
+            lbl.setToolTip(tooltip)
+            setattr(self, name, spin)
+            gg.addWidget(lbl, row, col)
+            gg.addWidget(spin, row, col + 1)
+
+        _grid_spin("doubleSpinBox_grid_x0", "起点 X", "第 1 格左边界（背景原图像素，可为小数）", 1, 0)
+        _grid_spin("doubleSpinBox_grid_y0", "起点 Y", "第 1 行格子顶边（背景原图像素，可为小数）", 1, 2)
+        _grid_spin("doubleSpinBox_grid_cell_w", "格宽", "格宽 = 横向步进（相邻两字原点距离，背景原图像素）", 2, 0)
+        _grid_spin("doubleSpinBox_grid_cell_h", "格高", "格子高，用于字形垂直居中；0 表示与行步进相同（背景原图像素）", 2, 2)
+        _grid_spin("doubleSpinBox_grid_row_step", "行步进", "相邻两行格子顶边距离，含行间空隙（背景原图像素）", 3, 0)
+
+        gg.addWidget(QtWidgets.QLabel("列数", self.group_grid), 4, 0)
+        self.spinBox_grid_cols = NoWheelSpinBox(self.group_grid)
+        self.spinBox_grid_cols.setObjectName("spinBox_grid_cols")
+        self.spinBox_grid_cols.setRange(0, 500)
+        self.spinBox_grid_cols.setSpecialValueText("自动")
+        self.spinBox_grid_cols.setToolTip("每行格数；0 = 自动按画布宽度推算，上限 500")
+        gg.addWidget(self.spinBox_grid_cols, 4, 1)
+        gg.addWidget(QtWidgets.QLabel("行数", self.group_grid), 4, 2)
+        self.spinBox_grid_rows = NoWheelSpinBox(self.group_grid)
+        self.spinBox_grid_rows.setObjectName("spinBox_grid_rows")
+        self.spinBox_grid_rows.setRange(0, 500)
+        self.spinBox_grid_rows.setSpecialValueText("自动")
+        self.spinBox_grid_rows.setToolTip("每页可用行数；0 = 自动按画布高度推算，上限 500")
+        gg.addWidget(self.spinBox_grid_rows, 4, 3)
+
+        row_grid_actions = QtWidgets.QHBoxLayout()
+        self.checkBox_grid_center = QtWidgets.QCheckBox("格内居中", self.group_grid)
+        self.checkBox_grid_center.setObjectName("checkBox_grid_center")
+        self.checkBox_grid_center.setChecked(True)
+        self.checkBox_grid_center.setToolTip("开：字形按实际尺寸在格内横纵居中；关：贴格子左边界落笔")
+        row_grid_actions.addWidget(self.checkBox_grid_center)
+        row_grid_actions.addStretch(1)
+        self.btn_detect_grid = QtWidgets.QPushButton("按背景识别格子", self.group_grid)
+        self.btn_detect_grid.setObjectName("btn_detect_grid")
+        self.btn_detect_grid.setToolTip("根据当前背景图片自动识别等距稿纸格子；失败时请手填参数")
+        row_grid_actions.addWidget(self.btn_detect_grid)
+        gg.addLayout(row_grid_actions, 5, 0, 1, 4)
+        self.label_grid_info = QtWidgets.QLabel(self.group_grid)
+        self.label_grid_info.setObjectName("label_grid_info")
+        self.label_grid_info.setWordWrap(True)
+        self.label_grid_info.setProperty("hint", True)
+        self.label_grid_info.setText("未启用格子对齐")
+        gg.addWidget(self.label_grid_info, 6, 0, 1, 4)
+        gg.addWidget(
+            _hint_label(
+                self.group_grid,
+                "坐标、格宽、格高、行步进均为背景原图像素（预览降采样时自动等比缩放）。"
+                "启用后按行列落格，字距/行距扰动与页边距在此模式下不参与；框选区域不继承格子。",
+            ),
+            7,
+            0,
+            1,
+            4,
+        )
+        gg.setColumnStretch(1, 1)
+        gg.setColumnStretch(3, 1)
+        body_sim.addWidget(self.group_grid)
+
+        # SDT 轨迹渲染（实验，默认关闭；Python 版不内置许可未确认的上游轨迹包）
+        self.group_sdt = QtWidgets.QGroupBox(panel)
+        self.group_sdt.setObjectName("group_sdt")
+        gs = QtWidgets.QGridLayout(self.group_sdt)
+        gs.setSpacing(6)
+        self.checkBox_sdt = QtWidgets.QCheckBox("启用 SDT 轨迹渲染（实验）", self.group_sdt)
+        self.checkBox_sdt.setObjectName("checkBox_sdt")
+        self.checkBox_sdt.setChecked(False)
+        self.checkBox_sdt.setToolTip("仅替换手写汉字的字形绘制；未覆盖字符、英文数字、打印体回退字体轮廓")
+        gs.addWidget(self.checkBox_sdt, 0, 0, 1, 3)
+        self.lineEdit_sdt_pack = QtWidgets.QLineEdit(self.group_sdt)
+        self.lineEdit_sdt_pack.setObjectName("lineEdit_sdt_pack")
+        self.lineEdit_sdt_pack.setPlaceholderText("自定义轨迹包（zip 或目录，必填）")
+        self.lineEdit_sdt_pack.setToolTip(
+            "zip 内为 <码点>.npy（如 4e00.npy），或目录内同样布局。"
+            "上游轨迹数据许可未确认，Python 版不内置轨迹包，请选择许可明确的自定义包。"
+        )
+        gs.addWidget(self.lineEdit_sdt_pack, 1, 0, 1, 2)
+        self.pushButton_sdt_pack = QtWidgets.QPushButton("选择…", self.group_sdt)
+        self.pushButton_sdt_pack.setObjectName("pushButton_sdt_pack")
+        gs.addWidget(self.pushButton_sdt_pack, 1, 2)
+        gs.addWidget(
+            _hint_label(
+                self.group_sdt,
+                "实验且默认关闭。未内置轨迹包；请选择许可明确的自定义包（zip 或目录），"
+                "空路径启用会明确报错而不是静默错排。",
+            ),
+            2,
+            0,
+            1,
+            3,
+        )
+        gs.setColumnStretch(0, 1)
+        body_sim.addWidget(self.group_sdt)
+
+        # 墨迹级后处理（实验，默认关闭；范围 0~1）
+        self.group_ink = QtWidgets.QGroupBox(panel)
+        self.group_ink.setObjectName("group_ink")
+        gi = QtWidgets.QGridLayout(self.group_ink)
+        gi.setSpacing(6)
+        self.checkBox_ink = QtWidgets.QCheckBox("启用墨迹级后处理（实验）", self.group_ink)
+        self.checkBox_ink.setObjectName("checkBox_ink")
+        self.checkBox_ink.setChecked(False)
+        self.checkBox_ink.setToolTip("弹性形变、逐行浓淡、干笔飞白；打印体不参与，固定 seed 可复现")
+        gi.addWidget(self.checkBox_ink, 0, 0, 1, 3)
+
+        def _ink_spin(name: str, label: str, value: float, tooltip: str, row: int) -> None:
+            lbl = QtWidgets.QLabel(label, self.group_ink)
+            spin = NoWheelDoubleSpinBox(self.group_ink)
+            spin.setObjectName(name)
+            spin.setDecimals(2)
+            spin.setRange(0.0, 1.0)
+            spin.setSingleStep(0.05)
+            spin.setValue(value)
+            spin.setToolTip(tooltip)
+            lbl.setToolTip(tooltip)
+            setattr(self, name, spin)
+            gi.addWidget(lbl, row, 0, 1, 2)
+            gi.addWidget(spin, row, 2)
+
+        _ink_spin("doubleSpinBox_ink_elasticity", "弹性形变", 1.0, "0~1；1.0 对应约 0.003em 的平滑位移", 1)
+        _ink_spin("doubleSpinBox_ink_density", "墨色浓淡", 0.30, "0~1；按连续墨迹行施加缓慢浓淡变化", 2)
+        _ink_spin("doubleSpinBox_ink_dry_probability", "飞白概率", 0.60, "0~1；按行触发干笔飞白的概率", 3)
+        _ink_spin("doubleSpinBox_ink_dry_opacity", "飞白最低不透明度", 0.55, "0~1；飞白处最低 alpha 覆盖率", 4)
+        gi.addWidget(
+            _hint_label(self.group_ink, "实验且默认关闭。关闭时走旧渲染路径逐像素不变；打印体区域不参与后处理。"),
+            5,
+            0,
+            1,
+            3,
+        )
+        gi.setColumnStretch(1, 1)
+        body_sim.addWidget(self.group_ink)
 
         # 笔画扰动
         self.group_perturb = QtWidgets.QGroupBox(panel)
@@ -1666,3 +1824,7 @@ class Ui_Form(object):
         self.btn_mark_role2.setToolTip(_translate("Form", "设为手写角色2（绿底）"))
         self.btn_mark_clear.setText(_translate("Form", "清除标记"))
         self.btn_mark_clear.setToolTip(_translate("Form", "清除选中文字的角色标记，回到默认手写"))
+        self.group_grid.setTitle("格子对齐")
+        self.checkBox_grid.setText("启用格子对齐（按稿纸格子一行一列落笔）")
+        self.group_sdt.setTitle("SDT 轨迹渲染（实验）")
+        self.group_ink.setTitle("墨迹后处理（实验）")

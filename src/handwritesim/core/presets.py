@@ -86,6 +86,7 @@ def load(path: str | Path) -> HandwritingParams:
         params = load_legacy(path)
     params.font_path = from_portable_path(params.font_path)
     params.background_path = from_portable_path(params.background_path)
+    params.sdt_pack_path = from_portable_path(params.sdt_pack_path)
     if params.roles:
         for role in params.roles:
             role.font_path = from_portable_path(role.font_path)
@@ -102,6 +103,7 @@ def save(path: str | Path, params: HandwritingParams) -> None:
     portable = copy.copy(params)
     portable.font_path = to_portable_path(portable.font_path)
     portable.background_path = to_portable_path(portable.background_path)
+    portable.sdt_pack_path = to_portable_path(portable.sdt_pack_path)
     if portable.roles is not None:
         # 角色字体也做便携化，深拷贝角色列表
         portable.roles = [copy.copy(r) for r in portable.roles]

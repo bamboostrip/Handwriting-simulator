@@ -1,0 +1,317 @@
+"""Markdown 导入（对齐 Rust v0.6.3 markdown_io 的测试用例）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from handwritesim.core.markdown_io import MarkdownImport, load_markdown, parse_markdown
+from handwritesim.core.models import Paragraph, TextRun
+
+
+def texts(mi: MarkdownImport) -> list[str]:
+    return [p.text for p in mi.paragraphs]
+
+
+def runs(p: Paragraph) -> list[TextRun]:
+    return list(p.runs or [])
+
+
+def test_headings_paragraphs_quotes_and_lists() -> None:
+    md = """# 标题一
+
+## 标题二
+
+正文第一段。
+续行接在后面。
+
+> 引用一段
+> 引用第二行
+
+- 第一项
+- 第二项
+  - 嵌套项
+
+3. 第三
+4. 第四
+"""
+    mi = parse_markdown(md, 40.0)
+    assert mi.warnings == []
+    t = texts(mi)
+    assert t[0] == "标题一"
+    assert runs(mi.paragraphs[0])[0].font_size == pytest.approx(64.0)
+    assert runs(mi.paragraphs[1])[0].font_size == pytest.approx(56.0)
+    assert t[2] == "正文第一段。续行接在后面。"
+    assert mi.paragraphs[2].first_line_indent == 80.0
+    assert t[3] == "＞ 引用一段引用第二行"
+    assert mi.paragraphs[3].first_line_indent == 0.0
+    assert t[4] == "· 第一项"
+    assert t[5] == "· 第二项"
+    assert t[6] == "　· 嵌套项"
+    assert t[7] == "3. 第三"
+    assert t[8] == "4. 第四"
+    assert mi.paragraphs[4].first_line_indent == 0.0
+
+
+def test_code_blocks_and_inline_code_keep_literal_text() -> None:
+    md = '行内 `a*b*c` 代码。\n\n```rust\nfn main() {\n    println!("hi");\n}\n```\n'
+    mi = parse_markdown(md, 36.0)
+    t = texts(mi)
+    assert t[0] == "行内 a*b*c 代码。"
+    assert t[1] == 'fn main() {\n    println!("hi");\n}'
+    assert runs(mi.paragraphs[1])[0].font_size is not None
+    assert runs(mi.paragraphs[1])[0].font_size < 36.0
+    assert all(r.no_math for r in runs(mi.paragraphs[1]))
+    assert any(r.no_math and r.text == "a*b*c" for r in runs(mi.paragraphs[0]))
+    assert mi.paragraphs[1].first_line_indent == 0.0
+
+
+def test_formulas_are_preserved_with_warning_and_code_isolated() -> None:
+    md = "质能方程 $E=mc^2$，以及 \\(a+b\\)。\n\n$$\n\\frac{a}{b}\n$$\n"
+    mi = parse_markdown(md, 36.0)
+    t = texts(mi)
+    assert "\\(E=mc^2\\)" in t[0]
+    assert "\\(a+b\\)" in t[0]
+    assert t[1] == "\\[\\frac{a}{b}\\]"
+    assert mi.paragraphs[1].align == "center"
+    assert mi.paragraphs[1].first_line_indent == 0.0
+    assert mi.warnings and all("公式" in w for w in mi.warnings)
+    # 代码块 / 行内代码中的公式语法不触发 warning
+    code_md = "行内 `$\\frac{$` 不应触发公式诊断。\n\n```latex\n\\[\na+b\n\\]\ninline $x$\n```\n"
+    cm = parse_markdown(code_md, 30.0)
+    assert cm.warnings == []
+    assert texts(cm)[1] == "\\[\na+b\n\\]\ninline $x$"
+    assert runs(cm.paragraphs[0])[1].no_math
+
+
+def test_literal_dollars_and_code_are_never_scanned_as_math() -> None:
+    md = """价格 \\$5 和 \\$6。
+
+行内 `$z$` 与 `\\(w\\)` 代码。
+
+```latex
+\\[
+a+b
+\\]
+inline $x$
+```
+"""
+    mi = parse_markdown(md, 30.0)
+    t = texts(mi)
+    assert t[0] == "价格 $5 和 $6。"
+    assert t[1] == "行内 $z$ 与 \\(w\\) 代码。"
+    assert t[2] == "\\[\na+b\n\\]\ninline $x$"
+    assert mi.warnings == []
+    for p in mi.paragraphs:
+        for r in runs(p):
+            if not r.no_math and "\\(" in r.text:
+                pytest.fail(f"非 no-math run 含公式：{r!r}")
+    assert any(r.no_math and r.text == "$z$" for r in runs(mi.paragraphs[1]))
+    assert all(r.no_math for r in runs(mi.paragraphs[2]))
+    # 普通文本中的字面量 $ 也保护为 no-math 片段
+    assert any(r.no_math and "$" in r.text for r in runs(mi.paragraphs[0]))
+
+
+def test_formula_output_and_inline_display_split() -> None:
+    mi = parse_markdown("$x$2 与 $$a$$ 结束", 30.0)
+    t = texts(mi)
+    assert t[0].startswith("\\(x\\)2"), t
+    assert "\\[a\\]" in t
+    assert any("结束" in s for s in t)
+    assert mi.warnings
+
+
+def test_multiline_escaped_display_math_is_collapsed_to_one_line() -> None:
+    md = "\\[\na+b \\\\\nc+d\n\\]\n"
+    mi = parse_markdown(md, 30.0)
+    assert texts(mi) == ["\\[ a+b \\ c+d \\]"]
+    assert mi.warnings
+
+
+def test_tables_keep_columns_alignment_and_inline_math() -> None:
+    md = """| 次数 | 摆长 $l$ | 周期 |
+| ---: | :---: | :--- |
+| 1 | 0.500 | 1.421 |
+| 12 | 0.55 | 1.49 |
+"""
+    mi = parse_markdown(md, 30.0)
+    t = texts(mi)
+    assert len(t) == 4, t
+    assert "次数" in t[0] and "摆长 \\(l\\)" in t[0] and "周期" in t[0]
+    assert "┼" in t[1]
+    assert t[2].lstrip().startswith("1") and "0.500" in t[2]
+    assert t[3].lstrip().startswith("12") and "0.55" in t[3]
+    assert mi.paragraphs[0].first_line_indent == 0.0
+    col = lambda line, idx: line.split(" │ ")[idx]
+    assert len(col(t[2], 0)) == len(col(t[3], 0))
+    assert col(t[2], 0).startswith("   1")
+    assert runs(mi.paragraphs[0])[0].font_size == pytest.approx(27.0)
+    assert mi.warnings
+
+
+def test_tables_keep_inline_code_spaces_and_escaped_delimiters() -> None:
+    md = """| 表达式 | 说明 |
+| --- | --- |
+| `a  b` | \\(x^2+y^2\\) |
+"""
+    mi = parse_markdown(md, 30.0)
+    t = texts(mi)
+    assert len(t) == 3, t
+    assert "a  b" in t[2]
+    assert "\\(x^2+y^2\\)" in t[2]
+    assert any(r.no_math and "a  b" in r.text for r in runs(mi.paragraphs[2]))
+    assert any((not r.no_math) and "\\(x^2+y^2\\)" in r.text for r in runs(mi.paragraphs[2]))
+    assert mi.warnings
+
+
+def test_images_links_and_basic_html() -> None:
+    md = """![装置图](fig/a.png) 与 [链接文字](https://example.com)。
+
+<br>第二行<br/>
+
+<noindent>这一段不缩进。<br>仍然不缩进。
+
+<p>这是新的一段。</p>
+
+<newpage>
+
+<img src="alt=x.png" alt="照片">
+"""
+    mi = parse_markdown(md, 36.0)
+    t = texts(mi)
+    assert t[0] == "［图片：装置图］ 与 链接文字。"
+    assert t[1] == "第二行"
+    assert t[2] == "这一段不缩进。\n仍然不缩进。"
+    assert mi.paragraphs[2].first_line_indent == 0.0
+    assert t[3] == "这是新的一段。"
+    assert t[4] == "［图片：照片］"
+    assert mi.warnings == ["已忽略 <newpage>：当前版本不支持强制分页"]
+    md2 = "<noindent>第一段\n\n第二段\n"
+    mi2 = parse_markdown(md2, 36.0)
+    assert mi2.paragraphs[0].first_line_indent == 0.0
+    assert mi2.paragraphs[1].first_line_indent == 72.0
+
+
+def test_task_lists_footnote_style_empty_bom_and_crlf() -> None:
+    mi = parse_markdown("- [ ] 未完成\n- [x] 已完成\n", 30.0)
+    assert texts(mi) == ["[ ] 未完成", "[x] 已完成"]
+    empty = parse_markdown("  \n\n", 30.0)
+    assert empty.paragraphs == []
+    mi = parse_markdown("\ufeff# 题目\r\n\r\n正文\r\n", 30.0)
+    assert texts(mi) == ["题目", "正文"]
+
+
+def test_latin_soft_break_keeps_space() -> None:
+    assert texts(parse_markdown("hello\nworld\n", 30.0)) == ["hello world"]
+
+
+def test_loose_task_list_and_continuation_paragraphs() -> None:
+    md = "- [ ] 未完成\n\n  继续写\n\n- [x] 已完成\n"
+    mi = parse_markdown(md, 30.0)
+    assert texts(mi) == ["[ ] 未完成", "　继续写", "[x] 已完成"]
+
+
+def test_ordered_task_list_keeps_numbers() -> None:
+    mi = parse_markdown("1. [ ] 第一\n2. [x] 第二\n", 30.0)
+    assert texts(mi) == ["1. [ ] 第一", "2. [x] 第二"]
+
+
+def test_html_quoted_gt_and_closing_tags() -> None:
+    md = """前文<br title="x > y">后文
+
+<img alt="a > b" src="x.png" />
+
+<noindent>第一段</noindent>
+
+第二段
+"""
+    mi = parse_markdown(md, 36.0)
+    t = texts(mi)
+    assert t[0] == "前文\n后文"
+    assert t[1] == "［图片：a > b］"
+    assert t[2] == "第一段"
+    assert t[3] == "第二段"
+    assert mi.paragraphs[2].first_line_indent == 0.0
+    assert mi.paragraphs[3].first_line_indent == 72.0
+
+
+def test_block_emitters_keep_list_and_quote_prefixes() -> None:
+    md = """1. $$
+x^2
+$$
+2. 后
+
+> ```
+> code
+> ```
+
+> ---
+
+- ```
+  lone
+  ```
+- item
+"""
+    mi = parse_markdown(md, 30.0)
+    t = texts(mi)
+    assert t[0] == "1. \\[x^2\\]", t
+    assert t[1] == "2. 后", t
+    assert t[2] == "＞ code", t
+    assert t[3] == "＞ ────────", t
+    assert t[4] == "· lone", t
+    assert t[5] == "· item", t
+
+
+def test_headings_lists_and_tables_do_not_fabricate_styles() -> None:
+    mi = parse_markdown("# 标题\n\n正文\n\n- 项\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n", 36.0)
+    heading = mi.paragraphs[0]
+    assert heading.align == "left" and heading.first_line_indent == 0.0
+    assert runs(heading)[0].font_size == pytest.approx(57.6)
+    assert runs(heading)[0].role_id == 0
+    assert runs(heading)[0].bold is False
+    # 正文纯文本不强制创建 runs
+    assert mi.paragraphs[1].runs is None
+    assert mi.paragraphs[1].first_line_indent == 72.0
+    # 表格字号 36*0.9=32.4（前面依次是标题、正文、列表，表格首行在下标 3）
+    table_header = next(p for p in mi.paragraphs if "│" in p.text)
+    assert runs(table_header)[0].font_size == pytest.approx(32.4)
+
+
+def test_indented_code_block_and_no_math_run() -> None:
+    md = "段落\n\n    code $x$\n    line2\n\n后续\n"
+    mi = parse_markdown(md, 30.0)
+    assert texts(mi) == ["段落", "code $x$\nline2", "后续"]
+    assert runs(mi.paragraphs[1])[0].no_math is True
+    assert runs(mi.paragraphs[1])[0].font_size == pytest.approx(25.5)
+    assert mi.warnings == []
+
+
+def test_load_markdown_utf8_bom_and_errors(tmp_path: Path) -> None:
+    path = tmp_path / "doc.md"
+    path.write_bytes(b"\xef\xbb\xbf# Title\r\n\r\nBody\r\n")
+    imported = load_markdown(path, 36)
+    assert texts(imported) == ["Title", "Body"]
+    bad = tmp_path / "bad.md"
+    bad.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ValueError, match="UTF-8"):
+        load_markdown(bad, 36)
+    with pytest.raises(ValueError, match="读取 Markdown"):
+        load_markdown(tmp_path / "missing.md", 36)
+
+
+def test_empty_and_invalid_font_size_fallbacks() -> None:
+    assert parse_markdown("", 36).paragraphs == []
+    mi = parse_markdown("正文", 0)
+    assert mi.paragraphs[0].first_line_indent == 72.0
+    mi2 = parse_markdown("hello", float("nan"))
+    assert texts(mi2) == ["hello"]
+
+
+def test_paragraph_with_code_and_link_roundtrips_no_math_flags() -> None:
+    mi = parse_markdown("前 `code` 后 [link](u) 尾\n", 36)
+    p = mi.paragraphs[0]
+    assert p.text == "前 code 后 link 尾"
+    assert [(r.text, r.no_math) for r in runs(p)] == [
+        ("前 ", False), ("code", True), (" 后 link 尾", False)
+    ]

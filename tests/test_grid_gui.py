@@ -1,0 +1,255 @@
+"""GUI 接入：格子控件、识别、换背景失效、预设回填与预览缩放。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from PyQt6.QtCore import QSettings
+from PyQt6.QtWidgets import QApplication, QMessageBox
+
+from handwritesim.core.grid import GridLayout
+from handwritesim.core.models import HandwritingParams, InkParams, Paragraph, TextRun
+from handwritesim.gui.main_window import MainWindow
+
+_FONTS = (
+    r"C:\Windows\Fonts\simkai.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+)
+_BG = Path(__file__).resolve().parent.parent / "backgrounds" / "红作文 格子.webp"
+
+
+def _font() -> str:
+    for font in _FONTS:
+        if os.path.exists(font):
+            return font
+    pytest.skip("未找到系统 CJK 字体")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def panel_settings(tmp_path: Path, monkeypatch) -> Path:
+    import handwritesim.gui.ui as ui_module
+
+    ini = tmp_path / "panel-settings.ini"
+    monkeypatch.setattr(
+        ui_module,
+        "_panel_settings",
+        lambda: QSettings(str(ini), QSettings.Format.IniFormat),
+    )
+    return ini
+
+
+@pytest.fixture()
+def window(qapp, tmp_path: Path):
+    win = MainWindow(out_dir=tmp_path / "out")
+    win._ui.lineEdit.setText(_font())
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (400, 300), "white").save(bg)
+    win._ui.lineEdit_2.setText(str(bg))
+    win._ui.textEdit.setPlainText("永国中一")
+    yield win
+    win.close()
+
+
+def _set_valid_grid(ui, *, x0=10.0, y0=20.0, w=60.0, h=60.0, step=80.0, cols=2, rows=2, center=True):
+    ui.checkBox_grid.setChecked(True)
+    ui.doubleSpinBox_grid_x0.setValue(x0)
+    ui.doubleSpinBox_grid_y0.setValue(y0)
+    ui.doubleSpinBox_grid_cell_w.setValue(w)
+    ui.doubleSpinBox_grid_cell_h.setValue(h)
+    ui.doubleSpinBox_grid_row_step.setValue(step)
+    ui.spinBox_grid_cols.setValue(cols)
+    ui.spinBox_grid_rows.setValue(rows)
+    ui.checkBox_grid_center.setChecked(center)
+
+
+def test_grid_controls_default_off_and_present_in_sim_section(window) -> None:
+    ui = window._ui
+    assert ui.checkBox_grid.isChecked() is False
+    assert ui.checkBox_grid.text().startswith("启用格子对齐")
+    assert ui.group_grid.isAncestorOf(ui.btn_detect_grid)
+    assert ui.sections["sim"].body.isAncestorOf(ui.group_grid)
+    for widget in (
+        ui.doubleSpinBox_grid_x0,
+        ui.doubleSpinBox_grid_y0,
+        ui.doubleSpinBox_grid_cell_w,
+        ui.doubleSpinBox_grid_row_step,
+        ui.doubleSpinBox_grid_cell_h,
+        ui.spinBox_grid_cols,
+        ui.spinBox_grid_rows,
+        ui.checkBox_grid_center,
+    ):
+        assert ui.group_grid.isAncestorOf(widget)
+        assert widget.isEnabled() is False  # 未启用时不可误改
+    assert window.collect_params().grid is None
+    # 工具提示说明原图坐标/含义
+    assert "背景原图像素" in ui.doubleSpinBox_grid_x0.toolTip()
+    assert "背景原图像素" in ui.doubleSpinBox_grid_cell_w.toolTip()
+    assert ui.spinBox_grid_cols.specialValueText() == "自动"
+
+
+def test_grid_controls_roundtrip_to_params_and_preset(window, tmp_path: Path) -> None:
+    ui = window._ui
+    _set_valid_grid(ui, x0=12.5, y0=20.25, w=33.3, h=30.5, step=44.4, cols=0, rows=0, center=False)
+    params = window.collect_params()
+    assert params.grid is not None
+    g = params.grid
+    assert (g.x0, g.y0, g.cell_w, g.cell_h, g.row_step, g.cols, g.rows, g.center) == (
+        12.5, 20.25, 33.3, 30.5, 44.4, 0, 0, False
+    )
+    # apply_params 回填到另一窗口：已启用并用 New grid 覆盖旧值
+    win2 = MainWindow(out_dir=tmp_path / "out2")
+    win2._ui.lineEdit_2.setText(ui.lineEdit_2.text())
+    win2.apply_params(params)
+    g2 = win2.collect_params().grid
+    assert g2 == g
+    assert win2._ui.checkBox_grid.isChecked() is True
+    assert win2._ui.spinBox_grid_cols.value() == 0
+    # 无 grid 的旧预设/参数必须取消启用，旧 grid 不残留
+    win2.apply_params(HandwritingParams(font_path=_font(), background_path=ui.lineEdit_2.text()))
+    assert win2._ui.checkBox_grid.isChecked() is False
+    assert win2.collect_params().grid is None
+    win2.close()
+
+
+def test_detect_grid_button_populates_controls(window, monkeypatch) -> None:
+    if not _BG.is_file():
+        pytest.skip("缺少真实稿纸背景")
+    ui = window._ui
+    # 当前白底上启用了一个手工格子；切换到真实稿纸后旧格子必须先被作废。
+    _set_valid_grid(ui, w=10.1, step=10.1, cols=1, rows=1)
+    ui.lineEdit_2.setText(str(_BG))
+    assert ui.checkBox_grid.isChecked() is False
+    ui.btn_detect_grid.click()
+    assert ui.checkBox_grid.isChecked() is True
+    g = window.collect_params().grid
+    assert g is not None and g.is_valid()
+    assert (g.cols, g.rows) == (20, 20)
+    assert abs(g.cell_w - 178.3) < 2.0
+    assert abs(g.row_step - 292.7) < 2.0
+    assert "20 列 × 20 行" in ui.label_grid_info.text()
+    assert "置信度" in ui.label_grid_info.text()
+    assert g.center is True
+
+
+def test_detect_grid_failure_prompts_manual_without_crashing(window, monkeypatch) -> None:
+    ui = window._ui
+    shown: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: shown.append(args) or QMessageBox.StandardButton.Ok
+    )
+    ui.btn_detect_grid.click()  # 当前背景纯白
+    assert shown, "识别失败应给出可操作提示"
+    assert "手动填写" in ui.label_grid_info.text()
+    assert window.collect_params().grid is None
+    # 无有效背景时：提示先选背景，不抛异常
+    ui.lineEdit_2.setText("")
+    ui.btn_detect_grid.click()
+    assert "未找到背景图片" in ui.label_grid_info.text()
+
+
+def test_changing_background_invalidates_enabled_grid(window, tmp_path: Path) -> None:
+    ui = window._ui
+    _set_valid_grid(ui)
+    assert ui.checkBox_grid.isChecked() is True
+    new_bg = tmp_path / "new_paper.png"
+    Image.new("RGB", (400, 300), "white").save(new_bg)
+    ui.lineEdit_2.setText(str(new_bg))
+    assert ui.checkBox_grid.isChecked() is False
+    assert window.collect_params().grid is None
+    assert "失效" in ui.label_grid_info.text() or "重新识别" in ui.label_grid_info.text()
+
+
+def test_manual_grid_edit_updates_info_and_invalid_blocks_preview(window, monkeypatch) -> None:
+    ui = window._ui
+    _set_valid_grid(ui)
+    ui.doubleSpinBox_grid_cell_w.setValue(0.5)  # 非法：格宽 <= 1
+    assert "待完善" in ui.label_grid_info.text()
+    raw = window.collect_params()
+    with pytest.raises(HandwritingParams.ValidationError, match="格子对齐参数无效"):
+        raw.validate(require_text=False)
+    started: list[object] = []
+    monkeypatch.setattr(window, "_start_worker", lambda *a, **k: started.append((a, k)) or True)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    window._on_preview()
+    assert started == [], "非法 grid 不能进入渲染线程"
+
+
+def test_downsample_preserves_grid_floats_and_new_fields(window, tmp_path: Path) -> None:
+    ui = window._ui
+    big = tmp_path / "big.png"
+    Image.new("RGB", (1500, 400), "white").save(big)
+    ui.lineEdit_2.setText(str(big))
+    p = window.collect_params()
+    p.grid = GridLayout(x0=100.7, y0=10.3, cell_w=33.3, row_step=44.4, cell_h=30.2, cols=7, rows=5, center=False)
+    p.sdt_enabled = False
+    p.sdt_pack_path = str(tmp_path / "pack.zip")
+    p.ink = InkParams(enabled=True, elasticity=0.4)
+    p.paragraphs = [Paragraph(runs=[TextRun(text="永", no_math=True)])]
+    window._preview_max_width = 1000  # scale = 2/3
+    preview = window._downsample_preview(p)
+    scale = 1000 / 1500
+    assert preview.grid is not None and p.grid is not None
+    assert preview.grid.x0 == pytest.approx(100.7 * scale)
+    assert preview.grid.cell_w == pytest.approx(33.3 * scale)
+    assert preview.grid.x0 != round(preview.grid.x0)  # 未整数截断
+    assert (preview.grid.cols, preview.grid.rows, preview.grid.center) == (7, 5, False)
+    # 原始参数不被缩放污染
+    assert p.grid.x0 == 100.7 and p.grid.cell_w == 33.3
+    assert preview.sdt_pack_path == p.sdt_pack_path
+    assert preview.ink == p.ink
+    assert preview.paragraphs[0].runs[0].no_math is True
+
+
+def test_sdt_and_ink_controls_default_off_and_roundtrip(window, tmp_path: Path) -> None:
+    ui = window._ui
+    assert ui.checkBox_sdt.isChecked() is False
+    assert ui.checkBox_ink.isChecked() is False
+    assert window.collect_params().sdt_enabled is False
+    assert window.collect_params().ink is None
+    assert "实验" in ui.group_sdt.title() and "实验" in ui.group_ink.title()
+    pack = tmp_path / "custom.zip"
+    pack.write_bytes(b"not-empty")
+    p = window.collect_params()
+    p.sdt_enabled = True
+    p.sdt_pack_path = str(pack)
+    p.ink = InkParams(
+        enabled=True, elasticity=0.5, density_jitter=0.25,
+        dry_brush_probability=0.75, dry_brush_min_opacity=0.4,
+    )
+    window.apply_params(p)
+    assert ui.checkBox_sdt.isChecked() is True
+    assert ui.lineEdit_sdt_pack.text() == str(pack)
+    assert ui.checkBox_ink.isChecked() is True
+    got = window.collect_params()
+    assert got.sdt_enabled is True and got.sdt_pack_path == str(pack)
+    assert got.ink is not None and got.ink.enabled is True
+    assert got.ink.elasticity == pytest.approx(0.5)
+    assert got.ink.density_jitter == pytest.approx(0.25)
+    assert got.ink.dry_brush_probability == pytest.approx(0.75)
+    assert got.ink.dry_brush_min_opacity == pytest.approx(0.4)
+    # 关闭后回到 None / 旧行为
+    ui.checkBox_ink.setChecked(False)
+    ui.checkBox_sdt.setChecked(False)
+    got = window.collect_params()
+    assert got.ink is None and got.sdt_enabled is False
+
+
+def test_markdown_button_present_in_import_group(window) -> None:
+    ui = window._ui
+    assert ui.btn_import_markdown.text() == "导入 Markdown 正文文本 (.md)"
+    assert ui.sections["import"].body.isAncestorOf(ui.btn_import_markdown)
+    # 显式点击入口连接到导入处理
+    called: list[bool] = []
+    ui.btn_import_markdown.clicked.disconnect()
+    ui.btn_import_markdown.clicked.connect(lambda: called.append(True))
+    ui.btn_import_markdown.click()
+    assert called == [True]

@@ -30,6 +30,8 @@
 
 > 两个版本功能保持同步（PDF 导出、错字率模拟 Python 版已对齐）。
 > 由于 Rust 版性能优异，部分新功能可能由 Rust 版先行实现，随后同步到 Python 版。
+>
+> 本轮已同步 Rust v0.6.3 的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，自定义轨迹包）、墨迹级后处理（实验）与多页底图复用**；公式排版/符号图形/预览缩放引导/MCP 等列为后续独立排期。SDT 上游轨迹包的数据许可未确认，Python 版不内置，只支持自定义轨迹包。
 
 ## 技术栈
 
@@ -57,6 +59,9 @@
 - **字体 / 背景选择**：字体支持 `.ttf` `.ttc` `.otf`；背景支持 `.png` `.jpg` `.jpeg` `.bmp` `.webp`
 - **文字颜色**：直接输入 `#RRGGBB` 十六进制颜色值
 - **排版参数**：字水平间距、字竖直间距（行距）、字体大小，每个都带独立的随机扰动 σ
+- **格子对齐**：「笔迹仿真与版式 → 格子对齐」可启用稿纸格内排版（起点 X/Y、格宽、格高、行步进、行列数、格内居中）；坐标均为背景原图像素，启用后按行列落格，字距/行距扰动与页边距不生效，框选区域不继承格子。支持收尾标点挤末格、CRLF、段落/runs/打印体与满页续排；换背景时旧格子自动失效。
+- **按背景识别格子**：一键识别等距稿纸并回填参数，显示格宽/格高/行列/置信度；横线不等距稿纸、纯横线信纸、纯白纸会提示手填而不套用错误格距（Pillow + NumPy/SciPy 实现，**不引入 OpenCV**）
+- **导入 Markdown（显式选择）**：导入 `.md` 为可编辑正文——支持标题字号、引用、嵌套有序/无序/任务列表、代码块/行内代码、表格、图片占位、分隔线与基础 HTML；代码片段保留 `no_math` 语义。公式本轮保留原文并给出提示（**不做公式排版**），不自动探测文件。
 - **笔画扰动**：水平位移、竖直位移、笔画旋转三个独立扰动强度
 - **写错字模拟**：错字率 0~30% 滑杆调节，错字划掉后按「右上方重写」（正上方略偏右、小一号、同一支笔加粗）或「后文重写」两种方式补写，涂改样式支持单线 / 双线 / 斜线 / 叉号
 - **框选文字区域**：预览图上拖拽画框，文字在框内独立排版渲染，支持手写体 / 打印体混排；区域可指定所在页（如第 2 页框选）、列表悬浮高亮、单击显示可拖动 / 8 向缩放的调整框二次微调、双击重新编辑；表格导入生成的单元格区域在列表里带 **`表N·`** 前缀，区域对话框可一键「此字体应用到整张表格」
@@ -70,13 +75,16 @@
 - **多页预览**：上一页 / 下一页 / 页码指示，自动分页
 - **预览底色切换**：浅灰绿 / 深灰两档，背景图与底色撞色时可切换以区分边界
 - **预设系统**：预设文件夹（`presets/`）内预设可直接下拉切换，也支持保存 / 载入任意位置（JSON 格式，颜色为 `#RRGGBB`），旧版预设自动兼容
+- **SDT 轨迹渲染（实验，默认关闭）**：「笔迹仿真与版式 → SDT 轨迹渲染（实验）」可选自定义轨迹包（zip 或目录，内含 `<码点>.npy`）；只替换手写汉字的字形绘制，未覆盖字符/英文数字/打印体/公式回退字体轮廓，字宽、行高、分页不变。**Python 版未内置轨迹包**（上游数据许可审计未通过），空路径启用会明确报错。
+- **墨迹级后处理（实验，默认关闭）**：弹性形变、逐行墨色浓淡与干笔飞白；打印体角色/区域不参与后处理，固定 seed 可复现；关闭时与旧路径逐像素一致。
 - **右栏六组折叠布局**：参数面板按使用阶段分为「文本内容 / 文字区域 / 笔迹角色 / 导入素材 / 笔迹仿真与版式 / 预设」六组，组头带箭头、计数徽标与折叠记忆（`QSettings`）；四种「导入文件」入口（Word 正文 `.docx` / PDF·Word 打印底图 / 背景图片 / 字体）统一收进「导入素材」组并配语义说明；「选区角色」标记条仅在编辑器选中文字时出现
 - **深色模式与状态栏**：底部状态栏左侧为「v{版本} · 关于与更新」，右侧一键轮转「跟随系统 / 浅色 / 深色」主题并即时生效、重启后保持
 - **一键导出**：全部页面导出为 `0.png`、`1.png`……到所选目录（默认 `output/`），或一键导出 **300 DPI 位图层 PDF**（img2pdf，PNG 无损嵌入）
 
 ### CLI（命令行）
 
-- 纯文本或 docx 输入，批量生成手写图片
+- 纯文本、docx 或 Markdown（`--markdown`）输入，批量生成手写图片
+- `detect-grid --background <纸张> [--json]` 识别等距稿纸格子并输出参数（可读文本或 JSON）
 - 全部排版 / 扰动 / 颜色参数可用命令行指定
 - 载入预设作为基础参数，命令行参数可覆盖
 - `--save-preset` 生成后保存参数预设
@@ -92,6 +100,11 @@
 - **段落化排版**：标题居中、右对齐、首行缩进、空行占位，逐行流式跨页，与纯文本路径行为一致
 - **真实书写习惯**：标点不换行（`end_chars`）、行首禁则字符（`start_chars`）等换行规则
 - **随机性可控**：引擎与排版各自持有随机源，可传入 `seed` 复现结果
+- **格子排版路径**：`grid` 启用时走独立的按行列落格路径，纯文本/段落/runs/打印体都保留样式与错字/字号/笔画扰动，收尾标点挤末格、后文重写可跨页
+- **Markdown 导入**：标准库解析为现有 `Paragraph`/`TextRun`，不引入第三方 Markdown 依赖；标题/代码块等字号覆盖对任意角色生效
+- **SDT 轨迹（实验）**：仅使用调用方提供的自定义轨迹包，覆盖字符按笔顺折线 + 笔宽/渐细扰动绘制，未覆盖走字体回退
+- **alpha 墨迹层（实验）**：笔画扰动后的局部 `uint8` 覆盖率层支持混合、弹性形变、逐行浓淡与飞白；关闭 ink 时仍走原二值直写路径
+- **多页底图复用**：FastEngine 对同背景/同目标尺寸做有界 LRU 缓存（带文件 mtime/大小失效），跨页只解码/缩放一次，像素与未缓存路径逐页一致
 
 ## 环境要求与安装
 
@@ -159,6 +172,13 @@ uv run handwrite-cli --preset preset.json "文本内容" --font-size 48 --out ou
 # 导入 docx（解析对齐与首行缩进）
 uv run handwrite-cli --docx 通知.docx --font f.ttf --background 信纸.png
 
+# 导入 Markdown（公式保留源码并提示，需显式指定文件）
+uv run handwrite-cli --markdown 笔记.md --font f.ttf --background 信纸.png
+
+# 从稿纸背景识别格子（输出可读文本；加 --json 可程序化读取）
+uv run handwrite-cli detect-grid --background "backgrounds/红作文 格子.webp"
+uv run handwrite-cli detect-grid --background "backgrounds/红作文 格子.webp" --json
+
 # 仅预览第一页
 uv run handwrite-cli "你好" --font f.ttf --background bg.png --preview-only
 
@@ -180,6 +200,7 @@ uv run handwrite-cli "很长很长的正文……" --font f.ttf --background bg.
 | --- | --- | --- | --- |
 | `text` | 位置参数 | `""` | 要处理的手写文本 |
 | `--docx` | 路径 | `""` | 导入 docx（解析对齐与首行缩进），与 text 互斥优先 |
+| `--markdown` | 路径 | `""` | 导入 Markdown 为段落/样式 IR；公式保留源码并输出提示，代码片段 `no_math` |
 | `--font` | 路径 | 必填 | 字体文件（`.ttf` / `.ttc`） |
 | `--background` | 路径 | `""` | 背景图片；缺省时生成纯白背景 |
 | `--width` / `--height` | int | 800 / 1200 | 纯白背景尺寸 |
@@ -203,11 +224,13 @@ uv run handwrite-cli "很长很长的正文……" --font f.ttf --background bg.
 | `--miswrite-mode` | enum | `above` | 错字重写方式：`above`（右上方小字重写）/ `rewrite`（后文重写） |
 | `--miswrite-style` | enum | `line` | 涂改样式：`line` / `double_line` / `slash` / `cross` |
 
+> `detect-grid` 是独立子命令：`handwrite-cli detect-grid --background <纸张> [--json]`。识别失败（横线不等距/只有横线/纯白）返回退出码 1 并提示手动填写；背景文件不存在返回 2。渲染时可直接使用含 `grid` 字段的预设；本轮不为每个格子参数暴露单独 CLI 开关。
+
 ## 预设文件格式
 
-### JSON 预设（v2，现行格式）
+### JSON 预设（v2/v3，现行格式）
 
-保存到 `.json` 时使用版本 2 结构，**只保存排版参数**（不含文本内容），颜色为 `#RRGGBB` 十六进制：
+保存到 `.json` 时使用版本 2（无自定义 roles）或版本 3（含 roles），**只保存排版参数**（不含文本内容），颜色为 `#RRGGBB` 十六进制：
 
 ```json
 {
@@ -237,14 +260,35 @@ uv run handwrite-cli "很长很长的正文……" --font f.ttf --background bg.
 
 > 预设刻意**不包含** `text` / `paragraphs`：文本属于内容而非排版风格，载入预设时保留当前输入框内容。
 
+可选的格子与实验字段（均向后兼容，旧预设缺字段时按 `grid: null`、`sdt_enabled: false`、`sdt_pack_path: ""`、`ink: null` 处理）：
+
+```json
+{
+  "grid": {
+    "x0": 331.09, "y0": 100.29,
+    "cell_w": 178.36, "row_step": 292.73, "cell_h": 179.42,
+    "cols": 20, "rows": 20, "center": true
+  },
+  "sdt_enabled": false,
+  "sdt_pack_path": "",
+  "ink": null
+}
+```
+
+- `grid` 坐标/尺寸单位为**背景原图像素**；`cols/rows=0` 表示按画布自动推算，显式值也会裁剪到画布可容纳范围；`cell_h=0` 表示与 `row_step` 相同。示例见 `presets/楷书 红作文格子 对齐.json`。**不存在 `fixed_advance` 字段**，也不接受该字段。
+- `ink` 启用示例：`{"enabled": true, "elasticity": 1.0, "density_jitter": 0.30, "dry_brush_probability": 0.60, "dry_brush_min_opacity": 0.55}`（各数值范围 0~1；默认关闭）。
+- `sdt_pack_path` 指向自定义轨迹包（zip 或目录）。Python 版不内置上游轨迹包；启用 SDT 时留空会被校验拒绝。
+
 ### 兼容性
 
 | 旧格式 | 载入行为 |
 | --- | --- |
 | JSON v1（`red` / `green` / `blue` 数字） | 自动转换载入，等价于新 hex 颜色 |
 | 旧版 18 行纯文本（`.txt` / `.preset`） | 格式不变，照常载入 |
+| 旧 JSON 预设缺少 `grid` / `ink` / `sdt_*` | 分别按 `None` / `None` / 关闭处理，行为与旧版一致 |
+| 含 `fixed_advance` 或未知 `grid` 字段 | 非 Python 版字段被忽略/不生效；`grid` 内部未知字段会报校验错误，不会静默降级 |
 
-旧预设载入后若再保存，将统一以新格式（v2 + `#RRGGBB`）写出。
+旧预设载入后若再保存，将统一以新格式（v2/v3 + `#RRGGBB`）写出。
 
 ## 项目结构
 
@@ -275,6 +319,10 @@ Handwriting-simulator/
 │   │   ├── engine.py            # 引擎门面：统一接口，默认 fast 后端，可切 handright
 │   │   ├── engine_fast.py       # FastEngine：numpy/scipy 高性能渲染
 │   │   ├── engine_handright.py  # HandrightEngine：handright 经典后端
+│   │   ├── grid.py              # GridLayout/GridDetection、格子几何裁剪与 Pillow 格线识别
+│   │   ├── markdown_io.py       # Markdown → Paragraph/TextRun（标题/列表/表格/代码/公式提示）
+│   │   ├── sdt.py               # 自定义 SDT 轨迹包读取与笔顺折线栅格化（不内置资产）
+│   │   ├── ink.py               # alpha 覆盖率墨迹后处理：弹性/浓淡/飞白与混合
 │   │   ├── docx_io.py           # docx 解析：段落对齐 + 首行缩进（含样式链继承）、表格 body 元素流
 │   │   ├── docx_tables.py       # docx 表格视图与单元格定位（跨页匹配 / 行列带矩形推断）
 │   │   ├── doc_render.py        # PDF/DOCX 文档底图栅格化（pypdfium2 / Word COM / LibreOffice）+ 表格/高亮区域识别
@@ -294,6 +342,12 @@ Handwriting-simulator/
     ├── test_docx_conversion.py  # docx→PDF 转换器探测（PATH/安装目录/注册表）与失败提示
     ├── test_engine.py           # 引擎接口、校验、参数序列化
     ├── test_engine_fast.py      # FastEngine 渲染与段落路径
+    ├── test_grid.py             # 格子模型/预设/纯文本与段落落格、标点/CRLF/重写/分页
+    ├── test_grid_detect.py      # 内置真实稿纸与合成漏线/贴边/非等距拒绝
+    ├── test_markdown_io.py      # Markdown 语法结构、公式/代码隔离、warnings
+    ├── test_sdt.py              # 自定义 SDT 轨迹包解析/安全限制/栅格化
+    ├── test_ink.py              # 墨迹 alpha 后处理核心算法与确定性
+    ├── test_background_cache.py # 多页底图复用、失效与逐页像素一致
     ├── test_gui_consistency.py  # GUI 预览/导出一致性回归
     ├── test_miswrite.py         # 错字划掉重写（错字率驱动）
     ├── test_pdf_export.py       # PDF 导出（img2pdf 位图层，300 DPI 页尺寸）
@@ -326,6 +380,25 @@ Handwriting-simulator/
 
 `params.regions` 非空时，每个框选区域在其指定页内独立排版：区域文本按 `region.paragraphs`（或区域对齐 / 缩进设置）转为段落流，套用逐区域覆盖参数（未设置项跟随主设置；打印体区域强制零扰动、零错字），墨迹绘制限制在框选矩形内，超出部分自然截断、不跨页延伸。区域随机源独立（`random.Random(f"{seed}|region{i}")`），与主文本互不干扰，同 seed 下预览与导出逐像素一致。
 
+### 格子排版与识别
+
+`params.grid`（`GridLayout`）非空且 FastEngine 渲染主正文时走独立格子路径：第 k 个字符落在 `x0 + col*cell_w, y0 + row*row_step` 的 `(row,col)` 格；按 `cols/rows` 折行分页（不按像素宽度估算），画布裁剪保留 1px 浮点容差；保留字号扰动、错字、后文重写跨页与笔画扰动，字距/行距扰动和页边距在格子模式不参与；收尾标点（`end_chars` ∪ 常见全角收尾标点）满行时挤入末格右半，一格最多一个。段落每段另起一行，多 Run/打印体按 `(role_id,color)` 分层保留样式；框选区域不继承主文档 grid。
+
+`detect_grid()` 用 Pillow 缩到工作宽 1100px，按亮度 <205 做横/纵投影，取连续阈值段峰值为线心；纵向 `regular_run` 按步进序号补漏线，最小二乘拟合线心并拒绝残差超过 `max(step*0.08, 1.5)` 的非等距网格；横向先用“横带内竖线贯穿率 ≥60%”识别格子行并同样等距校验/裁剪到画布内；返回 `GridLayout + 线数 + 置信度 + 原图尺寸`，无 OpenCV 依赖。
+
+### Markdown 导入
+
+`core/markdown_io.py` 以标准库解析 Markdown 为现有 `Paragraph`/`TextRun`（不引入第三方解析器）：标题按级别映射 `run.font_size`，正文默认首行缩进 2em，引用/列表/代码/表格等前缀与字号映射到现有 IR；公式（`$…$`、`$$…$$`、`\(…\)`、`\[…\]`）保留源码并给去重 warning，代码/字面量 `$` 设置 `no_math=True`，表格按显示宽度用空格/`─┼─` 近似对齐。`<newpage>` 忽略并 warning。
+
+### SDT 轨迹与墨迹后处理（实验）
+
+- **SDT**：`sdt_enabled=True` 时按 `sdt_pack_path` 打开自定义轨迹包（zip/目录，`<码点>.npy`），仅对手写 CJK 统一表意文字中 `contains()` 的字符用笔顺折线替代字体轮廓；绘制保留字形墨迹框（字宽/行高/分页仍由原字体布局决定），未覆盖字符/ASCII/打印体角色与区域回退字体轮廓。单个 npy ≤8MiB、包条目/解压体积有上限、损坏轨迹拒绝并回退字体。**不读取/不分发 Rust 资产目录的 sdt_trajectories.zip**。
+- **墨迹后处理**：`params.ink` 启用时先对笔画扰动后的 bool 掩码生成 0/255 alpha 覆盖率层，再调用 `core/ink.py` 做平滑位移场弹性形变（前向双线性 splat）、按连续墨迹行做浓淡（水平正弦 × band_gain）与概率干笔飞白（四方向渐浓 + 低分辨率纹理 n³），最后按 `blend_alpha` 以 0..255 覆盖率混合到 RGB；`blend_alpha` 的输入契约支持任意 0..255 alpha，打印体层/区域保持旧直写不进入后处理。关闭/无效果时完全走旧二值直写路径，输出逐像素不变。
+
+### 多页底图复用
+
+`FastEngine` 用有界 LRU（上限 8 项）按 `(路径, 目标尺寸, mtime_ns, 文件大小)` 缓存原尺寸 RGB 与目标尺寸数组：同一背景多页只解码一次、尺寸一致时零拷贝复用；不同背景仍逐页加载；首页尺寸不一致的页回退 LANCZOS 缩放到首页尺寸并计入独立缓存。文件被替换或触摸 mtime 后自动失效；可用 `clear_background_cache()` 与 `background_cache_stats()` 观察/清理。
+
 ### 随机性
 
 - 排版随机源：`random.Random(seed)`，保证逐字扰动序列可复现
@@ -339,7 +412,7 @@ Handwriting-simulator/
 
 ### 预览降采样策略
 
-背景宽度超过 4096px 时，预览将背景缩放到 4096 宽，并**按同一比例缩放全部空间参数**（字号、边距、间距、扰动），保证预览与导出布局一致、行线不错位；导出始终使用原始参数全分辨率渲染。
+背景宽度超过 4096px 时，预览将背景缩放到 4096 宽，并**按同一比例缩放全部空间参数**（字号、边距、间距、扰动、角色/区域/Run 字号），保证预览与导出布局一致、行线不错位；格子坐标 `grid` 同样按比例缩放并保留浮点（不取整），行列数/居中开关不变；导出始终使用原始参数全分辨率渲染。
 
 ## 开发指南
 
@@ -351,7 +424,7 @@ uv run pytest
 uv run pytest tests/test_presets.py -v
 ```
 
-当前测试覆盖：引擎生成 / 预览 / 导出、参数校验、段落往返序列化、docx 对齐与缩进解析、预设新旧格式兼容、hex 颜色解析等。
+当前测试覆盖：引擎生成 / 预览 / 导出、参数校验、段落往返序列化、docx 对齐与缩进解析、预设新旧格式兼容、hex 颜色解析，以及格子对齐/识别、Markdown 导入、自定义 SDT 轨迹、墨迹后处理、多页底图复用与对应 GUI/CLI 路径。
 
 ### 代码规范要点
 
@@ -376,6 +449,8 @@ uv run pytest tests/test_presets.py -v
 | 内海字体（NeiHai） | 开源 | 手写圆体 |
 
 仓库内置的 `backgrounds/`（信纸、格子纸等）与 `presets/`（参数示例）均为原创素材，可自由使用与分发。
+
+**SDT 轨迹包版权提示**：Rust 参考仓库的 `assets/sdt_trajectories.zip` 未随附轨迹数据来源/再分发许可说明，因此 Python 版**不内置、不再分发该轨迹包**，只支持用户导入许可明确的自定义轨迹包；若未来确认上游数据许可，可在独立变更中审计并纳入打包资产。
 
 ## 打包发布
 
