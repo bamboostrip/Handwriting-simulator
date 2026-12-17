@@ -702,7 +702,9 @@ def _layout_paragraph_mixed(
     distinct_keys: list[tuple[int, str]] = []
     for run in runs:
         role = role_map.get(run.role_id)
-        is_printed = (role.printed if role else False)
+        # 与 _perturb_mask_colored / 墨迹分层一致：id=1 始终是打印体语义；
+        # 自定义 roles 列表漏列 id=1 时也不能把它降级成会被扰动的手写层。
+        is_printed = bool(role.printed) if role else run.role_id == 1
         is_bold = bool(getattr(run, "bold", False)) and is_printed
         if is_printed and (run.font_family or run.font_file or run.font_size or is_bold):
             if is_bold and (not run.font_family or run.font_family.strip().lower() in ("仿宋", "仿宋_gb2312", "fangsong", "simfang", "宋体", "simsun")):
@@ -1127,7 +1129,7 @@ def _grid_style_for_run(
 ) -> _GridCharStyle:
     """按普通段落混排的同一套规则解析 Run 字体/颜色/打印体。"""
     role = role_map.get(run.role_id)
-    is_printed = bool(role.printed) if role else False
+    is_printed = bool(role.printed) if role else run.role_id == 1
     is_bold = bool(getattr(run, "bold", False)) and is_printed
     if is_printed and (run.font_family or run.font_file or run.font_size or is_bold):
         if is_bold and (
@@ -1837,7 +1839,7 @@ class FastEngine:
         rp.top_margin = region.margin_top or 0
         rp.bottom_margin = region.margin_bottom or 0
 
-        is_printed = region.printed
+        is_printed = region.printed or region.role_id == 1
 
         # 1. 继承 HandwritingRole（匹配 region.role_id；0 = 默认手写不继承）
         role = next(

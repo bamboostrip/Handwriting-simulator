@@ -96,7 +96,9 @@ class Paragraph:
 
     def plain_text(self) -> str:
         """拼接全部 Run/文本为纯文本（用于校验/导出）。"""
-        if self.runs is not None:
+        # 与引擎/格子排版一致：runs 非空且有实际文本才以 runs 为准；
+        # 空列表或全空 Run 回退 Paragraph.text（GUI/旧数据可能保留 text）。
+        if self.runs is not None and any(r.text for r in self.runs):
             return "".join(r.text for r in self.runs)
         return self.text
 
@@ -389,6 +391,8 @@ class HandwritingParams:
             raise self.ValidationError("未指定背景图片")
         if not Path(self.background_path).is_file():
             raise self.ValidationError(f"背景图片不存在：{self.background_path}")
+        if self.font_size < 1:
+            raise self.ValidationError("font_size 必须至少为 1")
         for i, page_bg in enumerate(self.background_pages or [], start=1):
             if not Path(page_bg).is_file():
                 raise self.ValidationError(f"第 {i} 页背景文件不存在：{page_bg}")

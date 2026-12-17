@@ -194,3 +194,18 @@ def test_single_styled_run_without_font_size_is_not_flattened_by_editor_roundtri
     run = got[0].runs[0]
     assert run.font_family == "楷体"
     assert run.font_file == "example.ttf"
+
+
+def test_multiline_code_block_stays_one_paragraph_through_editor(window) -> None:
+    """多行代码块的硬换行不能被 Qt 拆成多个 Paragraph（否则续行缩进/段落边界会变）。"""
+    from handwritesim.core.markdown_io import parse_markdown
+
+    imported = parse_markdown("前文\n\n```python\nprint(1)\nprint(2)\n```\n\n后文\n", 36)
+    window._set_paragraphs(imported.paragraphs)
+    got = window._collect_paragraphs()
+    assert [p.text for p in got] == [p.text for p in imported.paragraphs]
+    code = next(p for p in got if "print(1)" in p.text)
+    assert code.text == "print(1)\nprint(2)"
+    assert code.runs and len(code.runs) == 1
+    assert code.runs[0].no_math is True
+    assert code.runs[0].font_size == pytest.approx(30.6)

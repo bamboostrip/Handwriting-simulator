@@ -33,6 +33,7 @@
 - **引擎与算法**：混合段落/区域按 Run 首次出现顺序分层，消除 `PYTHONHASHSEED` 对层扰动/墨迹种子的影响；手写区域内单 Run 样式与打印体 Run 统一走分层渲染，打印体不参与 SDT 与 ink；SDT 解析严格限制 float32 C 顺序；`postprocess_alpha` 与 `blend_alpha` 一致拒绝浮点 alpha；`detect-grid` 对损坏/非图片文件返回退出码 1 并提示手动填写。
 - **第二轮复核**：Markdown 比较式里的 `<`（如 `1 < 2 $$x$$ 3 > 2`）不再被当作 HTML 标签吞掉公式或 `<p>`；表格体遇后续块级结构正确结束；单 Run 默认样式且 `Paragraph.text` 为空时改用 Run 文本排版（主段落/区域均生效），仅含区域段落（`region.text` 为空）的内容也会被导出校验正确识别。
 - **第三轮复核**：修复极大首行缩进、过窄区域/边距、过矮页面导致 plain/mixed/纯文本排版零进度死循环与无限分页，并保证每行至少消费一个可见字符；修复区域段落 `runs` 序列化往返后变成 `dict`；修复资产根内 SDT 目录包便携保存后无法解析为绝对路径；损坏轨迹压缩流改为回退字体；GUI 拒绝非法的 `sdt_enabled`/`sdt_pack_path` 类型，单 Run 自定义字体样式保留，降采样区域保留 `table_index`。
+- **第四轮复核**：HTML 标签判定按完整 CommonMark 标签语法校验，修复 `x<y $$z$$ >w` / `a<b <p>丙</p>` 无空格字母比较式仍误吞公式或段落标记；Markdown 表格要求分隔行含 `|` 且表头与分隔行列数一致，数据行多余单元格按表头截断；`font_size < 1` 在校验阶段拒绝；`id=1` 打印体在自定义 roles 漏列时于 mixed/grid/region 一致生效；GUI 用段内 U+2028 保留多行代码块/硬换行段落往返，不再被 Qt 拆成多个 Paragraph；`Paragraph.plain_text()` 对空 runs 回退 `text`。
 
 ### Docs
 

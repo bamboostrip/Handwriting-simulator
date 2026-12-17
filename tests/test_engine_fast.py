@@ -472,3 +472,11 @@ def test_first_line_not_fitting_tiny_page_still_consumes_text(tmp_path: Path) ->
     pages = list(HandwritingEngine(seed=1).generate(params))
     assert 1 <= len(pages) <= 4
     assert all(page.size == (100, 20) for page in pages)
+
+
+def test_zero_font_size_is_a_validation_error(tmp_path: Path) -> None:
+    """全局字号 0 应在校验阶段拒绝，而不是让引擎在 Pillow truetype 处抛裸 ValueError。"""
+    params = _params(tmp_path, "永")
+    params.font_size = 0
+    with pytest.raises(HandwritingParams.ValidationError, match="font_size"):
+        params.validate()

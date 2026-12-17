@@ -402,6 +402,22 @@ def test_comparison_angle_brackets_do_not_swallow_display_math_or_p_tags() -> No
     mi3 = parse_markdown("1 < 2 > 0，<123@example.com>", 36)
     assert texts(mi3) == ["1 < 2 > 0，123@example.com"]
 
+    # 无空格的字母比较式同样不是 HTML 标签（`<y $$z$$ >`、`<b <p>` 均非法标签）。
+    mi4 = parse_markdown("x<y $$z$$ >w", 36)
+    assert texts(mi4) == ["x<y", "\\[z\\]", ">w"]
+    assert mi4.paragraphs[1].align == "center"
+    assert len(mi4.warnings) == 1
+
+    mi5 = parse_markdown("a<b <p>丙</p> c>d", 36)
+    assert texts(mi5) == ["a<b", "丙", "c>d"]
+    assert mi5.warnings == []
+
+    # 真正的标签（含带引号属性、闭合标签、注释和声明）仍被识别。
+    mi6 = parse_markdown('<a href="$$x$$">$$y$$</a>\n\n<img alt="a <p> b">', 36)
+    assert texts(mi6)[0] == "\\[y\\]"
+    assert texts(mi6)[-1] == "［图片：a <p> b］"
+    assert len(mi6.warnings) == 1
+
 
 def test_table_body_stops_at_following_block_start() -> None:
     md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n# 标题 | 仍应是标题\n\n正文"
@@ -411,3 +427,20 @@ def test_table_body_stops_at_following_block_start() -> None:
     heading = next(p for p in mi.paragraphs if p.text == "标题 | 仍应是标题")
     assert heading.runs and heading.runs[0].font_size == pytest.approx(57.6)
     assert texts(mi)[-1] == "正文"
+
+
+def test_mismatched_table_column_counts_are_not_treated_as_table() -> None:
+    """GFM 表头与分隔行列数不等时不构成表；不能强行补列伪装成表格。"""
+    mi = parse_markdown("foo | bar\n---\n\n正文", 36)
+    assert texts(mi) == ["foo | bar", "正文"]
+    # 回退为普通 Setext 二级标题（下一行 --- 是合法的标题下划线）。
+    assert runs(mi.paragraphs[0])[0].font_size == pytest.approx(50.4)
+
+    mi2 = parse_markdown("a | b\n| --- |\n", 36)
+    assert texts(mi2) == ["a | b | --- |"]
+
+
+def test_table_body_extra_cells_are_truncated_to_header_columns() -> None:
+    """数据行比表头多出的单元格不应凭空扩展出新列。"""
+    mi = parse_markdown("| A | B |\n| --- | --- |\n| 1 | 2 | 3 |\n| x |\n", 36)
+    assert texts(mi) == ["A │ B", "──┼──", "1 │ 2", "x │  "]

@@ -132,6 +132,22 @@ _EMAIL_AUTOLINK_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
 )
 
+# CommonMark 的原始 HTML 标签语法。仅看 `<` 后首字符是否为字母不够：
+# `x<y $$z$$ >w`、`x<y <p>丙</p>` 里的 `<y ... >` 不是合法标签，必须按
+# 比较符号处理，否则中间的公式/段落标记会被整段吞掉。
+_HTML_ATTR = (
+    r"[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
+)
+_HTML_OPEN_TAG_RE = re.compile(
+    r"<[A-Za-z][A-Za-z0-9-]*(?:\s+" + _HTML_ATTR + r")*\s*/?>",
+    re.DOTALL,
+)
+_HTML_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9-]*\s*>", re.DOTALL)
+_HTML_DECL_RE = re.compile(r"<![A-Za-z][^>]*>", re.DOTALL)
+_HTML_PI_RE = re.compile(r"<\?.*?\?>", re.DOTALL)
+_HTML_CDATA_RE = re.compile(r"<!\[CDATA\[.*?\]\]>", re.DOTALL)
+
 
 def _looks_like_angle_markup(text: str, start: int, end: int) -> bool:
     """判断 ``<...>`` 是否可能是 HTML 标签或自动链接。
@@ -141,8 +157,14 @@ def _looks_like_angle_markup(text: str, start: int, end: int) -> bool:
     """
     if start + 1 >= end:
         return False
-    first = text[start + 1]
-    if first.isascii() and (first.isalpha() or first in "/!?"):
+    raw = text[start : end + 1]
+    if (
+        _HTML_OPEN_TAG_RE.fullmatch(raw)
+        or _HTML_CLOSE_TAG_RE.fullmatch(raw)
+        or _HTML_DECL_RE.fullmatch(raw)
+        or _HTML_PI_RE.fullmatch(raw)
+        or _HTML_CDATA_RE.fullmatch(raw)
+    ):
         return True
     inner = text[start + 1 : end].strip()
     return bool(_URI_AUTOLINK_RE.fullmatch(inner) or _EMAIL_AUTOLINK_RE.fullmatch(inner))
@@ -207,7 +229,9 @@ class _MarkdownParser:
     @staticmethod
     def _is_table_delimiter(line: str) -> bool:
         s = line.strip()
-        if "|" not in s and "-" not in s:
+        # 与 pulldown-cmark 的 scan_table_head 一致：分隔行必须同时含 `|` 与 `-`，
+        # 单独一行 `---` 属于 Setext 下划线，不能当单列表格分隔行。
+        if "|" not in s or "-" not in s:
             return False
         cells = _split_table_cells(s)
         if not cells:
@@ -217,6 +241,16 @@ class _MarkdownParser:
             if not re.fullmatch(r":?-{1,}:?", c):
                 return False
         return True
+
+    def _is_table_start(self, lines: list[str], i: int) -> bool:
+        """表头与分隔行都要有竖线且列数一致；列数不一致按普通段落处理。"""
+        if i + 1 >= len(lines) or "|" not in lines[i]:
+            return False
+        if not self._is_table_delimiter(lines[i + 1]):
+            return False
+        header_cells = _split_table_cells(lines[i].strip())
+        delim_cells = _split_table_cells(lines[i + 1].strip())
+        return len(header_cells) == len(delim_cells)
 
     # ---- block parsing -----------------------------------------------------
     def _parse_blocks(self, lines: list[str], *, depth: int = 0) -> list[Paragraph]:
@@ -347,7 +381,7 @@ class _MarkdownParser:
                 continue
 
             # 表格：表头 + 分隔行
-            if "|" in stripped and i + 1 < n and self._is_table_delimiter(lines[i + 1]):
+            if self._is_table_start(lines, i):
                 parsed, i = self._parse_table(lines, i)
                 out.extend(parsed)
                 continue
@@ -566,7 +600,7 @@ class _MarkdownParser:
             return True
         if stripped.startswith("$$"):
             return True
-        if "|" in stripped and i + 1 < len(lines) and self._is_table_delimiter(lines[i + 1]):
+        if self._is_table_start(lines, i):
             return True
         return False
 
@@ -863,7 +897,8 @@ class _MarkdownParser:
                 break
             body_rows.append([c.strip() for c in _split_table_cells(lines[i].strip())])
             i += 1
-        ncols = max([len(header_cells), len(body_rows[0]) if body_rows else 0] + [len(r) for r in body_rows] + [len(delim_cells)])
+        # GFM：列数由表头（与分隔行）决定；数据行少则补空单元格，多出的单元格忽略。
+        ncols = len(header_cells)
         if ncols == 0:
             return [], i
         aligns: list[str] = []

@@ -541,9 +541,12 @@ class MainWindow(QMainWindow):
                     if getattr(run, "no_math", False):
                         cfmt.setProperty(QTextCharFormat.Property.UserProperty + 5, True)
                     cursor.setCharFormat(cfmt)
-                    cursor.insertText(run.text)
+                    # U+2028 在同一个 QTextBlock 内换行并保持块级格式；普通 \n 会被
+                    # Qt 拆成多个 block，让多行代码块/软换行段落在收集时被拆散、
+                    # 后续行错误继承首行缩进。收集时还原为 \n。
+                    cursor.insertText(run.text.replace("\n", "\u2028"))
             else:
-                cursor.insertText(para.text)
+                cursor.insertText(para.text.replace("\n", "\u2028"))
         editor.setTextCursor(cursor)
 
     def _import_docx(self) -> None:
@@ -1408,7 +1411,7 @@ class MainWindow(QMainWindow):
         has_text = False
         for i in range(doc.blockCount()):
             block = doc.findBlockByNumber(i)
-            raw = block.text()
+            raw = block.text().replace("\u2028", "\n")
             if raw.strip():
                 has_text = True
             fmt = block.blockFormat()
@@ -1425,7 +1428,7 @@ class MainWindow(QMainWindow):
             while not it.atEnd():
                 frag = it.fragment()
                 if frag.isValid():
-                    text = frag.text()
+                    text = frag.text().replace("\u2028", "\n")
                     if text:
                         cf = frag.charFormat()
                         rid_val = cf.property(QTextCharFormat.Property.UserProperty)
