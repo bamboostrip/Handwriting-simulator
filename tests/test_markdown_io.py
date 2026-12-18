@@ -603,3 +603,37 @@ def test_link_bracket_pairing_preserves_nested_escape_code_and_quote_cases() -> 
 def test_excessive_nesting_is_reported_as_parse_error() -> None:
     with pytest.raises(ValueError, match="嵌套层级过深"):
         parse_markdown("> " * 1500 + "x\n", 36)
+
+
+def test_lone_backtick_in_opaque_inline_region_does_not_break_following_links() -> None:
+    """注释/公式/自动链接里的落单反引号不能干扰后续链接的方括号预配对。"""
+    assert texts(parse_markdown("前言 <!-- ` --> 见 [文档](https://e.com) 与 `代码`", 36)) == [
+        "前言  见 文档 与 代码",
+    ]
+    mi = parse_markdown("价格 $a`b$ 元，见 [文档](https://e.com) 与 `代码`", 36)
+    assert texts(mi) == ["价格 \\(a`b\\) 元，见 文档 与 代码"]
+    assert any("a`b" in w for w in mi.warnings)
+    assert texts(parse_markdown(r"前言 \(a`b\) 见 [文档](https://e.com) 与 `代码`", 36)) == [
+        "前言 \\(a`b\\) 见 文档 与 代码",
+    ]
+    assert texts(parse_markdown("前言 <!-- ` --> 见 ![图](https://e.com/a.png) 与 `代码`", 36)) == [
+        "前言  见 ［图片：图］ 与 代码",
+    ]
+    assert texts(parse_markdown("前言 <https://a.test/`> 见 [文档](https://e.com) 与 `代码`", 36)) == [
+        "前言 https://a.test/` 见 文档 与 代码",
+    ]
+    # 行内 HTML 标签属性里的反引号同样属于不透明区域。
+    assert texts(parse_markdown('前言 <span title="`"> 见 [文档](https://e.com) 与 `代码`', 36)) == [
+        "前言  见 文档 与 代码",
+    ]
+
+
+def test_single_line_leading_html_comment_preserves_trailing_text() -> None:
+    assert texts(parse_markdown("<!-- 注释 --> 正文内容", 36)) == ["正文内容"]
+    assert texts(parse_markdown("# 标题\n<!-- 注释 --> 正文内容", 36)) == ["标题", "正文内容"]
+    assert texts(parse_markdown("<!--a--><!--b-->正文", 36)) == ["正文"]
+    # 注释后面的 # 不是块级标题（注释在行首，后续内容仍是同行段落）。
+    assert texts(parse_markdown("<!-- 注释 --> # 仍是正文", 36)) == ["# 仍是正文"]
+    # 纯注释行仍隐藏；多行注释块行为不变。
+    assert texts(parse_markdown("<!-- 纯注释 -->\n正文", 36)) == ["正文"]
+    assert texts(parse_markdown("<!--\n隐藏\n# 也隐藏\n-->\n可见", 36)) == ["可见"]

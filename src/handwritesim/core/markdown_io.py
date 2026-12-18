@@ -103,8 +103,99 @@ def _matching_paren_ends(text: str) -> dict[int, int]:
     return matches
 
 
-def _matching_bracket_ends(text: str) -> dict[int, int]:
-    """一次扫描得到方括号配对，跳过转义与完整代码 span（与行内解析同口径）。"""
+def _mask_inline_opaque(text: str, *, allow_html: bool) -> str:
+    """把行内解析会整体跳过的区域替换为等长空格，保留所有下标。
+
+    注释、公式、自动链接和 HTML 标签内部的反引号/方括号不是 Markdown 语法；
+    方括号预扫描必须先遮掉它们，否则其中的落单反引号会把后面的正常链接
+    误并进一个“代码 span”。转义与完整代码 span 留给后续扫描跳过。
+    """
+    if (
+        "`" not in text
+        and "\\" not in text
+        and "$" not in text
+        and (not allow_html or "<" not in text)
+    ):
+        return text
+    chars = list(text)
+    n = len(text)
+    last_gt = text.rfind(">") if allow_html else -1
+
+    def hide(start: int, end: int) -> None:
+        chars[start:end] = [" "] * (end - start)
+
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] in "([":
+                close = ")" if text[i + 1] == "(" else "]"
+                j = text.find("\\" + close, i + 2)
+                if j != -1:
+                    hide(i, j + 2)
+                    i = j + 2
+                    continue
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 1 < n and text[i + 1] in r"!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~\\":
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            close = _MarkdownParser._find_backtick_close(text, i + run, run)
+            i = (close + run) if close is not None else (i + run)
+            continue
+        if ch == "$":
+            if i + 1 < n and text[i + 1] == "$":
+                end = text.find("$$", i + 2)
+                if end != -1 and _single_line_math(text[i + 2 : end]):
+                    hide(i, end + 2)
+                    i = end + 2
+                    continue
+                i += 2
+                continue
+            j = i + 1
+            found = -1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "$":
+                    found = j
+                    break
+                j += 1
+            if found != -1:
+                inner = text[i + 1 : found]
+                if inner and not inner[0].isspace() and not inner[-1].isspace():
+                    hide(i, found + 1)
+                    i = found + 1
+                    continue
+            i += 1
+            continue
+        if ch == "<" and allow_html:
+            if text.startswith("<!--", i):
+                end = text.find("-->", i + 4)
+                if end != -1:
+                    hide(i, end + 3)
+                    i = end + 3
+                    continue
+            end = _find_tag_end(text, i + 1) if i < last_gt else None
+            if end is not None and _looks_like_angle_markup(text, i, end):
+                hide(i, end + 1)
+                i = end + 1
+                continue
+        i += 1
+    return "".join(chars)
+
+
+def _matching_bracket_ends(text: str, *, allow_html: bool = True) -> dict[int, int]:
+    """一次扫描得到方括号配对，跳过主循环视为不透明的区域、转义与代码 span。"""
+    text = _mask_inline_opaque(text, allow_html=allow_html)
     matches: dict[int, int] = {}
     stack: list[int] = []
     i = 0
@@ -362,7 +453,11 @@ class _MarkdownParser:
                 out.append(line)
                 if "-->" not in stripped[4:]:
                     in_comment = True
-                paragraph_open = False
+                    paragraph_open = False
+                else:
+                    # 单行注释闭合后若同一行还有正文，该行开启了普通段落，
+                    # 不能把下一行紧邻的引用定义误当块首定义吞掉。
+                    paragraph_open = bool(stripped.split("-->", 1)[1].strip())
                 continue
             fm = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
             if fm:
@@ -481,14 +576,20 @@ class _MarkdownParser:
             # 原始 HTML 注释块（可在块首跨多行）：隐藏内容不能当 Markdown 解析。
             if indent < 4 and stripped.startswith("<!--"):
                 if "-->" in stripped[4:]:
-                    i += 1
+                    # 单行注释后的同行正文仍属于可见内容，交给下面的行内解析；
+                    # 只有纯注释行才整行跳过。
+                    if not stripped.split("-->", 1)[1].strip():
+                        i += 1
+                        continue
                 else:
                     i += 1
                     while i < n and "-->" not in lines[i]:
                         i += 1
                     if i < n:
                         i += 1
-                continue
+                    continue
+                # 单行注释带尾随正文：不 continue，继续按普通段落解析原行，
+                # _parse_inline 会跳过注释本身并保留后面的文字。
 
             # 缩进代码块（4 空格）——在其它块识别之前处理。
             if indent >= 4:
@@ -1330,7 +1431,7 @@ class _MarkdownParser:
             last_close_bracket = s.rfind("]")
             last_link_target = s.rfind("](")
             possible_closer_cache: dict[str, bool] = {}
-            link_brackets = _matching_bracket_ends(s) if "[" in s else {}
+            link_brackets = _matching_bracket_ends(s, allow_html=allow_html) if "[" in s else {}
             if "[" in s and "](" in s:
                 destination_ends, destination_quoted = _matching_destination_ends(s)
             else:
