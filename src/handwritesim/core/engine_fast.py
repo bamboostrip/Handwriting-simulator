@@ -440,6 +440,78 @@ def _split_text_rows(rows: np.ndarray) -> list[tuple[int, int]]:
     return groups
 
 
+def _assign_text_bands(
+    mask: np.ndarray,
+    line_ys: list[float],
+    bounds_by_line: dict[int, list[tuple[float, float]]],
+    font_size: float,
+    line_spacing: float,
+) -> list[tuple[np.ndarray | None, float]]:
+    """把连通行带按实际字形 bbox 归属到逻辑行。
+
+    旧实现用 ``band.top < yk + line_spacing/2`` 判定，行距很紧或字体 top
+    bearing 大于半行距时会把前面的行带错给下一行并丢掉最后一行；这里改为
+    与每行实际绘制的字形竖向包围盒求重叠（无重叠时取中心距离最近行）。
+    """
+    assigned = _assign_band_spans(mask, line_ys, bounds_by_line)
+    off_min = -0.85 * float(font_size) - 0.25 * line_spacing
+    off_max = 0.8 * line_spacing
+    lines: list[tuple[np.ndarray | None, float]] = []
+    for li, yk in enumerate(line_ys):
+        span = assigned.get(li)
+        if span is None:
+            lines.append((None, 0.0))
+        else:
+            s, e = span
+            off = min(max(float(s) - yk, off_min), off_max)
+            lines.append((mask[s:e], off))
+    return lines
+
+
+def _assign_band_spans(
+    mask: np.ndarray,
+    line_ys: list[float],
+    bounds_by_line: dict[int, list[tuple[float, float]]],
+) -> dict[int, tuple[int, int]]:
+    """按字形 bbox 重叠把连通行带映射到逻辑行，返回 {line_index: (s, e)}。"""
+    rows = np.any(mask, axis=1)
+    bands = _split_text_rows(rows)
+    assigned: dict[int, tuple[int, int]] = {}
+    for s, e in bands:
+        mid = (s + e) / 2.0
+        best_li: int | None = None
+        best_key: tuple[float, float] | None = None
+        for li, intervals in bounds_by_line.items():
+            if li < 0 or li >= len(line_ys) or not intervals:
+                continue
+            overlap = 0.0
+            dist = float("inf")
+            for y0, y1 in intervals:
+                if y1 <= y0:
+                    continue
+                lo = max(float(s), float(y0))
+                hi = min(float(e), float(y1))
+                if hi > lo:
+                    overlap += hi - lo
+                if y0 <= mid <= y1:
+                    d = 0.0
+                elif mid < y0:
+                    d = y0 - mid
+                else:
+                    d = mid - y1
+                dist = min(dist, d)
+            if not np.isfinite(dist):
+                continue
+            key = (overlap, -dist)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_li = li
+        if best_li is not None:
+            prev = assigned.get(best_li)
+            assigned[best_li] = (s, e) if prev is None else (min(prev[0], s), max(prev[1], e))
+    return assigned
+
+
 # ---------------------------------------------------------------------------
 # 多角色 Run 混排辅助
 # ---------------------------------------------------------------------------
@@ -643,32 +715,20 @@ def _layout_paragraph_plain(
     if sdt_overlay is not None:
         mask = mask | sdt_overlay
 
-    # 按行提取墨迹：先用连通行带分出每行墨迹组（行间距大于墨迹高度时
-    # 每行自成一带），再按顺序归属到各非空行，避免固定中点切分裁掉墨迹。
-    rows = np.any(mask, axis=1)
-    bands = _split_text_rows(rows)
-    lines: list[tuple[np.ndarray | None, float]] = []
-    bi = 0
-    # 墨迹相对绘制基线的合理窗口；下限放宽容纳 Above 小字悬浮带，
-    # 使所有行保持画布绝对位置；超出说明归属错位，钳制避免
-    # 某行被甩到远离其行槽的位置（如页顶残留）
-    off_min = -0.85 * float(params.font_size) - 0.25 * line_spacing
-    off_max = 0.8 * line_spacing
-    for yk in line_ys:
-        if bi < len(bands) and bands[bi][0] < yk + line_spacing / 2:
-            s = bands[bi][0]
-            e = bands[bi][1]
-            bi += 1
-            # 一行可能包含多个行带（Above 模式的小字重写悬浮在行顶上方），
-            # 全部归入该行合并提取，避免多余行带被丢弃
-            while bi < len(bands) and bands[bi][0] < yk + line_spacing / 2:
-                e = bands[bi][1]
-                bi += 1
-            off = min(max(float(s) - yk, off_min), off_max)
-            lines.append((mask[s:e], off))
-        else:
-            lines.append((None, 0.0))  # 空行：仅占用行节奏
-    return lines
+    # 按实际字形 bbox 将行带归属逻辑行（紧行距/大字 top bearing 下也稳定）。
+    bounds_by_line: dict[int, list[tuple[float, float]]] = {}
+    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x in chars:
+        font = base_font if size == font_size_int else resolve_font(size)
+        try:
+            bbox = font.getbbox(wrong_ch)
+            top = float(cy) + float(bbox[1])
+            bottom = float(cy) + float(bbox[3])
+            if bottom <= top:
+                top, bottom = float(cy), float(cy) + float(size)
+        except Exception:
+            top, bottom = float(cy), float(cy) + float(size)
+        bounds_by_line.setdefault(li, []).append((top, bottom))
+    return _assign_text_bands(mask, line_ys, bounds_by_line, float(params.font_size), line_spacing)
 
 
 def _layout_paragraph_mixed(
@@ -998,20 +1058,26 @@ def _layout_paragraph_mixed(
             union |= m
     else:
         union = np.zeros((canvas_h, width), dtype=bool)
-    rows = np.any(union, axis=1)
-    bands = _split_text_rows(rows)
+    bounds_by_line: dict[int, list[tuple[float, float]]] = {}
+    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold in chars:
+        font = char_font_and_size(run_idx, size)
+        try:
+            bbox = font.getbbox(wrong_ch)
+            top = float(cy) + float(bbox[1])
+            bottom = float(cy) + float(bbox[3])
+            if bottom <= top:
+                top, bottom = float(cy), float(cy) + float(size)
+        except Exception:
+            top, bottom = float(cy), float(cy) + float(size)
+        bounds_by_line.setdefault(li, []).append((top, bottom))
+    assigned = _assign_band_spans(union, line_ys, bounds_by_line)
     lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
-    bi = 0
     off_min = -0.85 * float(params.font_size) - 0.25 * line_spacing
     off_max = 0.8 * line_spacing
-    for yk in line_ys:
-        if bi < len(bands) and bands[bi][0] < yk + line_spacing / 2:
-            s = bands[bi][0]
-            e = bands[bi][1]
-            bi += 1
-            while bi < len(bands) and bands[bi][0] < yk + line_spacing / 2:
-                e = bands[bi][1]
-                bi += 1
+    for li, yk in enumerate(line_ys):
+        span = assigned.get(li)
+        if span is not None:
+            s, e = span
             off = min(max(float(s) - yk, off_min), off_max)
             # 为该行提取各 (角色,颜色) 切片
             band_dict: dict[tuple[int, str], np.ndarray] = {}
@@ -1025,7 +1091,26 @@ def _layout_paragraph_mixed(
     return lines
 
 
-def _runs_require_styled(paragraph: Paragraph) -> bool:
+def _role0_has_custom_style(params: HandwritingParams) -> bool:
+    """默认角色 0 是否带自定义样式；带样式时单 Run 不能回落忽略角色的 plain 路径。"""
+    role = next((r for r in params.effective_roles() if r.id == 0), None)
+    if role is None:
+        return False
+    return bool(
+        role.printed
+        or role.color is not None
+        or role.font_path
+        or role.font_size > 0
+        or role.font_size_sigma is not None
+        or role.word_spacing_sigma is not None
+        or role.line_spacing_sigma is not None
+        or role.perturb_x_sigma is not None
+        or role.perturb_y_sigma is not None
+        or role.perturb_theta_sigma is not None
+    )
+
+
+def _runs_require_styled(paragraph: Paragraph, params: HandwritingParams | None = None) -> bool:
     """段落是否含需要走 mixed 分层路径的 Run（样式/角色/字号/代码标记）。"""
     runs = paragraph.runs
     if runs is None or not any(r.text for r in runs):
@@ -1033,7 +1118,7 @@ def _runs_require_styled(paragraph: Paragraph) -> bool:
     if len(runs) > 1:
         return True
     r0 = runs[0]
-    return bool(
+    if (
         r0.role_id != 0
         or r0.color
         or r0.font_family
@@ -1041,7 +1126,9 @@ def _runs_require_styled(paragraph: Paragraph) -> bool:
         or r0.font_size
         or getattr(r0, "bold", False)
         or getattr(r0, "no_math", False)
-    )
+    ):
+        return True
+    return bool(params is not None and r0.role_id == 0 and _role0_has_custom_style(params))
 
 
 def _layout_paragraph(
@@ -1059,7 +1146,7 @@ def _layout_paragraph(
     if paragraph.runs is not None and any(r.text for r in paragraph.runs):
         # 若仅单 Run 且 role 0 且无自定义字体/字号/加粗/代码标记，可回落 plain
         # 以保持完全一致的随机数与像素级回归。
-        if not _runs_require_styled(paragraph):
+        if not _runs_require_styled(paragraph, params):
             r0 = paragraph.runs[0]
             plain_para = Paragraph(text=r0.text, align=paragraph.align, first_line_indent=paragraph.first_line_indent)
             return _layout_paragraph_plain(params, rand, plain_para, width, sdt=sdt)
@@ -1119,7 +1206,7 @@ def _grid_default_style(params: HandwritingParams) -> _GridCharStyle:
 
 def _grid_paragraphs_need_layers(params: HandwritingParams) -> bool:
     """段落格子是否必须按 (角色, 颜色) 分层（打印体/多 Run 样式）。"""
-    return any(_runs_require_styled(para) for para in params.paragraphs or [])
+    return any(_runs_require_styled(para, params) for para in params.paragraphs or [])
 
 
 def _grid_style_for_run(
@@ -1974,11 +2061,46 @@ class FastEngine:
             ls_fit = region.h / est_lines - rp.font_size
             if ls_fit > 0 and rp.line_spacing > ls_fit:
                 rp.line_spacing = ls_fit
+
+        # 区域显式覆盖必须优先于角色继承（混排段落/分层绘制读的是 roles）。
+        # 在区域局部参数上拷贝角色并写入覆盖值；打印体区域所有角色统一
+        # 提升为 printed，使多 Run 段落保留颜色但零扰动、零 SDT/ink。
+        local_roles: list[HandwritingRole] = []
+        for original in params.effective_roles():
+            lr = copy.copy(original)
+            if region.color is not None:
+                lr.color = region.color
+            if region.font_path:
+                lr.font_path = region.font_path
+            if region.font_size > 0:
+                lr.font_size = region.font_size
+            if region.font_size_sigma is not None:
+                lr.font_size_sigma = region.font_size_sigma
+            if region.word_spacing_sigma is not None:
+                lr.word_spacing_sigma = region.word_spacing_sigma
+            if region.line_spacing_sigma is not None:
+                lr.line_spacing_sigma = region.line_spacing_sigma
+            if region.perturb_x_sigma is not None:
+                lr.perturb_x_sigma = region.perturb_x_sigma
+            if region.perturb_y_sigma is not None:
+                lr.perturb_y_sigma = region.perturb_y_sigma
+            if region.perturb_theta_sigma is not None:
+                lr.perturb_theta_sigma = region.perturb_theta_sigma
+            if is_printed:
+                lr.printed = True
+                lr.word_spacing_sigma = 0
+                lr.line_spacing_sigma = 0
+                lr.font_size_sigma = 0
+                lr.perturb_x_sigma = 0
+                lr.perturb_y_sigma = 0
+                lr.perturb_theta_sigma = 0.0
+            local_roles.append(lr)
+        rp.roles = local_roles
         return rp
 
     def _is_mixed(self, params: HandwritingParams) -> bool:
         """判断主段落是否含多角色混排（任一段含 runs 且颜色/角色多样）。"""
-        return any(_runs_require_styled(p) for p in params.paragraphs or [])
+        return any(_runs_require_styled(p, params) for p in params.paragraphs or [])
 
     def _main_page_masks(
         self, params: HandwritingParams, width: int, height: int
@@ -2113,7 +2235,7 @@ class FastEngine:
             region_layers: dict[tuple[int, str], np.ndarray] | None = None
             if rp.paragraphs:
                 # 检测区域段落是否混排
-                mixed = any(_runs_require_styled(p) for p in rp.paragraphs or [])
+                mixed = any(_runs_require_styled(p, rp) for p in rp.paragraphs or [])
                 if mixed:
                     masks_mixed = list(
                         self._paragraph_page_masks_mixed(rp, rw, layout_h, rand=rand, sdt=region_sdt)
@@ -2155,7 +2277,7 @@ class FastEngine:
             ) in enumerate(entries):
                 if page_index != target_page or not mask.any():
                     continue
-                if not printed and region_layers:
+                if region_layers:
                     self._draw_region_layers(
                         canvas,
                         rp,
@@ -2357,13 +2479,16 @@ class FastEngine:
         page_canvas = np.zeros((height, width), dtype=bool)
         yielded = False
         draw_y = float(top) + lead
+        lines_on_page = 0
         for band, off in all_lines:
-            # 与纯文本路径一致：每行（含空行）开始前检查是否越页底
-            if draw_y > limit and page_canvas.any():
+            # 与纯文本路径一致：前导空行也占行位；只要本页已排过行（即使仍是
+            # 空白），越过页底就应换页，否则后续真实文字会被推到画布外丢掉。
+            if draw_y > limit and (page_canvas.any() or lines_on_page > 0):
                 yield page_canvas
                 yielded = True
                 page_canvas = np.zeros((height, width), dtype=bool)
                 draw_y = float(top) + lead
+                lines_on_page = 0
             if band is not None:
                 row0 = int(round(draw_y + off))
                 ys, xs = np.nonzero(band)
@@ -2371,6 +2496,7 @@ class FastEngine:
                 # 裁掉越界行（负索引会回绕到页底产生鬼影）
                 valid = (rows >= 0) & (rows < height)
                 page_canvas[rows[valid], xs[valid]] = True
+            lines_on_page += 1
             draw_y += line_spacing
         if page_canvas.any() or not yielded:
             yield page_canvas
@@ -2429,12 +2555,14 @@ class FastEngine:
         page_dict: dict[tuple[int, str], np.ndarray] = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
         yielded = False
         draw_y = float(top) + lead
+        lines_on_page = 0
         for band_dict, off in all_lines:
-            if draw_y > limit and any(v.any() for v in page_dict.values()):
+            if draw_y > limit and (any(v.any() for v in page_dict.values()) or lines_on_page > 0):
                 yield page_dict
                 yielded = True
                 page_dict = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
                 draw_y = float(top) + lead
+                lines_on_page = 0
             if band_dict is not None:
                 for key in list(band_dict.keys()):
                     if key not in page_dict:
@@ -2446,6 +2574,7 @@ class FastEngine:
                     rows = row0 + ys
                     valid = (rows >= 0) & (rows < height)
                     page_dict[key][rows[valid], xs[valid]] = True
+            lines_on_page += 1
             draw_y += line_spacing
         if any(v.any() for v in page_dict.values()) or not yielded:
             yield page_dict

@@ -11,7 +11,14 @@ from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from handwritesim.core.grid import GridLayout
-from handwritesim.core.models import HandwritingParams, InkParams, Paragraph, TextRegion, TextRun
+from handwritesim.core.models import (
+    HandwritingParams,
+    HandwritingRole,
+    InkParams,
+    Paragraph,
+    TextRegion,
+    TextRun,
+)
 from handwritesim.gui.main_window import MainWindow
 
 _FONTS = (
@@ -351,3 +358,60 @@ def test_markdown_button_present_in_import_group(window) -> None:
     ui.btn_import_markdown.clicked.connect(lambda: called.append(True))
     ui.btn_import_markdown.click()
     assert called == [True]
+
+
+def test_gui_preserves_large_sigma_and_miswrite_rate_and_rejects_bad_enum_atomically(window) -> None:
+    params = window.collect_params()
+    params.miswrite_rate = 0.5
+    params.line_spacing_sigma = 150
+    params.word_spacing_sigma = 120
+    params.font_size_sigma = 110
+    params.perturb_x_sigma = 140
+    params.perturb_y_sigma = 130
+    window.apply_params(params)
+    got = window.collect_params()
+    assert got.miswrite_rate == pytest.approx(0.5)
+    assert (got.line_spacing_sigma, got.word_spacing_sigma, got.font_size_sigma,
+            got.perturb_x_sigma, got.perturb_y_sigma) == (150, 120, 110, 140, 130)
+
+    before_font = window._ui.lineEdit.text()
+    before_size = window._ui.lineEdit_9.text()
+    bad = window.collect_params()
+    bad.font_path = "C:/Windows/Fonts/simsun.ttc"
+    bad.font_size = 77
+    bad.miswrite_strikeout_style = "bogus"
+    with pytest.raises(HandwritingParams.ValidationError, match="涂改方式"):
+        window.apply_params(bad)
+    assert window._ui.lineEdit.text() == before_font
+    assert window._ui.lineEdit_9.text() == before_size
+
+
+def test_downsample_scales_multipage_backgrounds_role_spacing_and_tiny_region_font(window, tmp_path: Path) -> None:
+    big1 = tmp_path / "page1.png"
+    big2 = tmp_path / "page2.png"
+    Image.new("RGB", (5000, 200), "white").save(big1)
+    Image.new("RGB", (5000, 200), "white").save(big2)
+    params = window.collect_params()
+    params.background_path = str(big1)
+    params.background_pages = [str(big1), str(big2)]
+    params.font_size = 100
+    params.roles = [HandwritingRole(
+        id=2, word_spacing=40, line_spacing=60,
+        word_spacing_sigma=8, line_spacing_sigma=10,
+    )]
+    params.regions = [TextRegion(x=5, y=5, w=50, h=40, text="永", font_size=1, role_id=2)]
+    params.paragraphs = [Paragraph(runs=[TextRun(text="永", role_id=2)])]
+    window._preview_max_width = 1000
+    preview = window._downsample_preview(params)
+    scale = 1000 / 5000
+    assert preview.background_pages and len(preview.background_pages) == 2
+    for thumb in preview.background_pages:
+        assert Path(thumb).is_file()
+        with Image.open(thumb) as im:
+            assert im.size == (1000, 40)
+    role = preview.roles[0]
+    assert role.word_spacing == pytest.approx(40 * scale)
+    assert role.line_spacing == pytest.approx(60 * scale)
+    assert role.word_spacing_sigma == pytest.approx(8 * scale)
+    assert role.line_spacing_sigma == pytest.approx(10 * scale)
+    assert preview.regions[0].font_size == 1

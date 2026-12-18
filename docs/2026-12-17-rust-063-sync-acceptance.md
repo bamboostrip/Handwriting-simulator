@@ -13,7 +13,7 @@
 | M0 基线（`main@6f7263d`） | `289 passed, 1 skipped in 40.17s`（记录见 `docs/2026-12-17-baseline-pytest.txt`） |
 | Phase 1 后阶段性全量 | `417 passed, 1 skipped in 42.31s` |
 | 首次最终全量 | `420 passed, 1 skipped in 44.54s`（唯一 skip 为仓库原有跳过项） |
-| Review 加固后全量 | **`450 passed, 1 skipped in 25.06s`**（补齐后续边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
+| Review 加固后全量 | **`461 passed, 1 skipped in 28.61s`**（补齐第五轮边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
 | Windows 打包 | `build.ps1` 成功；`dist/HandWriteSim.exe` ≈59.6 MB + `dist/HandWriteSim-windows-x86_64.zip`；打包 GUI 以 `QT_QPA_PLATFORM=offscreen` 启动后稳定运行（随后清理进程） |
 
 **默认行为回归**：不启用 `grid` / `sdt_enabled` / `ink` 时，旧预设与旧渲染路径保持原行为；关闭/无效果 ink 时与旧输出逐像素一致，并已用开关对照测试锁定。
@@ -90,6 +90,10 @@
 - **第二轮复核补充**：Markdown 中 `1 < 2 $$x$$ 3 > 2` 这类比较式里的 `<` 不再被误吞成 HTML 标签，`$$` 公式与 `<p>` 仍能正确识别；表格遇后续块级起始行及时结束；单 Run 默认样式、`Paragraph.text` 为空的段落/区域改由 Run 文本排版，不再因回落 plain 丢字；仅含 `region.paragraphs`（`region.text` 为空）的区域也计入导出校验的正文内容。
 - **第三轮复核补充**：修复极窄区域/超大首行缩进/过窄边距/过矮页面下 plain、mixed、纯文本排版首行零进度导致同一行无限重排或分页无限产出的问题（首行放不下时退回首行缩进并保证每行至少消费一个可见字符，正常排版不变）；修复区域段落 `runs` 经 `to_dict/from_dict` 退化为 `dict` 导致 `plain_text`/渲染抛出 `AttributeError`；修复资产根内 SDT 目录包便携保存后因 `from_portable_path` 只接受文件而无法解析；损坏 zip 解压抛出的 `zlib.error/EOFError` 等统一回退单字字体；GUI `apply_params` 校验 `sdt_enabled/sdt_pack_path` 类型，`_collect_paragraphs` 保留单 Run 的非字号字体/文件/加粗样式，降采样区域保留 `table_index`。
 - **第四轮复核补充**：HTML/自动链接判定升级为完整标签语法校验，修复无空格的字母比较式（`x<y $$z$$ >w`、`a<b <p>丙</p>`）仍被误当标签导致公式/段落标记丢失，同时保留带引号属性、闭合标签、注释与声明；表格要求分隔行含 `|` 且表头与分隔行列数一致（列数不一致不再强行补列伪装表格），数据行多余单元格按 GFM 截断；全局 `font_size < 1` 在校验阶段拒绝，避免 Pillow `truetype(size=0)` 抛裸 `ValueError`；`id=1` 打印体语义在自定义 roles 漏列 id=1 时也于 mixed/grid/region 一致生效；GUI 用段内 U+2028 行分隔符保留多行代码块/硬换行段落，编辑器往返不再被 Qt 拆成多个 Paragraph；`Paragraph.plain_text()` 对空 runs 一致回退 `text`。
+- **第五轮复核补充（子代理审计 + 根代理复核）**：
+  - **Markdown / CLI**：强调/删除线按 flanking、转义、代码 span 约束配对，修复 `a * b * c`、`_private_var` 误删标记；行内代码首尾空格与尾部反斜杠不再被裁剪/误判硬换行；未闭合块级 `$$` 回落普通文本不吞后续标题正文；块首多行 HTML 注释不再泄漏隐藏内容/标题；表格单元格内显示公式保留 `\[…\]` 并 warning；链接 label 内代码 span 的 `]` 不再破坏链接识别；独立 `<noindent>` 跨空行仍生效；未匹配 `<`/`[` 扫描消除二次复杂度（8000 个分隔符从秒级降至约 10ms 量级）；CLI 空 Markdown 不再回落渲染被忽略的位置参数文本。
+  - **引擎**：段落路径前导空行按纯文本语义推进分页，不再把后续真实文本推出画布；空行推进/紧行距按实际字形 bbox 归属墨迹带，修复 `msyh`、`line_spacing=0` 时最后一行丢失及行归属错位；打印体区域多 Run 段落走分层绘制保留各 Run 颜色且零扰动/不进 ink；区域显式颜色、字体、字号、扰动/σ 覆盖在混排段落/区域分层中优先于角色继承；自定义角色 0 的单 Run 不再回落 plain（颜色/字体/打印体隔离/零扰动在段落与格子路径一致）；角色/区域的非零小数 `<1` 字号在校验阶段拒绝，避免 Pillow `truetype(size=0)`。
+  - **GUI / 模型 / CLI**：Run 颜色经编辑器往返与 DOCX 导入不再丢失；sigma 控件扩展至合法大值范围，`miswrite_rate` 滑块覆盖 0~100%，回填不再静默截断；多页底图预览全部页等比缩放，角色字距/行距/σ 同步缩放，非零微小区域字号至少保留 1；角色负 `word_spacing`/`line_spacing` 校验拒绝；`from_dict` 未知嵌套字段与校验容器/元素类型统一为 `ValidationError`，全局数值拒绝 NaN/Inf/布尔/字符串；非法 `miswrite_*` 枚举在 `apply_params` 修改 UI 前原子拒绝；CLI 缺失/损坏预设或 DOCX 给出可读错误码，`--save-preset` 仅在内容校验与生成成功后落盘。
 
 ## 4. 复现命令
 

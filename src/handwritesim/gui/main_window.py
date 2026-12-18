@@ -540,6 +540,11 @@ class MainWindow(QMainWindow):
                         cfmt.setFont(f)
                     if getattr(run, "no_math", False):
                         cfmt.setProperty(QTextCharFormat.Property.UserProperty + 5, True)
+                    if run.color:
+                        cfmt.setProperty(QTextCharFormat.Property.UserProperty + 6, run.color)
+                        qc = QtGui.QColor(run.color)
+                        if qc.isValid():
+                            cfmt.setForeground(qc)
                     cursor.setCharFormat(cfmt)
                     # U+2028 在同一个 QTextBlock 内换行并保持块级格式；普通 \n 会被
                     # Qt 拆成多个 block，让多行代码块/软换行段落在收集时被拆散、
@@ -1454,7 +1459,13 @@ class MainWindow(QMainWindow):
                         file_val = cf.property(QTextCharFormat.Property.UserProperty + 3)
                         bold_val = cf.property(QTextCharFormat.Property.UserProperty + 4)
                         no_math_val = cf.property(QTextCharFormat.Property.UserProperty + 5)
+                        color_val = cf.property(QTextCharFormat.Property.UserProperty + 6)
                         no_math = bool(no_math_val) if no_math_val not in (None, "") else False
+                        color = (
+                            str(color_val).strip()
+                            if isinstance(color_val, str) and color_val.strip()
+                            else None
+                        )
                         fam = str(fam_val).strip() if isinstance(fam_val, str) and fam_val else None
                         try:
                             if isinstance(size_val, (int, float)) and not isinstance(size_val, bool) and size_val > 0:
@@ -1502,10 +1513,10 @@ class MainWindow(QMainWindow):
                                 except Exception:
                                     pass
                         # 合并连续同 role+字体+加粗 的片段
-                        if runs and runs[-1].role_id == rid and runs[-1].font_family == fam and runs[-1].font_size == fsize and runs[-1].font_file == ffile and getattr(runs[-1], "bold", False) == is_bold and getattr(runs[-1], "no_math", False) == no_math:
+                        if runs and runs[-1].role_id == rid and runs[-1].color == color and runs[-1].font_family == fam and runs[-1].font_size == fsize and runs[-1].font_file == ffile and getattr(runs[-1], "bold", False) == is_bold and getattr(runs[-1], "no_math", False) == no_math:
                             runs[-1].text += text
                         else:
-                            runs.append(TextRun(text=text, role_id=rid, font_family=fam, font_size=fsize, font_file=ffile, bold=is_bold, no_math=no_math))
+                            runs.append(TextRun(text=text, role_id=rid, color=color, font_family=fam, font_size=fsize, font_file=ffile, bold=is_bold, no_math=no_math))
                 it += 1
             # 若块无有效 fragment（如空行），构造空 text
             if not runs:
@@ -1524,6 +1535,7 @@ class MainWindow(QMainWindow):
                 and not runs[0].font_family
                 and not runs[0].font_file
                 and not getattr(runs[0], "bold", False)
+                and not runs[0].color
             ):
                 paras.append(Paragraph(text=raw, align=align, first_line_indent=int(fmt.textIndent()), runs=None))
             else:
@@ -1536,6 +1548,16 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _validate_ui_preset_fields(p: HandwritingParams) -> None:
         """回填前检查新字段类型/范围，避免 QSpinBox 范围截断把非法预设悄悄改值。"""
+        if p.miswrite_rewrite_mode not in ("above", "rewrite"):
+            raise HandwritingParams.ValidationError(
+                f"未知重写方式：{p.miswrite_rewrite_mode!r}，可选 above/rewrite"
+            )
+        if p.miswrite_strikeout_style not in ("line", "double_line", "slash", "cross"):
+            raise HandwritingParams.ValidationError(
+                f"未知涂改方式：{p.miswrite_strikeout_style!r}，可选 line/double_line/slash/cross"
+            )
+        if not 0.0 <= p.miswrite_rate <= 1.0:
+            raise HandwritingParams.ValidationError("miswrite_rate 必须在 0~1 之间")
         if p.grid is not None:
             if not isinstance(p.grid, GridLayout):
                 raise HandwritingParams.ValidationError("预设中的 grid 必须是 GridLayout 或 null")
@@ -1880,9 +1902,22 @@ class MainWindow(QMainWindow):
         cache_dir.mkdir(parents=True, exist_ok=True)
         thumb_path = cache_dir / "bg_preview.png"
         thumb.save(thumb_path)
+        thumb_pages: list[str] | None = None
+        if params.background_pages:
+            # 多页文档底图也必须一起缩放；否则引擎仍读取原始大图，
+            # 而字号/区域/grid 已按首图缩小，预览比例与坐标换算都会失真。
+            thumb_pages = []
+            for bg_index, page_path in enumerate(params.background_pages):
+                with Image.open(page_path) as page_bg:
+                    page_thumb = page_bg.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                page_thumb_path = cache_dir / f"bg_preview_{bg_index}.png"
+                page_thumb.save(page_thumb_path)
+                thumb_pages.append(str(page_thumb_path))
 
         preview = copy.copy(params)
         preview.background_path = str(thumb_path)
+        if thumb_pages is not None:
+            preview.background_pages = thumb_pages
         # 保留浮点缩放值（不取整）：各参数独立取整会产生每行 ≤1px 的
         # 舍入误差并随行数累积，导致预览文字与背景行线逐渐错位。
         # 导出仍使用原始整数参数，不受影响。
@@ -1898,11 +1933,19 @@ class MainWindow(QMainWindow):
                 if nr.font_size:
                     nr.font_size = max(1, round(nr.font_size * scale))
                 if nr.font_size_sigma is not None:
-                    nr.font_size_sigma = max(0, round(nr.font_size_sigma * scale))
+                    nr.font_size_sigma = max(0.0, float(nr.font_size_sigma) * scale)
+                if nr.word_spacing is not None:
+                    nr.word_spacing = max(0.0, float(nr.word_spacing) * scale)
+                if nr.line_spacing is not None:
+                    nr.line_spacing = max(0.0, float(nr.line_spacing) * scale)
+                if nr.word_spacing_sigma is not None:
+                    nr.word_spacing_sigma = max(0.0, float(nr.word_spacing_sigma) * scale)
+                if nr.line_spacing_sigma is not None:
+                    nr.line_spacing_sigma = max(0.0, float(nr.line_spacing_sigma) * scale)
                 if nr.perturb_x_sigma is not None:
-                    nr.perturb_x_sigma = max(0, round(nr.perturb_x_sigma * scale))
+                    nr.perturb_x_sigma = max(0.0, float(nr.perturb_x_sigma) * scale)
                 if nr.perturb_y_sigma is not None:
-                    nr.perturb_y_sigma = max(0, round(nr.perturb_y_sigma * scale))
+                    nr.perturb_y_sigma = max(0.0, float(nr.perturb_y_sigma) * scale)
                 preview.roles.append(nr)
         if params.paragraphs:
             preview.paragraphs = []
@@ -1940,7 +1983,7 @@ class MainWindow(QMainWindow):
                     highlight=r.highlight,
                     font_path=r.font_path,
                     printed=r.printed,
-                    font_size=round(r.font_size * scale) if r.font_size else 0,
+                    font_size=max(1, round(r.font_size * scale)) if r.font_size else 0,
                     page=r.page,
                     align=r.align,
                     indent_em=r.indent_em,

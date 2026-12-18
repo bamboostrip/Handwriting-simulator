@@ -10,7 +10,14 @@ import pytest
 from PIL import Image
 
 from handwritesim.core.engine import HandwritingEngine
-from handwritesim.core.models import HandwritingParams, Paragraph, TextRegion, TextRun
+from handwritesim.core.models import (
+    HandwritingParams,
+    HandwritingRole,
+    InkParams,
+    Paragraph,
+    TextRegion,
+    TextRun,
+)
 
 _FONTS = (
     r"C:\Windows\Fonts\msyh.ttc",
@@ -480,3 +487,91 @@ def test_zero_font_size_is_a_validation_error(tmp_path: Path) -> None:
     params.font_size = 0
     with pytest.raises(HandwritingParams.ValidationError, match="font_size"):
         params.validate()
+
+    # 区域/角色字号 0 表示继承，但 (0, 1) 的小数不能让 Pillow 取整成 0 字号。
+    params = _params(tmp_path, "")
+    params.regions = [
+        TextRegion(x=5, y=5, w=80, h=40, text="永", font_size=0.5)
+    ]
+    with pytest.raises(HandwritingParams.ValidationError, match="至少 1"):
+        params.validate(require_text=False)
+
+
+def test_paragraph_leading_blank_lines_advance_pages_like_plain_text(tmp_path: Path) -> None:
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (200, 150), "white").save(bg)
+    base = dict(
+        font_path=_font(), background_path=str(bg), font_size=30, line_spacing=20,
+        top_margin=10, bottom_margin=10, left_margin=10, right_margin=10,
+        word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+        perturb_x_sigma=0, perturb_y_sigma=0, perturb_theta_sigma=0,
+    )
+    text = "\n\n\n\n永"
+
+    def inks(params):
+        return [int((np.asarray(im.convert("L")) < 128).sum()) for im in HandwritingEngine(seed=1).generate(params)]
+
+    plain = inks(HandwritingParams(**base, text=text))
+    para = inks(HandwritingParams(**base, paragraphs=[Paragraph(text=text)]))
+    mixed = inks(HandwritingParams(**base, paragraphs=[Paragraph(text="", runs=[TextRun(text=text, role_id=0, color="#123456")])]))
+    assert plain == para == mixed
+    assert len(plain) >= 2 and plain[-1] > 0
+
+
+def test_tight_line_spacing_keeps_last_paragraph_line(tmp_path: Path) -> None:
+    """msyh 字形 top bearing 大于半行距时，最后一行带不能被归属逻辑丢弃。"""
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (300, 260), "white").save(bg)
+    font = r"C:\Windows\Fonts\msyh.ttc"
+    if not os.path.exists(font):
+        pytest.skip("未找到 msyh.ttc")
+    base = dict(
+        font_path=font, background_path=str(bg), font_size=40, line_spacing=0, word_spacing=0,
+        top_margin=30, bottom_margin=30, left_margin=30, right_margin=30,
+        word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+        perturb_x_sigma=0, perturb_y_sigma=0, perturb_theta_sigma=0,
+    )
+    text = "gggg\ngggg\ngggg\ngggg"
+
+    def ink(params):
+        return int((np.asarray(HandwritingEngine(seed=1).render_preview(params).convert("L")) < 128).sum())
+
+    plain = ink(HandwritingParams(**base, text=text))
+    para = ink(HandwritingParams(**base, paragraphs=[Paragraph(text=text)]))
+    mixed = ink(HandwritingParams(**base, paragraphs=[Paragraph(text="", runs=[TextRun(text=text, role_id=0, color="#123456")])]))
+    assert plain > 0 and para == plain and mixed == plain
+
+
+def test_role0_single_run_keeps_custom_color_printed_semantics_and_region_layers(tmp_path: Path) -> None:
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (400, 300), "white").save(bg)
+    roles = [
+        HandwritingRole(id=0, color="#cc0000", printed=True),
+        HandwritingRole(id=1, color="#333333", printed=True),
+    ]
+    params = HandwritingParams(
+        font_path=_font(), background_path=str(bg), font_size=40, roles=roles,
+        word_spacing_sigma=10, line_spacing_sigma=10, font_size_sigma=10,
+        perturb_x_sigma=10, perturb_y_sigma=10, perturb_theta_sigma=0.5, miswrite_rate=0.5,
+        ink=InkParams(enabled=True, elasticity=1.0, density_jitter=0.5),
+        paragraphs=[Paragraph(text="", runs=[TextRun(text="永永", role_id=0)])],
+    )
+    a1 = np.asarray(HandwritingEngine(seed=1).render_preview(params).convert("RGB"))
+    a2 = np.asarray(HandwritingEngine(seed=2).render_preview(params).convert("RGB"))
+    assert np.array_equal(a1, a2), "打印角色 0 的单 Run 必须零扰动且不进入 ink"
+    assert int(((a1 == [204, 0, 0]).all(axis=2)).sum()) > 100
+
+    # 打印区域的多 Run 段落在分层后仍保留各 Run 颜色。
+    params = HandwritingParams(
+        font_path=_font(), background_path=str(bg), font_size=40,
+        regions=[TextRegion(
+            x=10, y=10, w=360, h=180, font_size=40, printed=True,
+            paragraphs=[Paragraph(runs=[
+                TextRun("永", role_id=0, color="#cc0000"),
+                TextRun("国", role_id=0, color="#0044cc"),
+            ])],
+        )],
+    )
+    rgb = np.asarray(HandwritingEngine(seed=1).render_preview(params).convert("RGB"))
+    assert int(((rgb == [204, 0, 0]).all(axis=2)).sum()) > 50
+    assert int(((rgb == [0, 68, 204]).all(axis=2)).sum()) > 50

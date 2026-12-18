@@ -187,3 +187,22 @@ def test_cli_markdown_missing_file_fails_cleanly(tmp_path: Path) -> None:
         "--out", str(tmp_path / "out"),
     ])
     assert ret != 0
+
+
+def test_cli_empty_markdown_does_not_fall_back_to_positional_text(tmp_path: Path, capsys) -> None:
+    md = tmp_path / "empty.md"
+    md.write_text("<!-- nothing -->\n\n<newpage>\n", encoding="utf-8")
+    out_dir = tmp_path / "out_empty"
+    ret = cli.main([
+        "--markdown", str(md), "SHOULD_NOT_APPEAR", "--font", _font(), "--out", str(out_dir),
+    ])
+    assert ret == 2
+    assert not list(out_dir.glob("*.png"))
+    assert "没有可导入的正文内容" in capsys.readouterr().err
+
+
+def test_cli_missing_preset_and_docx_return_clean_errors(tmp_path: Path, capsys) -> None:
+    assert cli.main(["--preset", str(tmp_path / "missing.json"), "abc"]) == 2
+    assert "读取预设失败" in capsys.readouterr().err
+    assert cli.main(["--docx", str(tmp_path / "missing.docx"), "--font", _font()]) == 2
+    assert "docx 导入失败" in capsys.readouterr().err

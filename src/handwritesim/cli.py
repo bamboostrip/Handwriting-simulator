@@ -135,7 +135,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 载入预设作为基础参数
     if args.preset:
-        params = presets.load(args.preset)
+        try:
+            params = presets.load(args.preset)
+        except Exception as exc:  # noqa: BLE001
+            print(f"读取预设失败：{exc}", file=sys.stderr)
+            return 2
     else:
         params = HandwritingParams()
 
@@ -171,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 段落化：优先 docx，其次 Markdown，最后纯文本
     if args.docx:
-        params.paragraphs = load_paragraphs(args.docx, params.font_size)
+        try:
+            params.paragraphs = load_paragraphs(args.docx, params.font_size)
+        except Exception as exc:  # noqa: BLE001
+            print(f"docx 导入失败：{exc}", file=sys.stderr)
+            return 2
     elif args.markdown:
         try:
             imported = load_markdown(args.markdown, params.font_size)
@@ -181,8 +189,20 @@ def main(argv: list[str] | None = None) -> int:
         params.paragraphs = imported.paragraphs
         for warning in imported.warnings:
             print(f"Markdown 提示：{warning}", file=sys.stderr)
+        if not imported.paragraphs:
+            # Markdown 已显式指定：空内容不能回落去渲染被忽略的位置参数文本。
+            print("Markdown 导入失败：文件没有可导入的正文内容", file=sys.stderr)
+            return 2
     elif args.text:
         params.paragraphs = None
+
+    if not args.docx and not args.markdown and not args.text:
+        print("错误：未提供文本、docx 或 Markdown（可用位置参数、--docx 或 --markdown）", file=sys.stderr)
+        return 2
+
+    if not params.font_path:
+        print("错误：未指定字体文件（请使用 --font 或在预设中包含 font_path）", file=sys.stderr)
+        return 2
 
     # 背景：显式指定 > 预设已有背景 > 生成纯白背景
     if args.background:
@@ -193,17 +213,6 @@ def main(argv: list[str] | None = None) -> int:
         bg_path.parent.mkdir(parents=True, exist_ok=True)
         bg.save(bg_path)
         params.background_path = str(bg_path)
-
-    if args.save_preset:
-        presets.save(args.save_preset, params)
-
-    if not args.docx and not args.markdown and not args.text:
-        print("错误：未提供文本、docx 或 Markdown（可用位置参数、--docx 或 --markdown）", file=sys.stderr)
-        return 2
-
-    if not params.font_path:
-        print("错误：未指定字体文件（请使用 --font 或在预设中包含 font_path）", file=sys.stderr)
-        return 2
 
     engine = HandwritingEngine()
     try:
@@ -227,6 +236,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"生成失败：{exc}", file=sys.stderr)
         return 1
+    if args.save_preset:
+        try:
+            presets.save(args.save_preset, params)
+        except Exception as exc:  # noqa: BLE001
+            print(f"保存预设失败：{exc}", file=sys.stderr)
+            return 1
     return 0
 
 

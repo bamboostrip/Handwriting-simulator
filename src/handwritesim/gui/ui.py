@@ -1578,12 +1578,15 @@ class Ui_Form(object):
         self.spinBox_4.setObjectName("spinBox_4")
         self.spinBox_4.setProperty("value", 4)
         gp.addWidget(self.spinBox_4, 1, 1)
+        for sb in (self.spinBox, self.spinBox_2, self.spinBox_3, self.spinBox_4, self.spinBox_5):
+            sb.setRange(0, 1000000)
         self.label_perturb_theta = QtWidgets.QLabel(self.group_perturb)
         gp.addWidget(self.label_perturb_theta, 2, 0)
         self.doubleSpinBox_6 = NoWheelDoubleSpinBox(self.group_perturb)
         self.doubleSpinBox_6.setObjectName("doubleSpinBox_6")
         self.doubleSpinBox_6.setSingleStep(0.01)
         self.doubleSpinBox_6.setProperty("value", 0.05)
+        self.doubleSpinBox_6.setRange(0.0, 1000.0)
         gp.addWidget(self.doubleSpinBox_6, 2, 1)
         gp.setColumnStretch(1, 1)
         body_sim.addWidget(self.group_perturb)
@@ -1596,7 +1599,7 @@ class Ui_Form(object):
         gmw.addWidget(self.label_miswrite_rate, 0, 0)
         self.miswrite_rate_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal, self.group_miswrite)
         self.miswrite_rate_slider.setObjectName("miswrite_rate_slider")
-        self.miswrite_rate_slider.setRange(0, 300)  # 0~30%，步进 0.1%
+        self.miswrite_rate_slider.setRange(0, 1000)  # 0~100%，步进 0.1%
         self.miswrite_rate_slider.setValue(0)
         gmw.addWidget(self.miswrite_rate_slider, 0, 1)
         self.label_miswrite_rate_value = QtWidgets.QLabel(self.group_miswrite)

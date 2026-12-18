@@ -444,3 +444,43 @@ def test_table_body_extra_cells_are_truncated_to_header_columns() -> None:
     """数据行比表头多出的单元格不应凭空扩展出新列。"""
     mi = parse_markdown("| A | B |\n| --- | --- |\n| 1 | 2 | 3 |\n| x |\n", 36)
     assert texts(mi) == ["A │ B", "──┼──", "1 │ 2", "x │  "]
+
+
+def test_literal_emphasis_markers_and_inline_code_space_edges() -> None:
+    assert texts(parse_markdown("a * b * c", 36)) == ["a * b * c"]
+    assert texts(parse_markdown("_private_var", 36)) == ["_private_var"]
+    assert texts(parse_markdown("*a \\* b*", 36)) == ["a * b"]
+    assert texts(parse_markdown("`  a`", 36)) == ["  a"]
+    assert texts(parse_markdown("`a  `", 36)) == ["a  "]
+    # 代码 span 的尾部反斜杠/空格属于代码内容，不触发硬换行或裁切。
+    mi = parse_markdown("`a\\`\nb\n", 36)
+    assert mi.paragraphs[0].runs and mi.paragraphs[0].runs[0].text == "a\\"
+    mi2 = parse_markdown("`a  `\nb\n", 36)
+    assert mi2.paragraphs[0].runs and mi2.paragraphs[0].runs[0].text == "a  "
+    # 两个源码反斜杠 + 换行 = 一个字面反斜杠 + 软换行，不是硬换行。
+    assert texts(parse_markdown("a\\\\\nb\n", 36)) == ["a\\ b"]
+
+
+def test_unclosed_display_math_multiline_comment_and_standalone_noindent() -> None:
+    mi = parse_markdown("$$ budget\n\n# Next\n\nBody\n", 36)
+    assert texts(mi) == ["$$ budget", "Next", "Body"]
+    assert mi.paragraphs[1].runs and mi.paragraphs[1].runs[0].font_size == pytest.approx(57.6)
+    assert mi.warnings == []
+
+    mi2 = parse_markdown("<!--\ncomment\n# hidden\n-->\nvisible\n", 36)
+    assert texts(mi2) == ["visible"]
+    assert mi2.warnings == []
+
+    mi3 = parse_markdown("<noindent>\n\n第二段\n", 36)
+    assert texts(mi3) == ["第二段"]
+    assert mi3.paragraphs[0].first_line_indent == 0.0
+
+
+def test_table_display_math_and_code_bracket_in_link_label() -> None:
+    mi = parse_markdown("| 公式 | 值 |\n| --- | --- |\n| $$x^2$$ | 1 |\n", 36)
+    assert texts(mi)[-1].startswith("\\[x^2\\] │ 1")
+    assert any("x^2" in w for w in mi.warnings)
+
+    mi2 = parse_markdown("[`a]b`](https://example.test)", 36)
+    assert texts(mi2) == ["a]b"]
+    assert mi2.paragraphs[0].runs and mi2.paragraphs[0].runs[0].no_math is True

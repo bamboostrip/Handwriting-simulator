@@ -110,18 +110,23 @@ def _extract_attr(tag: str, attr: str) -> str | None:
 
 def _find_tag_end(text: str, start: int) -> int | None:
     """从 ``<`` 后寻找标签的 ``>``，跳过引号里的 ``>``。"""
-    quote = ""
     i = start
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == quote:
-                quote = ""
-        elif ch in "\"'":
-            quote = ch
-        elif ch == ">":
-            return i
-        i += 1
+    n = len(text)
+    while i < n:
+        gt = text.find(">", i)
+        if gt == -1:
+            return None
+        dq = text.find('"', i, gt)
+        sq = text.find("'", i, gt)
+        if dq == -1 and sq == -1:
+            return gt
+        # 最早的引号开启引用值，跳过到配对引号后才继续找 >。
+        qpos = dq if sq == -1 or (dq != -1 and dq < sq) else sq
+        q = text[qpos]
+        qend = text.find(q, qpos + 1)
+        if qend == -1:
+            return None
+        i = qend + 1
     return None
 
 
@@ -266,6 +271,18 @@ class _MarkdownParser:
             stripped = line.lstrip(" ")
             indent = self._indent_of(line)
 
+            # 原始 HTML 注释块（可在块首跨多行）：隐藏内容不能当 Markdown 解析。
+            if indent < 4 and stripped.startswith("<!--"):
+                if "-->" in stripped[4:]:
+                    i += 1
+                else:
+                    i += 1
+                    while i < n and "-->" not in lines[i]:
+                        i += 1
+                    if i < n:
+                        i += 1
+                continue
+
             # 缩进代码块（4 空格）——在其它块识别之前处理。
             if indent >= 4:
                 code_lines: list[str] = []
@@ -375,10 +392,12 @@ class _MarkdownParser:
 
             # 块级公式（以 $$ 开头，可能跨行）
             if stripped.startswith("$$"):
-                blocks, new_i = self._parse_display_math_block(lines, i)
-                out.extend(blocks)
-                i = new_i
-                continue
+                parsed_display = self._parse_display_math_block(lines, i)
+                if parsed_display is not None:
+                    blocks, new_i = parsed_display
+                    out.extend(blocks)
+                    i = new_i
+                    continue
 
             # 表格：表头 + 分隔行
             if self._is_table_start(lines, i):
@@ -478,7 +497,7 @@ class _MarkdownParser:
                 continue
             spans, flags = self._parse_inline(segment)
             if not any(text for text, _ in spans):
-                if flags.noindent_after_body:
+                if flags.noindent or flags.noindent_after_body:
                     noindent_next = True
                 continue
             if run_font_size is not None:
@@ -590,6 +609,8 @@ class _MarkdownParser:
             return True
         if re.match(r"^#{1,6}(?:[ \t]+|$)", stripped):
             return True
+        if stripped.startswith("<!--"):
+            return True
         if re.match(r"^(`{3,}|~{3,})", stripped):
             return True
         if stripped.startswith(">"):
@@ -612,7 +633,7 @@ class _MarkdownParser:
         self.warn_math(src)
         return Paragraph(text=f"\\[{src}\\]", align="center", first_line_indent=0.0, runs=None)
 
-    def _parse_display_math_block(self, lines: list[str], i: int) -> tuple[list[Paragraph], int]:
+    def _parse_display_math_block(self, lines: list[str], i: int) -> tuple[list[Paragraph], int] | None:
         out: list[Paragraph] = []
         # 计算开头 $$ 后剩余内容（保留空格）
         after_open = lines[i].lstrip(" ")[2:]
@@ -634,6 +655,7 @@ class _MarkdownParser:
         i += 1
         n = len(lines)
         remainder = ""
+        closed = False
         while i < n:
             cur = lines[i]
             if "$$" in cur:
@@ -641,9 +663,13 @@ class _MarkdownParser:
                 if before:
                     content_lines.append(before)
                 i += 1
+                closed = True
                 break
             content_lines.append(cur)
             i += 1
+        if not closed:
+            # 未闭合的 `$$` 只是普通文本，不能吞掉其后的标题/正文。
+            return None
         p = self._emit_display_math("\n".join(content_lines))
         if p is not None:
             out.append(p)
@@ -1082,6 +1108,8 @@ class _MarkdownParser:
         def parse_sequence(s: str, allow_html: bool = True) -> None:
             i = 0
             n = len(s)
+            last_gt = s.rfind(">")
+            last_close_bracket = s.rfind("]")
             while i < n:
                 ch = s[i]
                 # ---- 反斜杠：公式定界符 / 转义 / 硬换行 ----
@@ -1131,7 +1159,11 @@ class _MarkdownParser:
 
                 # ---- 图片 / 链接 ----
                 if ch == "!" and i + 1 < n and s[i + 1] == "[":
-                    parsed = self._parse_bracket_target(s, i + 2)
+                    parsed = (
+                        self._parse_bracket_target(s, i + 2)
+                        if i + 1 < last_close_bracket
+                        else None
+                    )
                     if parsed is not None:
                         alt_raw, after = parsed
                         alt_spans, _ = self._parse_inline(alt_raw)
@@ -1147,7 +1179,11 @@ class _MarkdownParser:
                             add(fm.group(0))
                             i += fm.end()
                             continue
-                    parsed = self._parse_bracket_target(s, i + 1)
+                    parsed = (
+                        self._parse_bracket_target(s, i + 1)
+                        if i < last_close_bracket
+                        else None
+                    )
                     if parsed is not None:
                         label_raw, after = parsed
                         parse_sequence(label_raw, allow_html=False)
@@ -1157,7 +1193,17 @@ class _MarkdownParser:
                 # ---- 行内公式 ----
                 if ch == "$":
                     if i + 1 < n and s[i + 1] == "$":
-                        # 此处若仍见到 $$，说明未能组成独立块（例如跨段）；按字面保护。
+                        # 独立块之外仍见到 $$（典型是表格单元格/标题/链接文字）：
+                        # 成对时按显示公式源码保留并 warning（Rust 表格单元格行为）。
+                        end_display = s.find("$$", i + 2)
+                        if end_display != -1:
+                            src = _single_line_math(_unescape_markdown(s[i + 2 : end_display]))
+                            if src:
+                                self.warn_math(src)
+                                add(f"\\[{src}\\]")
+                                i = end_display + 2
+                                continue
+                        # 找不到闭合或内容为空：按字面保护，留给后续公式扫描。
                         add("$$", True)
                         i += 2
                         continue
@@ -1192,7 +1238,7 @@ class _MarkdownParser:
                         if end != -1:
                             i = end + 3
                             continue
-                    end = _find_tag_end(s, i + 1)
+                    end = _find_tag_end(s, i + 1) if i < last_gt else None
                     if end is not None and not _looks_like_angle_markup(s, i, end):
                         end = None
                     if end is not None:
@@ -1232,25 +1278,55 @@ class _MarkdownParser:
                 # ---- 强调 / 删除线：去掉标记保留文字 ----
                 if ch in "*_~":
                     run_end = i
-                    while run_end < n and s[run_end] == ch and run_end - i < 3:
+                    while run_end < n and s[run_end] == ch:
                         run_end += 1
                     run = run_end - i
+                    # 只支持 1..3 个 `*`/`_` 与恰好 2 个 `~`；其余整段保留字面量。
+                    if run > 3 or (ch == "~" and run != 2):
+                        add(s[i:run_end])
+                        i = run_end
+                        continue
                     marker = ch * run
-                    # 单波浪线保留字面量；下划线不能夹在字母数字之间（避免误伤 snake_case）。
-                    literal_marker = ch == "~" and run < 2
-                    if ch == "_" and run <= 2:
-                        prev_ch = s[i - 1] if i > 0 else ""
-                        next_ch = s[run_end] if run_end < n else ""
-                        if prev_ch.isalnum() and next_ch.isalnum():
-                            literal_marker = True
-                    if not literal_marker:
-                        j = s.find(marker, run_end)
-                        if j != -1 and j > run_end:
-                            inner = s[run_end:j]
-                            parse_sequence(inner, allow_html=allow_html)
-                            i = j + run
+                    before_open = s[i - 1] if i > 0 else ""
+                    after_open = s[run_end] if run_end < n else ""
+                    opener = bool(after_open) and not after_open.isspace()
+                    if opener and ch == "_" and before_open.isalnum() and after_open.isalnum():
+                        opener = False
+                    # 找到未被转义、且满足 right-flanking 的闭合标记；跳过代码 span。
+                    close = -1
+                    k = run_end
+                    while opener and k < n:
+                        if s[k] == "\\":
+                            k += 2
                             continue
-                    add(marker)
+                        if s[k] == "`":
+                            kr = k
+                            while kr < n and s[kr] == "`":
+                                kr += 1
+                            c = self._find_backtick_close(s, kr, kr - k)
+                            k = (c + (kr - k)) if c is not None else kr
+                            continue
+                        if s.startswith(marker, k):
+                            before_close = s[k - 1] if k > 0 else ""
+                            after_close = s[k + run] if k + run < n else ""
+                            valid_close = bool(before_close) and not before_close.isspace()
+                            if valid_close and ch == "_" and before_close.isalnum() and after_close.isalnum():
+                                valid_close = False
+                            if valid_close:
+                                close = k
+                                break
+                            kr = k
+                            while kr < n and s[kr] == ch:
+                                kr += 1
+                            k = kr
+                            continue
+                        k += 1
+                    if close != -1:
+                        inner = s[run_end:close]
+                        parse_sequence(inner, allow_html=allow_html)
+                        i = close + run
+                        continue
+                    add(s[i:run_end])
                     i = run_end
                     continue
 
@@ -1258,20 +1334,18 @@ class _MarkdownParser:
                 if ch == "\n":
                     prev = last_char()
                     nxt = s[i + 1] if i + 1 < n else None
-                    # CommonMark 行尾两个以上空格 / 反斜杠 = 硬换行
+                    # CommonMark 行尾两个以上空格 = 硬换行；但代码 span 内的空格/
+                    # 反斜杠是代码内容，不能从代码 span 上裁掉。反斜杠硬换行由
+                    # 上面的 `\\\n` 分支直接处理；此处的 `prev == "\\"` 只可能是
+                    # 转义出的字面反斜杠（例如源码 `a\\\\` 行尾），应保留并软换行。
                     trailing_spaces = 0
-                    if spans:
+                    if spans and not spans[-1][1]:
                         txt = spans[-1][0]
                         trailing_spaces = len(txt) - len(txt.rstrip(" "))
-                    if trailing_spaces >= 2 or (prev == "\\"):
-                        if trailing_spaces >= 2:
-                            spans[-1][0] = spans[-1][0].rstrip(" ")
-                            if not spans[-1][0]:
-                                spans.pop()
-                        elif prev == "\\":
-                            spans[-1][0] = spans[-1][0][:-1]
-                            if not spans[-1][0]:
-                                spans.pop()
+                    if trailing_spaces >= 2:
+                        spans[-1][0] = spans[-1][0].rstrip(" ")
+                        if not spans[-1][0]:
+                            spans.pop()
                         if state["has_body"]:
                             add("\n")
                     else:
@@ -1303,12 +1377,16 @@ class _MarkdownParser:
                 i = j
 
         parse_sequence(raw)
-        # 去掉首尾空白 span 两端的空白；尾部空白不参与排版。
-        while spans and not spans[0][0].strip():
+        # 去掉首尾普通文本 span 两端的排版空白；不裁代码/字面量 span，也不
+        # 吞掉 NBSP 等 Unicode 空白的原意（Markdown 外沿裁剪只针对 ASCII 空白）。
+        trim_chars = " \t\r\n"
+        while spans and not spans[0][1] and not spans[0][0].strip(trim_chars):
             spans.pop(0)
         if spans:
-            spans[0][0] = spans[0][0].lstrip()
-            spans[-1][0] = spans[-1][0].rstrip()
+            if not spans[0][1]:
+                spans[0][0] = spans[0][0].lstrip(trim_chars)
+            if not spans[-1][1]:
+                spans[-1][0] = spans[-1][0].rstrip(trim_chars)
         out = [(t, nm) for t, nm in spans if t]
         return out, flags
 
@@ -1319,6 +1397,17 @@ class _MarkdownParser:
         while i < len(s):
             if s[i] == "\\":
                 i += 2
+                continue
+            if s[i] == "`":
+                run_end = i
+                while run_end < len(s) and s[run_end] == "`":
+                    run_end += 1
+                run = run_end - i
+                close = self._find_backtick_close(s, run_end, run)
+                if close is not None:
+                    i = close + run
+                    continue
+                i = run_end
                 continue
             if s[i] == "[":
                 depth += 1

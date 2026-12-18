@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, asdict, fields
 from pathlib import Path
 from typing import Any, Iterable
@@ -359,6 +360,41 @@ class HandwritingParams:
         require_text=False 时允许"纯背景预览"：没有文字/区域时不要求
         字体（一个字都不画），但仍要求背景文件有效。
         """
+        # 容器/元素类型先校验，避免畸形预设/调用在后续属性访问处抛裸 AttributeError。
+        if self.paragraphs is not None:
+            if not isinstance(self.paragraphs, list):
+                raise self.ValidationError("paragraphs 必须是 Paragraph 列表或 None")
+            for p in self.paragraphs:
+                if not isinstance(p, Paragraph):
+                    raise self.ValidationError("paragraphs 的元素必须是 Paragraph")
+                if p.runs is not None:
+                    if not isinstance(p.runs, list):
+                        raise self.ValidationError("paragraph.runs 必须是 TextRun 列表或 None")
+                    if any(not isinstance(r, TextRun) for r in p.runs):
+                        raise self.ValidationError("paragraph.runs 的元素必须是 TextRun")
+        if self.regions is not None:
+            if not isinstance(self.regions, list):
+                raise self.ValidationError("regions 必须是 TextRegion 列表或 None")
+            for region in self.regions:
+                if not isinstance(region, TextRegion):
+                    raise self.ValidationError("regions 的元素必须是 TextRegion")
+                if region.paragraphs is not None:
+                    if not isinstance(region.paragraphs, list):
+                        raise self.ValidationError("region.paragraphs 必须是 Paragraph 列表或 None")
+                    for p in region.paragraphs:
+                        if not isinstance(p, Paragraph):
+                            raise self.ValidationError("region.paragraphs 的元素必须是 Paragraph")
+                        if p.runs is not None:
+                            if not isinstance(p.runs, list):
+                                raise self.ValidationError("region paragraph.runs 必须是 TextRun 列表或 None")
+                            if any(not isinstance(r, TextRun) for r in p.runs):
+                                raise self.ValidationError("region paragraph.runs 的元素必须是 TextRun")
+        if self.roles is not None:
+            if not isinstance(self.roles, list):
+                raise self.ValidationError("roles 必须是 HandwritingRole 列表或 None")
+            if any(not isinstance(role, HandwritingRole) for role in self.roles):
+                raise self.ValidationError("roles 的元素必须是 HandwritingRole")
+
         has_content = (
             bool(self.text.strip())
             or bool(self.paragraphs and any(p.plain_text().strip() or p.text.strip() for p in self.paragraphs))
@@ -391,7 +427,12 @@ class HandwritingParams:
             raise self.ValidationError("未指定背景图片")
         if not Path(self.background_path).is_file():
             raise self.ValidationError(f"背景图片不存在：{self.background_path}")
-        if self.font_size < 1:
+        if (
+            isinstance(self.font_size, (int, float))
+            and not isinstance(self.font_size, bool)
+            and math.isfinite(float(self.font_size))
+            and self.font_size < 1
+        ):
             raise self.ValidationError("font_size 必须至少为 1")
         for i, page_bg in enumerate(self.background_pages or [], start=1):
             if not Path(page_bg).is_file():
@@ -402,11 +443,25 @@ class HandwritingParams:
             "word_spacing_sigma", "line_spacing_sigma", "font_size_sigma",
             "perturb_x_sigma", "perturb_y_sigma",
         ):
-            if getattr(self, name) < 0:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise self.ValidationError(f"{name} 必须是数值")
+            if not math.isfinite(float(value)):
+                raise self.ValidationError(f"{name} 必须是有限数值")
+            if value < 0:
                 raise self.ValidationError(f"{name} 不能为负")
+        if isinstance(self.perturb_theta_sigma, bool) or not isinstance(self.perturb_theta_sigma, (int, float)):
+            raise self.ValidationError("perturb_theta_sigma 必须是数值")
+        if not math.isfinite(float(self.perturb_theta_sigma)):
+            raise self.ValidationError("perturb_theta_sigma 必须是有限数值")
         if self.perturb_theta_sigma < 0:
             raise self.ValidationError("perturb_theta_sigma 不能为负")
-        if not 0.0 <= self.miswrite_rate <= 1.0:
+        if (
+            isinstance(self.miswrite_rate, bool)
+            or not isinstance(self.miswrite_rate, (int, float))
+            or not math.isfinite(float(self.miswrite_rate))
+            or not 0.0 <= self.miswrite_rate <= 1.0
+        ):
             raise self.ValidationError("miswrite_rate 必须在 0~1 之间")
         # 校验 roles
         if self.roles is not None:
@@ -417,10 +472,14 @@ class HandwritingParams:
                 if role.id in seen_ids:
                     raise self.ValidationError(f"角色 id 重复：{role.id}")
                 seen_ids.add(role.id)
-                if role.font_size < 0:
-                    raise self.ValidationError(f"角色 {role.id} 的字号不能为负")
+                if role.font_size < 0 or 0 < role.font_size < 1:
+                    raise self.ValidationError(f"角色 {role.id} 的字号必须为 0（继承）或至少 1")
                 if role.font_path and not Path(role.font_path).is_file():
                     raise self.ValidationError(f"角色 {role.id} 的字体文件不存在：{role.font_path}")
+                if role.word_spacing is not None and role.word_spacing < 0:
+                    raise self.ValidationError(f"角色 {role.id} 的 word_spacing 不能为负")
+                if role.line_spacing is not None and role.line_spacing < 0:
+                    raise self.ValidationError(f"角色 {role.id} 的 line_spacing 不能为负")
                 if role.color is not None:
                     try:
                         parse_color(role.color)
@@ -453,8 +512,8 @@ class HandwritingParams:
                 raise self.ValidationError(f"文字区域 {i} 的页码必须从 1 开始")
             if region.font_path and not Path(region.font_path).is_file():
                 raise self.ValidationError(f"文字区域 {i} 的字体文件不存在：{region.font_path}")
-            if region.font_size < 0:
-                raise self.ValidationError(f"文字区域 {i} 的字号不能为负")
+            if region.font_size < 0 or 0 < region.font_size < 1:
+                raise self.ValidationError(f"文字区域 {i} 的字号必须为 0（继承）或至少 1")
             if region.align not in ("left", "center", "right"):
                 raise self.ValidationError(
                     f"文字区域 {i} 的未知对齐方式：{region.align!r}，可选 left/center/right"
@@ -614,49 +673,54 @@ class HandwritingParams:
                 raise cls.ValidationError(f"预设中的 ink 无效：{exc}") from exc
         else:
             clean["ink"] = None
-        # roles
-        if isinstance(clean.get("roles"), list):
-            clean["roles"] = [
-                r if isinstance(r, HandwritingRole) else HandwritingRole(**r)
-                for r in clean["roles"]
-            ]
-        if isinstance(clean.get("paragraphs"), list):
-            paras = []
-            for p in clean["paragraphs"]:
-                if isinstance(p, Paragraph):
-                    paras.append(p)
-                elif isinstance(p, dict):
-                    p_dict = dict(p)
-                    if isinstance(p_dict.get("runs"), list):
-                        p_dict["runs"] = [
-                            r if isinstance(r, TextRun) else TextRun(**r)
-                            for r in p_dict["runs"]
-                        ]
-                    paras.append(Paragraph(**p_dict))
-            clean["paragraphs"] = paras
-        if isinstance(clean.get("regions"), list):
-            clean_regions = []
-            for r in clean["regions"]:
-                if isinstance(r, TextRegion):
-                    clean_regions.append(r)
-                elif isinstance(r, dict):
-                    r_dict = dict(r)
-                    if isinstance(r_dict.get("paragraphs"), list):
-                        fixed = []
-                        for pp in r_dict["paragraphs"]:
-                            if isinstance(pp, dict):
-                                p_dict = dict(pp)
-                                if isinstance(p_dict.get("runs"), list):
-                                    p_dict["runs"] = [
-                                        rr if isinstance(rr, TextRun) else TextRun(**rr)
-                                        for rr in p_dict["runs"]
-                                    ]
-                                fixed.append(Paragraph(**p_dict))
-                            else:
-                                fixed.append(pp)
-                        r_dict["paragraphs"] = fixed
-                    clean_regions.append(TextRegion(**r_dict))
-            clean["regions"] = clean_regions
+        # roles / paragraphs / regions：非对象或含未知字段统一转 ValidationError。
+        try:
+            if isinstance(clean.get("roles"), list):
+                clean["roles"] = [
+                    r if isinstance(r, HandwritingRole) else HandwritingRole(**r)
+                    for r in clean["roles"]
+                ]
+            if isinstance(clean.get("paragraphs"), list):
+                paras = []
+                for p in clean["paragraphs"]:
+                    if isinstance(p, Paragraph):
+                        paras.append(p)
+                    elif isinstance(p, dict):
+                        p_dict = dict(p)
+                        if isinstance(p_dict.get("runs"), list):
+                            p_dict["runs"] = [
+                                r if isinstance(r, TextRun) else TextRun(**r)
+                                for r in p_dict["runs"]
+                            ]
+                        paras.append(Paragraph(**p_dict))
+                clean["paragraphs"] = paras
+            if isinstance(clean.get("regions"), list):
+                clean_regions = []
+                for r in clean["regions"]:
+                    if isinstance(r, TextRegion):
+                        clean_regions.append(r)
+                    elif isinstance(r, dict):
+                        r_dict = dict(r)
+                        if isinstance(r_dict.get("paragraphs"), list):
+                            fixed = []
+                            for pp in r_dict["paragraphs"]:
+                                if isinstance(pp, dict):
+                                    p_dict = dict(pp)
+                                    if isinstance(p_dict.get("runs"), list):
+                                        p_dict["runs"] = [
+                                            rr if isinstance(rr, TextRun) else TextRun(**rr)
+                                            for rr in p_dict["runs"]
+                                        ]
+                                    fixed.append(Paragraph(**p_dict))
+                                else:
+                                    fixed.append(pp)
+                            r_dict["paragraphs"] = fixed
+                        clean_regions.append(TextRegion(**r_dict))
+                clean["regions"] = clean_regions
+        except cls.ValidationError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise cls.ValidationError(f"预设嵌套字段无效：{exc}") from exc
         return cls(**clean)
 
     def __str__(self) -> str:  # 便于日志

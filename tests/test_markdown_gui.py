@@ -209,3 +209,18 @@ def test_multiline_code_block_stays_one_paragraph_through_editor(window) -> None
     assert code.runs and len(code.runs) == 1
     assert code.runs[0].no_math is True
     assert code.runs[0].font_size == pytest.approx(30.6)
+
+
+def test_run_colors_survive_editor_roundtrip_without_merging(window) -> None:
+    from handwritesim.core.models import Paragraph, TextRun
+
+    window._set_paragraphs([
+        Paragraph(runs=[
+            TextRun(text="RED", role_id=0, color="#cc0000"),
+            TextRun(text="BLACK", role_id=0, color=None),
+        ])
+    ])
+    got = window._collect_paragraphs()
+    assert got and got[0].runs and len(got[0].runs) == 2
+    assert got[0].runs[0].color == "#cc0000"
+    assert got[0].runs[1].color is None
