@@ -108,7 +108,7 @@
 
 ## 环境要求与安装
 
-- 操作系统：Windows / macOS / Linux（GUI 与打包均支持）
+- 操作系统：Windows（x64 / ARM64）、macOS 13+（Intel / Apple Silicon）、Linux（x86_64 glibc ≥ 2.34、aarch64 glibc ≥ 2.39）
 - Python 3.12+（项目锁定 3.14）
 - 包管理器：[uv](https://docs.astral.sh/uv/)
 
@@ -128,7 +128,7 @@ uv sync --extra dev
 | numpy | >=2.5.1 | 向量化渲染计算 |
 | scipy | >=1.18.0 | 连通区域标记等 |
 | pillow | >=11,<13 | 图像绘制与读写 |
-| PySide6-Essentials | >=6.6 | 图形界面（Qt6 绑定） |
+| PySide6-Essentials | >=6.11,<6.12 | 图形界面（Qt6 绑定；6.11 系列支持 macOS 13+ 与 Python 3.14，6.12+ 需 macOS 14+） |
 | python-docx | >=1.2.0 | docx 解析 |
 | img2pdf | >=0.6.3 | PDF 位图层导出 |
 | pypdfium2 | >=4.30 | PDF 文档底图栅格化 |

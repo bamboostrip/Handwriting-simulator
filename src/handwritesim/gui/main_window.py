@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import random
+import sys
+import time
 from pathlib import Path
 
-from PIL import Image
-from PIL import ImageQt
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
 )
+from PIL import Image
+from PIL import ImageQt
 
 from .. import __version__
 from ..core.models import (
@@ -38,6 +41,8 @@ from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragra
 from .role_manager import RoleManagerDialog, role_background
 from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
 from ..core.updater import (
+    _SETTINGS_APPLICATION,
+    _SETTINGS_ORGANIZATION,
     GITHUB_REPO_URL,
     RUST_REPO_URL,
     UpdateInfo,
@@ -65,6 +70,39 @@ def _is_under_assets(path: Path) -> bool:
     except (ValueError, OSError):
         return False
     return True
+
+
+# 关闭窗口时等待渲染线程在页间响应取消的宽限期（毫秒）
+_WORKER_SHUTDOWN_TIMEOUT_MS = 2000
+
+
+def _worker_is_running(worker: object) -> bool:
+    is_running = getattr(worker, "isRunning", None)
+    if not callable(is_running):
+        return False
+    try:
+        return bool(is_running())
+    except RuntimeError:  # 底层 C++ 对象已销毁
+        return False
+
+
+def _flush_and_hard_exit(code: int = 0) -> None:
+    """兜底硬退出：仅在仍有不可中断线程未结束时调用。
+
+    先刷新标准流并同步 QSettings，再跳过析构直接退出进程；避免解释器退出时
+    析构仍在运行的 QThread 触发 Qt qFatal。正常路径应先走 closeEvent 的
+    取消 + 有界等待，不应依赖本函数。
+    """
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        QtCore.QSettings(_SETTINGS_ORGANIZATION, _SETTINGS_APPLICATION).sync()
+    except Exception:  # noqa: BLE001
+        pass
+    os._exit(code)
 
 
 class MainWindow(QMainWindow):
@@ -2107,6 +2145,55 @@ class MainWindow(QMainWindow):
         """清空已结束 worker 的引用，防止访问已销毁的 C++ 对象。"""
         if self._worker is worker:
             self._worker = None
+
+    def shutdown_workers(self, timeout_ms: int | None = None) -> bool:
+        """取消并等待本窗口启动的后台 worker，返回是否全部结束。
+
+        更新检查等阻塞网络 worker 为守护线程：取消后不等待，避免关窗被网络
+        卡住；渲染导出 QThread 支持页间取消，这里等待其退出以免退出时析构
+        仍在运行的 QThread 触发 Qt qFatal。
+        """
+        timeout_ms = _WORKER_SHUTDOWN_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        workers: list[object] = [
+            w
+            for w in (
+                getattr(self, "_update_check_worker", None),
+                getattr(self, "_worker", None),
+            )
+            if w is not None
+        ]
+        for worker in workers:
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        all_stopped = True
+        for worker in workers:
+            # 仅等待 Qt 线程；守护线程型 worker 取消即可，不阻塞关闭
+            if not isinstance(worker, QtCore.QThread) or not _worker_is_running(worker):
+                continue
+            wait = getattr(worker, "wait", None)
+            if not callable(wait):
+                all_stopped = False
+                continue
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            try:
+                stopped = bool(wait(remaining_ms))
+            except Exception:  # noqa: BLE001
+                stopped = False
+            if not stopped and _worker_is_running(worker):
+                all_stopped = False
+        return all_stopped
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """关闭主窗口时取消并收尾后台任务，避免残留线程在退出时崩溃。"""
+        if not self.shutdown_workers():
+            _flush_and_hard_exit(0)
+        super().closeEvent(event)
 
     def _set_busy(self, busy: bool) -> None:
         self._ui.pushButton_3.setEnabled(not busy)

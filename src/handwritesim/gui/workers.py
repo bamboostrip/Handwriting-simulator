@@ -65,27 +65,38 @@ class RenderWorker(QThread):
         self._bounds = bounds
         self._seed = seed
 
+    def cancel(self) -> None:
+        """请求取消：在下一页开始前生效，避免退出时析构仍在运行的线程。"""
+        self.requestInterruption()
+
     def run(self) -> None:  # noqa: D102
         # 每次渲染都新建引擎并注入 seed：预览与导出只要 seed 相同，
         # 随机序列就从同一状态开始，笔画扰动完全一致；
         # 若共享一个引擎实例，预览会消耗随机数导致导出对不上。
         engine = HandwritingEngine(seed=self._seed)
+        cancelled = self.isInterruptionRequested
         try:
             if self._mode == "preview":
                 images = []
                 for im in engine.generate(self._params):
+                    if cancelled():
+                        return
                     if self._bounds is not None:
                         im = _bounds_overlay(im, self._params, self._bounds)
                     else:
                         im = im.convert("RGBA")
                     images.append(im)
+                if cancelled():
+                    return
                 self.preview_ready.emit(images)
                 self.succeeded.emit([])
             elif self._mode == "pdf":
-                files = [str(engine.save_pdf(self._params, self._out_pdf))]
-                self.succeeded.emit(files)
+                path = engine.save_pdf(self._params, self._out_pdf, cancel_check=cancelled)
+                self.succeeded.emit([str(path)])
             else:
-                files = engine.save_all(self._params, self._out_dir)
+                files = engine.save_all(self._params, self._out_dir, cancel_check=cancelled)
                 self.succeeded.emit([str(f) for f in files])
+        except InterruptedError:
+            return
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))

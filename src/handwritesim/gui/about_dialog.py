@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 
 from .. import __version__
 from ..core.updater import (
@@ -19,17 +21,49 @@ from .resources import resource_path
 from .update_dialog import UpdateDialog
 
 
-class CheckUpdateWorker(QThread):
-    """后台异步检查更新线程。"""
+class CheckUpdateWorker(QtCore.QObject):
+    """后台异步检查更新（Python 守护线程，Qt 信号回传结果）。
+
+    检查更新是阻塞网络 I/O，无法在 Qt 线程内可靠中断；使用守护线程可在关闭
+    窗口/退出进程时直接放弃等待，避免析构仍在运行的 QThread 触发 Qt qFatal。
+    """
 
     finished = Signal(object)  # UpdateInfo or None
 
     def __init__(self, current_version: str) -> None:
         super().__init__()
         self._ver = current_version
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self.run, name="CheckUpdateWorker", daemon=True
+        )
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def cancel(self) -> None:
+        """请求取消：不再尝试后续备用源，也不再向已关闭的窗口回传结果。"""
+        self._cancel_event.set()
+
+    def wait(self, timeout_ms: int = 0) -> bool:
+        """等待线程结束（毫秒；0 表示一直等），返回线程是否已结束。"""
+        if self._thread is None:
+            return True
+        self._thread.join(None if timeout_ms <= 0 else timeout_ms / 1000.0)
+        return not self._thread.is_alive()
 
     def run(self) -> None:
-        info = check_for_updates(self._ver, timeout=6.0, check_all=True)
+        info = check_for_updates(
+            self._ver, timeout=6.0, check_all=True, cancel_event=self._cancel_event
+        )
+        if self._cancel_event.is_set():
+            return
         self.finished.emit(info)
 
 
@@ -42,6 +76,7 @@ class AboutDialog(QtWidgets.QDialog):
         self.resize(500, 480)
         self.setMinimumSize(460, 420)
         self._worker: CheckUpdateWorker | None = None
+        self._closed = False
 
         self._init_ui()
 
@@ -166,7 +201,23 @@ class AboutDialog(QtWidgets.QDialog):
         self._worker.finished.connect(self._on_check_finished)
         self._worker.start()
 
+    def done(self, result: int) -> None:
+        """确定/取消/Esc 离开对话框时取消更新检查，避免关闭后回弹提示。"""
+        self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """窗口关闭按钮（X）路径直接走 closeEvent，不经过 done()。"""
+        self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        super().closeEvent(event)
+
     def _on_check_finished(self, info: UpdateInfo | None) -> None:
+        if self._closed:
+            return
         self.btn_check_update.setEnabled(True)
         if info is None:
             self.lbl_update_status.setText("❌ 查询失败，请检查网络连接")

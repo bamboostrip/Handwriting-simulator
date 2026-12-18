@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 
 from ..core.updater import (
     UpdateInfo,
@@ -18,8 +18,12 @@ from ..core.updater import (
 )
 
 
-class DownloadWorker(QThread):
-    """后台分块下载更新包线程。"""
+class DownloadWorker(QtCore.QObject):
+    """后台分块下载更新包（Python 守护线程，Qt 信号回传进度/结果）。
+
+    下载可能在阻塞 socket 读中长时间等待，无法保证快速响应 Qt 中断；使用
+    守护线程可在取消/退出时立即放弃等待，避免析构运行中的 QThread 崩溃。
+    """
 
     progress = Signal(int, int)  # received, total
     finished = Signal(bool, str)  # success, file_path_or_err
@@ -29,9 +33,28 @@ class DownloadWorker(QThread):
         self._url = download_url
         self._dest_path = dest_path
         self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self.run, name="DownloadWorker", daemon=True
+        )
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def cancel(self) -> None:
         self._cancel_event.set()
+
+    def wait(self, timeout_ms: int = 0) -> bool:
+        """等待线程结束（毫秒；0 表示一直等），返回线程是否已结束。"""
+        if self._thread is None:
+            return True
+        self._thread.join(None if timeout_ms <= 0 else timeout_ms / 1000.0)
+        return not self._thread.is_alive()
 
     def run(self) -> None:
         def _cb(recv: int, total: int) -> None:
@@ -62,6 +85,7 @@ class UpdateDialog(QtWidgets.QDialog):
         self._info = update_info
         self._current_version = current_version
         self._worker: DownloadWorker | None = None
+        self._closed = False
 
         self.setWindowTitle("发现新版本")
         self.resize(520, 420)
@@ -153,6 +177,20 @@ class UpdateDialog(QtWidgets.QDialog):
             self._worker.cancel()
         self.reject()
 
+    def done(self, result: int) -> None:
+        """按钮 / Esc 离开对话框时取消后台下载。"""
+        self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """窗口关闭按钮（X）路径直接走 closeEvent，不经过 done()。"""
+        self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        super().closeEvent(event)
+
     def _start_auto_update(self) -> None:
         """开始自动下载并应用更新。"""
         if not self._info.asset_url:
@@ -174,6 +212,8 @@ class UpdateDialog(QtWidgets.QDialog):
         self._worker.start()
 
     def _on_download_progress(self, received: int, total: int) -> None:
+        if self._closed:
+            return
         if total > 0:
             pct = int(received * 100 / total)
             self.progress_bar.setValue(pct)
@@ -185,6 +225,8 @@ class UpdateDialog(QtWidgets.QDialog):
             self.lbl_progress.setText(f"正在下载更新包：{recv_mb:.1f} MB")
 
     def _on_download_finished(self, success: bool, path_or_err: str) -> None:
+        if self._closed:
+            return
         self.btn_auto_update.setEnabled(True)
         self.btn_browser.setEnabled(True)
 
