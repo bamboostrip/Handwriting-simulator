@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PySide6.QtCore import QThread, Signal
 
 from PIL import Image
 from PIL import ImageDraw
@@ -43,9 +43,9 @@ def _bounds_overlay(
 class RenderWorker(QThread):
     """在后台线程执行一次渲染或导出。"""
 
-    preview_ready = pyqtSignal(object)   # list[Image.Image]（预览全部页）
-    succeeded = pyqtSignal(list)         # list[Path]（导出）或空（预览）
-    failed = pyqtSignal(str)             # 错误信息
+    preview_ready = Signal(object)   # list[Image.Image]（预览全部页）
+    succeeded = Signal(list)         # list[Path]（导出）或空（预览）
+    failed = Signal(str)             # 错误信息
 
     def __init__(
         self,

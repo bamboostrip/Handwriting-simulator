@@ -9,7 +9,7 @@ import urllib.request
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication
 
 from handwritesim.core.updater import (
     UpdateInfo,

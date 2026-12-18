@@ -21,7 +21,7 @@
 | | Python 版 | Rust 版 |
 | --- | --- | --- |
 | 渲染引擎 | numpy + scipy（FastEngine） | 纯 Rust：ab_glyph + 自研笔画扰动引擎 |
-| 界面 | PyQt6 | Tauri 2 + Vue 3（系统 WebView 渲染；Rust 命令层复用核心引擎） |
+| 界面 | PySide6 | Tauri 2 + Vue 3（系统 WebView 渲染；Rust 命令层复用核心引擎） |
 | PDF 导出 | ✅（同步对齐） | ✅ **300 DPI 位图层 PDF**（printpdf + lopdf） |
 | 错字率模拟 | ✅（同步对齐） | ✅ **错字率 + 划掉重写**（单线/双线/斜线/叉号四种涂改样式） |
 | 框选文字区域 / 文档底图 | ✅（同步对齐） | ✅（该功能由 Rust 版先行实现，Python 版已对齐） |
@@ -39,7 +39,7 @@
 | --- | --- |
 | 语言 / 运行时 | Python 3.14（`.python-version` 锁定） |
 | 依赖管理 | uv（`pyproject.toml` + `uv.lock`） |
-| 界面 | PyQt6（纯 Qt 控件 + 自动布局，无背景图片依赖） |
+| 界面 | PySide6（PySide6-Essentials，纯 Qt 控件 + 自动布局，无背景图片依赖） |
 | 渲染引擎 | numpy + scipy（FastEngine，默认）；handright 8.2.0（可选经典后端） |
 | 图像处理 | Pillow |
 | PDF 导出 | img2pdf（300 DPI 位图层，PNG 无损嵌入） |
@@ -128,7 +128,7 @@ uv sync --extra dev
 | numpy | >=2.5.1 | 向量化渲染计算 |
 | scipy | >=1.18.0 | 连通区域标记等 |
 | pillow | >=11,<13 | 图像绘制与读写 |
-| PyQt6 | >=6.6 | 图形界面 |
+| PySide6-Essentials | >=6.6 | 图形界面（Qt6 绑定） |
 | python-docx | >=1.2.0 | docx 解析 |
 | img2pdf | >=0.6.3 | PDF 位图层导出 |
 | pypdfium2 | >=4.30 | PDF 文档底图栅格化 |

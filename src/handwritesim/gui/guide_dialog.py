@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PyQt6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from ..core.updater import GITHUB_REPO_URL
 

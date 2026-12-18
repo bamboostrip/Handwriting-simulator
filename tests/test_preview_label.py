@@ -12,9 +12,9 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PyQt6.QtGui import QMouseEvent, QPixmap
-from PyQt6.QtWidgets import QApplication
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QMouseEvent, QPixmap
+from PySide6.QtWidgets import QApplication
 
 from handwritesim.gui.ui import PreviewLabel
 
@@ -200,7 +200,7 @@ def test_click_outside_cancels_edit(app) -> None:
 
 def test_esc_cancels_edit(app) -> None:
     """Esc 应结束调整。"""
-    from PyQt6.QtGui import QKeyEvent
+    from PySide6.QtGui import QKeyEvent
 
     label = _make_label(app)
     label.show()

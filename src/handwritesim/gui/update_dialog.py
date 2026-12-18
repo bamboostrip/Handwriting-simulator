@@ -7,8 +7,8 @@ import sys
 import threading
 from pathlib import Path
 
-from PyQt6 import QtCore, QtGui, QtWidgets
-from PyQt6.QtCore import QThread, pyqtSignal
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import QThread, Signal
 
 from ..core.updater import (
     UpdateInfo,
@@ -21,8 +21,8 @@ from ..core.updater import (
 class DownloadWorker(QThread):
     """后台分块下载更新包线程。"""
 
-    progress = pyqtSignal(int, int)  # received, total
-    finished = pyqtSignal(bool, str)  # success, file_path_or_err
+    progress = Signal(int, int)  # received, total
+    finished = Signal(bool, str)  # success, file_path_or_err
 
     def __init__(self, download_url: str, dest_path: Path) -> None:
         super().__init__()

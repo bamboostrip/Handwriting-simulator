@@ -114,7 +114,7 @@ def _unix_fonts() -> List[Tuple[str, Path]]:
 def _qt_families() -> List[str]:
     try:
         # 需 QApplication 存在；若无则不抛异常
-        from PyQt6.QtGui import QFontDatabase
+        from PySide6.QtGui import QFontDatabase
         # QFontDatabase.families() 在 Qt6 为静态
         try:
             fams = QFontDatabase.families()

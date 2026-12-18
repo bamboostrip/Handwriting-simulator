@@ -35,7 +35,7 @@ jobs:
           cache-dependency-glob: "uv.lock"
 
       - name: Sync dependencies
-        # 固定 Python 3.12：PyQt6/numpy/scipy 在 Windows/macOS/Linux 均有
+        # 固定 Python 3.12：PySide6/numpy/scipy 在 Windows/macOS/Linux 均有
         # 预编译 wheel，避免新 Python 版本（如 3.14）在部分平台无包导致首次构建失败
         run: |
           uv python install 3.12

@@ -687,14 +687,14 @@ def test_preview_downsample_preserves_region_role_binding(_qapp, tmp_path) -> No
 @pytest.fixture(scope="module")
 def _qapp():
     try:
-        from PyQt6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication
     except ImportError:
-        pytest.skip("PyQt6 不可用")
+        pytest.skip("PySide6 不可用")
     return QApplication.instance() or QApplication([])
 
 
 def test_gui_import_document_populates_regions_and_roles(_qapp, tmp_path, monkeypatch) -> None:
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     from handwritesim.gui.main_window import MainWindow
 

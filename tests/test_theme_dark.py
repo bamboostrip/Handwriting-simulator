@@ -7,8 +7,8 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtGui import QColor, QPalette
-from PyQt6.QtWidgets import QApplication
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
 
 from handwritesim.gui.main_window import MainWindow
 from handwritesim.gui.region_dialog import RegionDialog
@@ -85,7 +85,7 @@ def test_apply_theme_and_render_light(app) -> None:
 
 def test_theme_preference_overrides_system(app, tmp_path, monkeypatch) -> None:
     """主题三态偏好：持久化、循环顺序，且手动偏好优先于系统判定。"""
-    from PyQt6.QtCore import QSettings
+    from PySide6.QtCore import QSettings
 
     import handwritesim.gui.ui as ui_module
     from handwritesim.gui.ui import (
