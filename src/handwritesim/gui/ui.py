@@ -1081,6 +1081,19 @@ def _hint_label(parent: QtWidgets.QWidget, text: str) -> QtWidgets.QLabel:
     return label
 
 
+def _allow_compact_numeric_input(widget: QtWidgets.QAbstractSpinBox) -> None:
+    """让数值输入框在窄右栏内按可用宽度收缩。
+
+    QDoubleSpinBox 的最小宽度按最大值全部位数 + 按钮计算；本项目的上限
+    （如 100000.000000）会把四列表格撑到约 640px，超过 400px 右栏后内容被
+    裁掉。水平 Ignored 仍保留可编辑、滚轮禁用的既有行为，正常宽度由布局
+    拉伸分配，极端长数值可在框内横向滚动查看。
+    """
+    policy = widget.sizePolicy()
+    policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Ignored)
+    widget.setSizePolicy(policy)
+
+
 class Ui_Form(object):
     def setupUi(self, Form):
         Form.setObjectName("Form")
@@ -1134,7 +1147,9 @@ class Ui_Form(object):
         scroll = QtWidgets.QScrollArea(central)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 正常宽度下右栏内容完全适配（见 _allow_compact_numeric_input）；
+        # 若系统字体/DPI 异常放大，仍允许横向滚动而不是把右侧控件永久裁掉。
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         right = QtWidgets.QWidget(central)
         right.setFixedWidth(400)
         right_col = QtWidgets.QVBoxLayout(right)
@@ -1714,6 +1729,20 @@ class Ui_Form(object):
         self.pushButton_7.setMinimumHeight(34)
         row_btn.addWidget(self.pushButton_7, 1)
         right_col.addLayout(row_btn)
+
+        # 右栏宽度固定 400px（视口约 390px）。数值框默认按范围最大值的完整
+        # 位数计算最小宽度，排版/格子两组会把内容撑到 600px 以上；统一允许
+        # 水平收缩，并让两组的值输入列共同参与拉伸，避免右侧 σ/坐标框被裁掉。
+        for widget in (
+            self.spinBox, self.spinBox_2, self.spinBox_3,
+            self.doubleSpinBox_grid_x0, self.doubleSpinBox_grid_y0,
+            self.doubleSpinBox_grid_cell_w, self.doubleSpinBox_grid_cell_h,
+            self.doubleSpinBox_grid_row_step,
+            self.spinBox_grid_cols, self.spinBox_grid_rows,
+        ):
+            _allow_compact_numeric_input(widget)
+        gl.setColumnStretch(1, 1)
+        gl.setColumnStretch(3, 1)
 
         # ---- 底部状态栏按钮（由主窗口挂到 QMainWindow.statusBar()） ----
         # 标题行的「ℹ️ 关于」已移除：版本 + 关于与更新收进状态栏左侧，

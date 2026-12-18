@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QSettings
+from PyQt6.QtCore import QPoint, QSettings
 from PyQt6.QtGui import QTextCursor
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QScrollArea
 
 from handwritesim.gui.main_window import MainWindow
 
@@ -67,6 +67,48 @@ def window(qapp, tmp_path: Path) -> MainWindow:
     win._ui.lineEdit_2.setText(str(bg))
     win._ui.textEdit.setPlainText("预览导出一致性测试。")
     return win
+
+
+def test_right_panel_controls_fit_without_horizontal_overflow(panel_window, qapp) -> None:
+    """所有分组展开时右栏数值框都必须完整落在视口内，不能把右侧 σ/坐标裁掉。"""
+    window = panel_window
+    window.show()
+    for section in window._ui.sections.values():
+        section.set_collapsed(False, notify=False)
+    ui = window._ui
+    numeric_names = (
+        "spinBox", "spinBox_2", "spinBox_3", "spinBox_4", "spinBox_5", "doubleSpinBox_6",
+        "doubleSpinBox_grid_x0", "doubleSpinBox_grid_y0",
+        "doubleSpinBox_grid_cell_w", "doubleSpinBox_grid_cell_h",
+        "doubleSpinBox_grid_row_step", "spinBox_grid_cols", "spinBox_grid_rows",
+        "doubleSpinBox_ink_elasticity", "doubleSpinBox_ink_density",
+        "doubleSpinBox_ink_dry_probability", "doubleSpinBox_ink_dry_opacity",
+    )
+    for width, height in ((1115, 747), (960, 640)):
+        window.resize(width, height)
+        qapp.processEvents()
+        scroll = window.findChild(QScrollArea)
+        assert scroll is not None
+        panel = ui.panel
+        viewport = scroll.viewport()
+        # 面板不得比视口更宽（此前展开“笔迹仿真与版式”时为 650 > 390）。
+        assert panel.width() == viewport.width()
+        assert panel.minimumSizeHint().width() <= viewport.width()
+        assert scroll.horizontalScrollBar().maximum() == 0
+        for name in numeric_names:
+            widget = getattr(ui, name)
+            assert widget.isVisible()
+            pos = widget.mapTo(panel, QPoint(0, 0))
+            assert pos.x() >= 0
+            assert pos.x() + widget.width() <= viewport.width()
+            assert widget.width() >= 100
+        for group in (
+            ui.group_layout, ui.group_grid, ui.group_sdt, ui.group_ink,
+            ui.group_perturb, ui.group_miswrite, ui.group_margin,
+        ):
+            pos = group.mapTo(panel, QPoint(0, 0))
+            assert pos.x() + group.width() <= viewport.width()
+    window.close()
 
 
 class _BusyWorker:
@@ -928,6 +970,5 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     assert callbacks == [True, False]
     assert section.body.isHidden() is False
     assert section.header_text() == "▼ 测试组（3）"
-
 
 
