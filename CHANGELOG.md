@@ -13,7 +13,12 @@
 
 ### Changed
 
-- **Qt 绑定由 PyQt6 迁移至 PySide6**：全部 `PyQt6` 导入改为 `PySide6`，信号声明 `pyqtSignal` 改为 `Signal`；运行时依赖由 `PyQt6>=6.6` 改为 `PySide6-Essentials>=6.6`（仅包含 QtCore/QtGui/QtWidgets 等基础模块，不引入 WebEngine 等 Addons）；`HandWriteSim.spec` 适配 PySide6 的包布局与模块名，保持原有插件裁剪与行为不变。
+- **Qt 绑定由 PyQt6 迁移至 PySide6**：全部 `PyQt6` 导入改为 `PySide6`，信号声明 `pyqtSignal` 改为 `Signal`；运行时依赖由 `PyQt6>=6.6` 改为 `PySide6-Essentials>=6.11,<6.12`（锁定 6.11.3：支持 Python 3.14、保留 macOS 13+ 与 Windows/Linux 平台矩阵，不引入 WebEngine 等 Addons；6.12+ 的 macOS 下限为 14+）；`HandWriteSim.spec` 适配 PySide6 的包布局与模块名，保持原有插件裁剪与行为不变。
+- **启动导入顺序**：`gui/main_window.py` 将 PySide6 导入移到 `PIL.ImageQt` 之前，避免残留 PyQt6 的混合环境里 Pillow 先绑定 PyQt6 导致 Qt DLL 加载失败。
+
+### Fixed
+
+- **关闭窗口/退出时后台线程崩溃**：PySide6 下解释器退出时析构仍在运行的 `QThread` 会触发 Qt `qFatal`。更新检查与更新下载 worker 改为守护线程（保留原 `start`/`cancel`/`isRunning`/`wait` 与 Qt 信号接口，可置位取消事件跳过后续备用源），渲染/导出 `RenderWorker` 支持页间协作取消；`MainWindow.closeEvent` 与 `app.main` 退出路径统一取消并有界等待（2s），极端不可中断线程超时后先刷新标准流并同步 `QSettings` 再兜底硬退出；新增子进程级退出回归（更新检查阻塞中关窗、渲染线程不响应取消）、协作取消单测，并在 `tests/conftest.py` 隔离测试期启动更新检查、显式释放关闭的顶层窗口（消除 PySide6 下隐藏窗口残留导致的套件变慢）；`tests/test_preview_label.py` 改用 6 参 `QMouseEvent` 构造，消除 Qt 6.12 弃用告警。
 
 ## [0.6.3] - 2026-12-18
 

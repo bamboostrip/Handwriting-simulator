@@ -392,6 +392,7 @@ def check_for_updates(
     check_all: bool = False,
     api_url: str = GITHUB_API_LATEST_RELEASE,
     repo_url: str = GITHUB_REPO_URL,
+    cancel_event: threading.Event | None = None,
 ) -> UpdateInfo | None:
     """多级容灾检查 GitHub 发布版本。
 
@@ -406,14 +407,20 @@ def check_for_updates(
         check_all: 是否忽略版本比较强制返回最新 Release 信息（用于关于界面查询）
         api_url: API 请求地址
         repo_url: GitHub 仓库页面主地址
+        cancel_event: 可选的取消事件；置位后在各级备用源之间停止继续请求
 
     Returns:
         若有更新（或 check_all=True）且查询成功返回 UpdateInfo，否则返回 None。
     """
+    def _cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    if _cancelled():
+        return None
     info = _fetch_from_api(api_url, current_version, timeout)
-    if info is None and repo_url:
+    if info is None and repo_url and not _cancelled():
         info = _fetch_from_atom_feed(repo_url, current_version, timeout)
-    if info is None and repo_url:
+    if info is None and repo_url and not _cancelled():
         info = _fetch_from_web_redirect(repo_url, current_version, timeout)
 
     if info is None:

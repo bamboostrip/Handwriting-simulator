@@ -44,6 +44,7 @@ def _mouse_event(event_type: QEvent.Type, pos: QPointF) -> QMouseEvent:
     return QMouseEvent(
         event_type,
         pos,
+        pos,
         Qt.MouseButton.LeftButton,
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,

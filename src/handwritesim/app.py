@@ -6,7 +6,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from .gui import MainWindow
+from .gui.main_window import MainWindow, _flush_and_hard_exit
 
 
 def main() -> int:
@@ -21,7 +21,12 @@ def main() -> int:
         pass
     window = MainWindow()
     window.show()
-    return app.exec()
+    rc = app.exec()
+    # 非关窗路径结束事件循环（如程序化 quit）时同样收尾后台 worker；
+    # 常规关窗已在 closeEvent 中处理，这里是二次保险。
+    if not window.shutdown_workers():
+        _flush_and_hard_exit(rc)
+    return rc
 
 
 if __name__ == "__main__":
