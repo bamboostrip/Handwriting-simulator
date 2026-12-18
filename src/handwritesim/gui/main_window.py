@@ -1363,8 +1363,13 @@ class MainWindow(QMainWindow):
         try:
             detection = detect_grid(path_text)
         except Exception as exc:  # noqa: BLE001
-            detection = None
             self._ui.label_grid_info.setText(f"识别失败：{exc}")
+            QMessageBox.warning(
+                self,
+                "识别格子",
+                f"读取或识别背景图片失败：{exc}\n请更换可读的图片，或手动填写格子参数。",
+            )
+            return
         if detection is None:
             self._ui.label_grid_info.setText("未识别到等距格子：请手动填写格子参数或更换稿纸")
             QMessageBox.information(

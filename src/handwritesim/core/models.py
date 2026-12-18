@@ -669,13 +669,36 @@ class HandwritingParams:
         "perturb_x_sigma", "perturb_y_sigma", "perturb_theta_sigma",
         "top_margin", "left_margin", "right_margin", "bottom_margin",
     )
+    # 旧 18 行格式只为这些字段定义了整数语法；perturb_theta_sigma 从一开始就是小数。
+    _LEGACY_INT_FIELDS: frozenset[str] = frozenset(_FIELD_ORDER_18) - {
+        "font_path", "background_path", "perturb_theta_sigma",
+    }
 
     def to_lines(self) -> list[str]:
-        """导出为 18 行纯文本（兼容旧预设文件格式）。"""
+        """导出为 18 行纯文本（兼容旧预设文件格式）。
+
+        旧格式的整数列不能无损承载小数。整数值的 float（例如 GUI 读回的
+        ``2.0``）按整数写出；非整数 sigma 等值必须改存 JSON，抛校验错误而
+        不是写出一份随后读不回的文件。
+        """
         lines: list[str] = []
         for name in self._FIELD_ORDER_18:
             value = getattr(self, name)
-            lines.append(str(value) if isinstance(value, (int, float)) else str(value))
+            if name in self._LEGACY_INT_FIELDS:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise self.ValidationError(
+                        f"旧版文本预设只支持整数 {name}={value!r}；请改用 JSON 预设（*.json）"
+                    )
+                if isinstance(value, int):
+                    lines.append(str(value))
+                    continue
+                if not math.isfinite(value) or not value.is_integer():
+                    raise self.ValidationError(
+                        f"旧版文本预设只支持整数 {name}={value!r}；请改用 JSON 预设（*.json）"
+                    )
+                lines.append(str(int(value)))
+            else:
+                lines.append(str(value))
         return lines
 
     @classmethod
@@ -809,7 +832,14 @@ def _coerce(raw: str, current: Any) -> Any:
         if isinstance(current, bool):
             return raw.lower() in ("1", "true", "yes")
         if isinstance(current, int):
-            return int(raw)
+            try:
+                return int(raw)
+            except ValueError:
+                # 兼容新 GUI 写出的整数值浮点写法（如 "2.0"）；"2.5"/NaN/Inf 仍拒绝。
+                value = float(raw)
+                if not math.isfinite(value) or not value.is_integer():
+                    raise ValueError
+                return int(value)
         if isinstance(current, float):
             return float(raw)
         return raw

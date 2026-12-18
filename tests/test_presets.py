@@ -103,6 +103,59 @@ def test_legacy_roundtrip(tmp_path: Path) -> None:
     assert abs(loaded.perturb_theta_sigma - 0.05) < 1e-9
 
 
+def test_legacy_roundtrip_accepts_gui_integer_valued_floats(tmp_path: Path) -> None:
+    """GUI 新读回的 2.0 等整数值必须能按旧格式写出、读回。"""
+    params = HandwritingParams(
+        word_spacing_sigma=0.0,
+        line_spacing_sigma=3.0,
+        font_size_sigma=2.0,
+        perturb_x_sigma=4.0,
+        perturb_y_sigma=5.0,
+        perturb_theta_sigma=0.05,
+    )
+    for suffix in (".txt", ".preset"):
+        path = tmp_path / f"p{suffix}"
+        presets.save(path, params)
+        raw = path.read_text(encoding="utf-8").splitlines()
+        assert raw[6] == "0" and raw[8] == "3" and raw[10] == "2"
+        assert raw[11] == "4" and raw[12] == "5" and raw[13] == "0.05"
+        loaded = presets.load(path)
+        assert (
+            loaded.word_spacing_sigma,
+            loaded.line_spacing_sigma,
+            loaded.font_size_sigma,
+            loaded.perturb_x_sigma,
+            loaded.perturb_y_sigma,
+        ) == (0, 3, 2, 4, 5)
+        assert loaded.perturb_theta_sigma == pytest.approx(0.05)
+
+
+def test_legacy_accepts_integral_float_spelling_but_rejects_fraction(tmp_path: Path) -> None:
+    raw = HandwritingParams().to_lines()
+    raw[6] = "2.0"
+    assert HandwritingParams.from_lines(raw).word_spacing_sigma == 2
+    raw[6] = "2.5"
+    with pytest.raises(HandwritingParams.ValidationError, match="int"):
+        HandwritingParams.from_lines(raw)
+    raw[6] = "nan"
+    with pytest.raises(HandwritingParams.ValidationError, match="int"):
+        HandwritingParams.from_lines(raw)
+
+
+def test_legacy_export_rejects_fractional_sigma_without_creating_file(tmp_path: Path) -> None:
+    """新界面合法小数不能无损进旧格式：明确拒绝并提示改存 JSON，不静默截断。"""
+    params = HandwritingParams(word_spacing_sigma=0.5)
+    with pytest.raises(HandwritingParams.ValidationError, match=r"JSON"):
+        params.to_lines()
+    path = tmp_path / "fraction.preset"
+    with pytest.raises(HandwritingParams.ValidationError, match=r"word_spacing_sigma"):
+        presets.save(path, params)
+    assert not path.exists()
+    json_path = tmp_path / "fraction.json"
+    presets.save(json_path, params)
+    assert presets.load(json_path).word_spacing_sigma == 0.5
+
+
 def test_to_from_lines() -> None:
     params = HandwritingParams(font_size=42, perturb_theta_sigma=0.05, font_path="a.ttf")
     rebuilt = HandwritingParams.from_lines(params.to_lines())
@@ -247,3 +300,13 @@ def test_sample_grid_preset_is_loadable_and_valid() -> None:
     assert params.font_path.endswith("汉呈吴红生钢笔楷书.ttf")
     assert params.background_path.endswith("红作文 格子.webp")
     assert isinstance(params, HandwritingParams)
+
+
+def test_every_bundled_preset_loads_and_validates() -> None:
+    """自带预设都应是可直接预览的有效数据（含历史遗留的楷书红作文纸）。"""
+    preset_dir = Path(__file__).resolve().parent.parent / "presets"
+    paths = sorted(preset_dir.glob("*.json"))
+    assert len(paths) >= 12
+    for path in paths:
+        params = presets.load(path)
+        params.validate(require_text=False)

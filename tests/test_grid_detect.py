@@ -164,3 +164,17 @@ def test_detect_grid_is_deterministic() -> None:
     assert a is not None and b is not None
     assert a.grid == b.grid
     assert a.confidence == b.confidence
+
+
+def test_corrupt_image_or_bad_array_raises_instead_of_claiming_no_grid(tmp_path: Path) -> None:
+    """不可读输入是错误，不能伪装成“这张纸没有等距格子”。"""
+    from PIL import UnidentifiedImageError
+
+    bad = tmp_path / "broken.png"
+    bad.write_bytes(b"not an image")
+    with pytest.raises(UnidentifiedImageError):
+        detect_grid(bad)
+    with pytest.raises(FileNotFoundError):
+        detect_grid(tmp_path / "missing.png")
+    with pytest.raises(ValueError, match="二维灰度或三维 RGB"):
+        detect_grid(np.zeros((2, 2, 3, 4), dtype=np.uint8))

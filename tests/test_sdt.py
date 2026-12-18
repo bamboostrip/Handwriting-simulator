@@ -171,6 +171,14 @@ def test_bad_or_empty_packs_are_rejected(tmp_path: Path) -> None:
         SdtStore(empty_zip)
 
 
+def test_sdt_error_is_a_validation_error_for_cli_exit_code(tmp_path: Path) -> None:
+    bad = tmp_path / "broken.zip"
+    bad.write_bytes(b"not a zip")
+    assert issubclass(SdtError, HandwritingParams.ValidationError)
+    with pytest.raises(HandwritingParams.ValidationError):
+        SdtStore(bad)
+
+
 def test_corrupt_glyph_in_store_falls_back_without_crash(tmp_path: Path) -> None:
     d = tmp_path / "corrupt"
     d.mkdir()

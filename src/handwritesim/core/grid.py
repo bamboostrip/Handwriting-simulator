@@ -370,10 +370,9 @@ def detect_grid(
     只有横线的信纸、横线不等距的稿纸、纯白纸以及花纹照片都会返回 ``None``，
     由调用方提示用户手填或更换稿纸，绝不强行套用中位数步进。
     """
-    try:
-        image = _as_rgb_image(background)
-    except Exception:
-        return None
+    # 输入不可读/格式损坏是错误，不是“这张纸没有格子”；让调用方显示真实原因。
+    # 正常解码后识别不到等距格子仍返回 None，由调用方提示手填。
+    image = _as_rgb_image(background)
     src_w, src_h = image.size
     if src_w < 40 or src_h < 40:
         return None

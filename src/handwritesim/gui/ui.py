@@ -1570,18 +1570,26 @@ class Ui_Form(object):
         gp.addWidget(self.label_perturb_x, 0, 0)
         self.spinBox_5 = NoWheelDoubleSpinBox(self.group_perturb)
         self.spinBox_5.setObjectName("spinBox_5")
-        self.spinBox_5.setProperty("value", 4)
         gp.addWidget(self.spinBox_5, 0, 1)
         self.label_perturb_y = QtWidgets.QLabel(self.group_perturb)
         gp.addWidget(self.label_perturb_y, 1, 0)
         self.spinBox_4 = NoWheelDoubleSpinBox(self.group_perturb)
         self.spinBox_4.setObjectName("spinBox_4")
-        self.spinBox_4.setProperty("value", 4)
         gp.addWidget(self.spinBox_4, 1, 1)
         for sb in (self.spinBox, self.spinBox_2, self.spinBox_3, self.spinBox_4, self.spinBox_5):
             sb.setDecimals(4)
             sb.setRange(0.0, 1000000.0)
             sb.setSingleStep(0.5)
+        # 显式写入基线的实际默认扰动（字距/行距/字号 σ=2，笔画偏移 σ=4）；
+        # 不再依赖空文本回退或 setProperty，避免首启显示值与实际采集值不一致。
+        for sb, default in (
+            (self.spinBox, 2.0),
+            (self.spinBox_2, 2.0),
+            (self.spinBox_3, 2.0),
+            (self.spinBox_4, 4.0),
+            (self.spinBox_5, 4.0),
+        ):
+            sb.setValue(default)
         self.label_perturb_theta = QtWidgets.QLabel(self.group_perturb)
         gp.addWidget(self.label_perturb_theta, 2, 0)
         self.doubleSpinBox_6 = NoWheelDoubleSpinBox(self.group_perturb)

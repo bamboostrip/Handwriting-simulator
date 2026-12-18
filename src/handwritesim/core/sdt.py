@@ -26,14 +26,16 @@ from typing import Any
 
 import numpy as np
 
+from .models import HandwritingParams
+
 MAX_GLYPH_FILE_BYTES = 8 * 1024 * 1024
 MAX_PACK_ENTRIES = 20000
 MAX_PACK_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 GLYPH_CACHE_LIMIT = 4096
 
 
-class SdtError(ValueError):
-    """SDT 轨迹包缺失、损坏或格式不受支持。"""
+class SdtError(HandwritingParams.ValidationError):
+    """SDT 轨迹包缺失、损坏或格式不受支持（按参数校验错误处理退出码）。"""
 
 
 @dataclass

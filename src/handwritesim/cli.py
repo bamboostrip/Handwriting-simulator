@@ -216,6 +216,17 @@ def main(argv: list[str] | None = None) -> int:
     # 背景：显式指定 > 预设已有背景 > 生成纯白背景
     generated_bg_path: Path | None = None
     if args.background:
+        # 格距属于原预设纸张。显式换成另一张背景时与 GUI 一样作废旧格距，
+        # 避免把旧格位套到新纸上；同一路径的显式覆盖仍可保留预设格子。
+        if params.grid is not None and params.background_path:
+            try:
+                same_background = (
+                    Path(args.background).resolve() == Path(params.background_path).resolve()
+                )
+            except OSError:
+                same_background = args.background == params.background_path
+            if not same_background:
+                params.grid = None
         params.background_path = args.background
     elif not params.background_path:
         try:
@@ -224,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
             bg_path.parent.mkdir(parents=True, exist_ok=True)
             bg.save(bg_path)
             generated_bg_path = bg_path
+            if params.grid is not None:
+                # 自动生成的全新白纸同样不可能继承预设里另一张纸的格距。
+                params.grid = None
             params.background_path = str(bg_path)
         except Exception as exc:  # noqa: BLE001
             print(f"创建背景失败：{exc}", file=sys.stderr)

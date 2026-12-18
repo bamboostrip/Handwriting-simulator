@@ -125,7 +125,8 @@ def test_formula_output_and_inline_display_split() -> None:
 def test_multiline_escaped_display_math_is_collapsed_to_one_line() -> None:
     md = "\\[\na+b \\\\\nc+d\n\\]\n"
     mi = parse_markdown(md, 30.0)
-    assert texts(mi) == ["\\[ a+b \\ c+d \\]"]
+    # 源码里的两个反斜杠（LaTeX 换行命令）必须原样保留，不能按 Markdown 转义压成一个。
+    assert texts(mi) == ["\\[ a+b \\\\ c+d \\]"]
     assert mi.warnings
 
 
@@ -512,3 +513,93 @@ def test_reference_links_and_shortcut_references_are_resolved() -> None:
     assert texts(parse_markdown("[x]\n\n[x]: /u", 36)) == ["x"]
     assert texts(parse_markdown("![图][id]\n\n[id]: /u", 36)) == ["［图片：图］"]
     assert texts(parse_markdown("[x][missing]\n", 36)) == ["[x][missing]"]
+
+
+def test_reference_definition_in_paragraph_is_visible_text_not_swallowed() -> None:
+    md = "参见下面的链接\n[Python]: https://python.org\n\n详情见 [Python]。"
+    assert texts(parse_markdown(md, 36)) == [
+        "参见下面的链接[Python]: https://python.org",
+        "详情见 [Python]。",
+    ]
+    # 真正的块级定义（空行后）继续生效，且不会污染一次新的解析。
+    assert texts(parse_markdown("参见\n\n[Python]: https://python.org\n\n[Python]", 36)) == [
+        "参见", "Python",
+    ]
+    # 代码块与 HTML 注释里的形似定义既不可见，也不应注册成引用。
+    code = parse_markdown("```\n[a]: /u\n```\n\n[a]\n", 36)
+    assert texts(code) == ["[a]: /u", "[a]"]
+    comment = parse_markdown("<!--\n[a]: /u\n-->\n\n[a]\n", 36)
+    assert texts(comment) == ["[a]"]
+    # Setext 下划线 "===" 结束标题后，下一行定义可以正常注册（与 Rust 一致）；
+    # 单独一行的 "===" 只是普通段落，不能误把定义吞掉。
+    assert texts(parse_markdown("标题\n===\n[id]: /u\n\n[id]\n", 36)) == ["标题", "id"]
+    assert texts(parse_markdown("===\n[id]: /u\n\n[id]\n", 36)) == ["=== [id]: /u", "[id]"]
+    # 表格后无空行的定义行在 Rust/pulldown-cmark 中显示为表格数据，不注册为定义；
+    # 保持这一可见行为，避免把该行从表格中静默删除。
+    table_def = parse_markdown("| a | b |\n| --- | --- |\n| 1 | 2 |\n[id]: /u\n\n[id]\n", 36)
+    assert "[id]: /u" in texts(table_def)[-2]
+    assert texts(table_def)[-1] == "[id]"
+
+
+def test_math_source_backslashes_are_preserved_in_all_forms() -> None:
+    md = (
+        r"行内 $\{x\}$、$a\,b$、$P\!$、$a\_b$、$a\%b$ 与 \(c\,d\)。"
+        "\n\n$$\n\\{x\\}\n$$\n\n"
+        r"\[P\,\!\]" + "\n"
+    )
+    mi = parse_markdown(md, 36)
+    t = texts(mi)
+    assert r"行内 \(\{x\}\)、\(a\,b\)、\(P\!\)、\(a\_b\)、\(a\%b\) 与 \(c\,d\)。" == t[0]
+    assert t[1] == r"\[\{x\}\]"
+    assert t[2] == r"\[P\,\!\]"
+    assert any(r"\{x\}" in w for w in mi.warnings)
+    assert any(r"a\,b" in w for w in mi.warnings)
+
+
+def test_list_ragged_sibling_indent_is_same_level_and_deep_nesting_still_works() -> None:
+    md = "- a\n - b\n  - c\n   - d\n"
+    assert texts(parse_markdown(md, 36)) == ["· a", "· b", "· c", "· d"]
+    mi = parse_markdown("1. a\n  2. b\n\n   3. c\n", 36)
+    assert texts(mi) == ["1. a", "2. b", "3. c"]
+    # 达到当前项的内容列才算嵌套；ragged sibling 之后继续按新基准判断。
+    assert texts(parse_markdown("- a\n - b\n    - c\n", 36)) == ["· a", "· b", "　· c"]
+    assert texts(parse_markdown("- a\n  - b\n    - c\n", 36)) == ["· a", "　· b", "　　· c"]
+    # 缩进 4 格超出顶层标记上限、又未达到当前项内容列：是 d 的 lazy continuation，
+    # 不能再多出项目符号；缩进 5 格达到 d 的内容列才成为它的嵌套子项。
+    ladder = "".join(" " * i + f"- {chr(97 + i)}\n" for i in range(6))
+    assert texts(parse_markdown(ladder, 36)) == ["· a", "· b", "· c", "· d - e", "　· f"]
+    ordered_ladder = "".join(" " * i + f"{i + 1}. {chr(97 + i)}\n" for i in range(6))
+    assert texts(parse_markdown(ordered_ladder, 36)) == ["1. a", "2. b", "3. c", "4. d 5. e 6. f"]
+
+
+def test_unclosed_link_targets_are_linear_and_keep_text() -> None:
+    import time
+
+    cases = [
+        ("](" * 16000, "](" * 16000),
+        ("[a](" * 16000, "[a](" * 16000),
+        ("![a](" * 16000, "![a](" * 16000),
+        ("[a" * 20000 + "\n\n[id]: /u", "[a" * 20000),
+        ("[" * 4000 + "a" + "]" * 4000 + "\n\n[a]: /u", "[" * 4000 + "a" + "]" * 4000),
+    ]
+    for source, expected in cases:
+        started = time.perf_counter()
+        mi = parse_markdown(source, 36)
+        elapsed = time.perf_counter() - started
+        assert texts(mi) == [expected]
+        # 旧实现逐候选回溯扫描，这些输入分别会卡住数十秒到数分钟；
+        # 预计算配对后均为线性，5 秒阈值留足慢机余量。
+        assert elapsed < 5.0
+
+
+def test_link_bracket_pairing_preserves_nested_escape_code_and_quote_cases() -> None:
+    assert texts(parse_markdown("[a[b]c](u)", 36)) == ["a[b]c"]
+    assert texts(parse_markdown(r"[a\]b](u)", 36)) == ["a]b"]
+    assert texts(parse_markdown("[x](foo(bar)baz)", 36)) == ["x"]
+    assert texts(parse_markdown('He said "see [x](u)."', 36)) == ['He said "see x."']
+    assert texts(parse_markdown("[a](" * 3 + ")", 36)) == ["[a]([a](a"]
+
+
+def test_excessive_nesting_is_reported_as_parse_error() -> None:
+    with pytest.raises(ValueError, match="嵌套层级过深"):
+        parse_markdown("> " * 1500 + "x\n", 36)

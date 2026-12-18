@@ -508,6 +508,28 @@ def test_grid_plain_text_and_default_no_grid_differ(tmp_path: Path) -> None:
     assert np.array_equal(np.asarray(no_grid), np.asarray(again))
 
 
+def test_grid_preview_is_lazy_and_matches_full_render_first_page(tmp_path: Path, monkeypatch) -> None:
+    """多页格子预览只栅格化第一张掩码，不先为全文分配所有整页画布。"""
+    import handwritesim.core.engine_fast as engine_fast
+
+    original = engine_fast._grid_rasterize_pages
+    rasterized: list[object] = []
+
+    def counting_rasterize(*args, **kwargs):
+        for mask in original(*args, **kwargs):
+            rasterized.append(mask)
+            yield mask
+
+    monkeypatch.setattr(engine_fast, "_grid_rasterize_pages", counting_rasterize)
+    params = _grid_params(tmp_path, "永" * 24)  # 3 列 × 2 行，共 4 页
+    preview = HandwritingEngine(backend="fast", seed=7).render_preview(params)
+    assert len(rasterized) == 1
+    pages = list(HandwritingEngine(backend="fast", seed=7).generate(params))
+    assert len(pages) == 4
+    assert len(rasterized) == 5
+    assert np.array_equal(np.asarray(preview), np.asarray(pages[0]))
+
+
 def test_handright_backend_rejects_grid_explicitly(tmp_path: Path) -> None:
     from handwritesim.core.engine_handright import HandrightEngine
 

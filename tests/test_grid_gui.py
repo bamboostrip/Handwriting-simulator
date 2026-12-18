@@ -360,6 +360,26 @@ def test_markdown_button_present_in_import_group(window) -> None:
     assert called == [True]
 
 
+def test_fresh_window_sigma_defaults_match_legacy_rendering(window) -> None:
+    """首启时界面显示值就是实际采集值，并保留基线的默认扰动（2/2/2/4/4）。"""
+    ui = window._ui
+    assert (
+        ui.spinBox.value(),
+        ui.spinBox_2.value(),
+        ui.spinBox_3.value(),
+        ui.spinBox_4.value(),
+        ui.spinBox_5.value(),
+    ) == (2.0, 2.0, 2.0, 4.0, 4.0)
+    got = window.collect_params()
+    assert (
+        got.word_spacing_sigma,
+        got.line_spacing_sigma,
+        got.font_size_sigma,
+        got.perturb_x_sigma,
+        got.perturb_y_sigma,
+    ) == (2.0, 2.0, 2.0, 4.0, 4.0)
+
+
 def test_gui_preserves_large_sigma_and_miswrite_rate_and_rejects_bad_enum_atomically(window) -> None:
     params = window.collect_params()
     params.miswrite_rate = 0.5
@@ -486,3 +506,16 @@ def test_failure_warning_uses_current_worker_quiet_flag_and_page_mismatch_is_rej
     region = window._regions[0]
     assert (region.x, region.y, region.w, region.h) == (100, 100, 200, 120)
     assert window._editing_row is None
+
+
+def test_detect_grid_corrupt_file_reports_failure_not_no_grid(window, tmp_path: Path, monkeypatch) -> None:
+    bad = tmp_path / "broken.png"
+    bad.write_bytes(b"not an image")
+    warnings: list[tuple] = []
+    infos: list[tuple] = []
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: warnings.append(a)))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: infos.append(a)))
+    window._ui.lineEdit_2.setText(str(bad))
+    window._detect_grid_from_background()
+    assert "识别失败" in window._ui.label_grid_info.text()
+    assert warnings and not infos

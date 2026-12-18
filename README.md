@@ -288,7 +288,7 @@ uv run handwrite-cli "很长很长的正文……" --font f.ttf --background bg.
 | 旧 JSON 预设缺少 `grid` / `ink` / `sdt_*` | 分别按 `None` / `None` / 关闭处理，行为与旧版一致 |
 | 含 `fixed_advance` 或未知 `grid` 字段 | 非 Python 版字段被忽略/不生效；`grid` 内部未知字段会报校验错误，不会静默降级 |
 
-旧预设载入后若再保存，将统一以新格式（v2/v3 + `#RRGGBB`）写出。
+旧版 18 行格式只支持整数列；整数值的 sigma（包括界面读回的 `2.0`）保存时会写回整数。当前界面也支持小数 sigma，这类设置如另存为 `.txt` / `.preset` 会明确提示无法无损保存，请改存 JSON；不会静默截断，也不会再写出保存后读不回的文件。默认的 `.json` 预设（v2/v3 + `#RRGGBB`，可含 `grid` / `ink` / 角色）完整保留小数。
 
 ## 项目结构
 

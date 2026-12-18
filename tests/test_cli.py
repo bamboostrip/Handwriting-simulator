@@ -229,3 +229,46 @@ def test_cli_invalid_auto_background_has_no_side_effect(tmp_path: Path, capsys) 
     assert ret == 2
     assert not (out_dir / "__background__.png").exists()
     assert "必须为正整数" in capsys.readouterr().err
+
+
+def test_cli_explicit_background_invalidates_preset_grid(tmp_path: Path, monkeypatch) -> None:
+    """CLI 覆盖成另一张背景时与 GUI 一致丢弃旧格距；同一路径可保留。"""
+    from PIL import Image
+
+    from handwritesim.core.grid import GridLayout
+
+    font = tmp_path / "fake.ttf"
+    font.write_bytes(b"placeholder")
+    old_bg = tmp_path / "old.png"
+    new_bg = tmp_path / "new.png"
+    grid = GridLayout(x0=10, y0=10, cell_w=20, row_step=20, cell_h=20, cols=2, rows=2)
+    preset = tmp_path / "grid.json"
+    presets.save_json(
+        HandwritingParams(
+            font_path=str(font), background_path=str(old_bg), grid=grid,
+        ),
+        preset,
+    )
+    seen: list[HandwritingParams] = []
+
+    class _FakeEngine:
+        def render_preview(self, params: HandwritingParams):
+            seen.append(params)
+            return Image.new("RGB", (8, 8), "white")
+
+    monkeypatch.setattr(cli, "HandwritingEngine", _FakeEngine)
+
+    ret = cli.main([
+        "--preset", str(preset), "--background", str(new_bg),
+        "--preview-only", "--out", str(tmp_path / "out_new"), "测试",
+    ])
+    assert ret == 0
+    assert seen[-1].background_path == str(new_bg)
+    assert seen[-1].grid is None
+
+    ret = cli.main([
+        "--preset", str(preset), "--background", str(old_bg),
+        "--preview-only", "--out", str(tmp_path / "out_same"), "测试",
+    ])
+    assert ret == 0
+    assert seen[-1].grid == grid

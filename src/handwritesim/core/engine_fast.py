@@ -1447,11 +1447,14 @@ def _grid_rasterize_pages(
     *,
     split_layers: bool,
     sdt: SdtStore | None = None,
-) -> list[np.ndarray | dict[tuple[int, str], np.ndarray]]:
-    """把放置清单逐页栅格化；分层模式返回 (role_id, 颜色) -> bool mask。"""
+) -> Iterator[np.ndarray | dict[tuple[int, str], np.ndarray]]:
+    """按页惰性栅格化放置清单；分层模式逐页产出 (role_id, 颜色) -> bool mask。
+
+    不在函数内汇总全部页面，调用方消费完一页即可释放该页的全尺寸掩码。
+    """
     grid = params.grid
     if grid is None:
-        return []
+        return
     metrics = grid_metrics(grid, width, height)
     if metrics is None:
         raise HandwritingParams.ValidationError(
@@ -1531,7 +1534,6 @@ def _grid_rasterize_pages(
                 {},
             )
 
-    result: list[np.ndarray | dict[tuple[int, str], np.ndarray]] = []
     for page in pages:
         if split_layers:
             layer_imgs: dict[tuple[int, str], Image.Image] = {}
@@ -1555,16 +1557,14 @@ def _grid_rasterize_pages(
                         overlay = np.zeros((height, width), dtype=bool)
                         layer_overlays[key] = overlay
                 draw_one(layer_draws[key], placement, overlay)
-            result.append(
-                {
-                    key: (
-                        np.asarray(img, dtype=bool) | layer_overlays[key]
-                        if key in layer_overlays
-                        else np.asarray(img, dtype=bool)
-                    )
-                    for key, img in layer_imgs.items()
-                }
-            )
+            yield {
+                key: (
+                    np.asarray(img, dtype=bool) | layer_overlays[key]
+                    if key in layer_overlays
+                    else np.asarray(img, dtype=bool)
+                )
+                for key, img in layer_imgs.items()
+            }
         else:
             img = Image.new("1", (width, height), 0)
             draw = ImageDraw.Draw(img)
@@ -1574,8 +1574,7 @@ def _grid_rasterize_pages(
             mask = np.asarray(img, dtype=bool)
             if overlay is not None:
                 mask = mask | overlay
-            result.append(mask)
-    return result
+            yield mask
 
 
 # ---------------------------------------------------------------------------
@@ -2124,7 +2123,9 @@ class FastEngine:
         混排时返回 list[dict[color->mask]]，纯文本返回 list[bool mask]。
         """
         if params.grid is not None:
-            return self._grid_main_page_masks(params, width, height)
+            # 区域合成需要按页随机访问（先确定总页数），这里保留列表；
+            # 无区域的普通格子生成/预览在 _grid_pages 中直接按需逐页消费。
+            return list(self._grid_main_page_masks(params, width, height))
         sdt = self._sdt_store_for(params)
         if params.paragraphs:
             if self._is_mixed(params):
@@ -2144,36 +2145,37 @@ class FastEngine:
 
     def _grid_main_page_masks(
         self, params: HandwritingParams, width: int, height: int
-    ) -> list[np.ndarray | dict[tuple[int, str], np.ndarray]]:
-        """主文字在格子模式下的逐页掩码（纯文本/段落/多 Run 全部走专用路径）。"""
+    ) -> Iterator[np.ndarray | dict[tuple[int, str], np.ndarray]]:
+        """主文字在格子模式下的逐页掩码生成器（纯文本/段落/多 Run 共用）。
+
+        每个页面在消费到它时才栅格化；不再先物化全部页面掩码。
+        """
         if params.grid is None:
-            return []
+            return
         has_text = bool(params.text.strip()) or bool(
             params.paragraphs
             and any(p.plain_text().strip() or p.text.strip() for p in params.paragraphs)
         )
         if not has_text:
-            return []
+            return
         rand = self._new_rand()
         sdt = self._sdt_store_for(params)
         if params.paragraphs:
             split_layers = _grid_paragraphs_need_layers(params)
             plans = _plan_grid_pages(params, rand, width, height, paragraphs=True)
-            return _grid_rasterize_pages(
+            yield from _grid_rasterize_pages(
                 params, plans, width, height, split_layers=split_layers, sdt=sdt
             )
+            return
         plans = _plan_grid_pages(params, rand, width, height, paragraphs=False)
-        return _grid_rasterize_pages(params, plans, width, height, split_layers=False, sdt=sdt)
+        yield from _grid_rasterize_pages(params, plans, width, height, split_layers=False, sdt=sdt)
 
     def _grid_pages(self, params: HandwritingParams) -> Iterator[Image.Image]:
         """格子模式逐页输出；背景与最终扰动/合成仍复用既有公共路径。"""
         background = self._first_background(params)
         height, width = background.shape[:2]
-        masks = self._grid_main_page_masks(params, width, height)
-        if not masks:
-            masks = [np.zeros((height, width), dtype=bool)]
         page_index = 0
-        for mask in masks:
+        for mask in self._grid_main_page_masks(params, width, height):
             yield self._finalize(
                 params,
                 mask,
@@ -2181,6 +2183,14 @@ class FastEngine:
                 page_index=page_index,
             )
             page_index += 1
+        if page_index == 0:
+            yield self._finalize(
+                params,
+                np.zeros((height, width), dtype=bool),
+                self._page_background(params, 0, (width, height)),
+                page_index=0,
+            )
+            page_index = 1
         # 文档底图剩余的空白页也输出，便于用户翻页浏览后再框选。
         while page_index < self._background_count(params):
             canvas = self._page_background(params, page_index, (width, height))
