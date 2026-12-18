@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from handwritesim.gui.about_dialog import AboutDialog
 from handwritesim.gui.guide_dialog import GuideDialog, _SECTIONS

@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QPoint, QSettings
-from PyQt6.QtGui import QTextCursor
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QScrollArea
+from PySide6.QtCore import QPoint, QSettings
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QScrollArea
 
 from handwritesim.gui.main_window import MainWindow
 
@@ -203,8 +203,8 @@ def test_preset_combo_wheel_does_not_switch(qapp, tmp_path: Path) -> None:
     预设下拉框位于可滚动面板内，若滚轮直接切换预设，用户滚动参数面板时
     会误触发配置变更，故需忽略滚轮事件（与 NoWheelSpinBox 同策略）。
     """
-    from PyQt6.QtCore import QPoint, QPointF, Qt
-    from PyQt6.QtGui import QWheelEvent
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
 
     from handwritesim.gui.ui import NoWheelComboBox
 
@@ -379,7 +379,7 @@ def test_import_docx_all_handwriting(window, monkeypatch, tmp_path: Path) -> Non
         if p.runs:
             assert all(r.role_id == 0 for r in p.runs)
     # 验证编辑器中的字符格式属性均非打印体/高亮角色 (role_id 0 或 None)
-    from PyQt6.QtGui import QTextCharFormat
+    from PySide6.QtGui import QTextCharFormat
     doc = window._ui.textEdit.document()
     for i in range(doc.blockCount()):
         it = doc.findBlockByNumber(i).begin()
@@ -973,7 +973,7 @@ def test_status_bar_about_button_opens_dialog(panel_window: MainWindow, monkeypa
 
 def test_collapsible_section_api(panel_window: MainWindow) -> None:
     """CollapsibleSection：标题计数、切换、回调与内容保活。"""
-    from PyQt6.QtWidgets import QLabel
+    from PySide6.QtWidgets import QLabel
 
     from handwritesim.gui.collapsible import CollapsibleSection
 

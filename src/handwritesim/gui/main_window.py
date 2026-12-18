@@ -13,9 +13,9 @@ from pathlib import Path
 
 from PIL import Image
 from PIL import ImageQt
-from PyQt6 import QtCore, QtGui, QtWidgets
-from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import (
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import (
     QMainWindow,
     QFileDialog,
     QMessageBox,
@@ -259,7 +259,7 @@ class MainWindow(QMainWindow):
     # 角色管理
     # ------------------------------------------------------------------
     def _refresh_role_list(self) -> None:
-        from PyQt6.QtGui import QColor
+        from PySide6.QtGui import QColor
         lst = self._ui.role_list
         lst.blockSignals(True)
         lst.clear()
@@ -469,8 +469,8 @@ class MainWindow(QMainWindow):
     # 富文本排版工具
     # ------------------------------------------------------------------
     def _set_block_align(self, flag: int) -> None:
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtGui import QTextBlockFormat
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QTextBlockFormat
 
         cursor = self._ui.textEdit.textCursor()
         fmt = QTextBlockFormat()
@@ -484,7 +484,7 @@ class MainWindow(QMainWindow):
         self._preview_timer.start()
 
     def _indent_current_block(self) -> None:
-        from PyQt6.QtGui import QTextBlockFormat
+        from PySide6.QtGui import QTextBlockFormat
 
         cursor = self._ui.textEdit.textCursor()
         fmt = QTextBlockFormat()
@@ -495,8 +495,8 @@ class MainWindow(QMainWindow):
 
     def _set_paragraphs(self, paras) -> None:
         """将段落列表回填为富文本（含 Run 角色背景）。"""
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
 
         editor = self._ui.textEdit
         editor.clear()
@@ -686,7 +686,7 @@ class MainWindow(QMainWindow):
 
     def _on_region_selected(self, rect) -> None:
         """预览图上框选完成：换算回原始背景坐标并弹出编辑对话框。"""
-        from PyQt6.QtWidgets import QDialog
+        from PySide6.QtWidgets import QDialog
 
         # 预览图坐标 -> 原始背景坐标（scale = 原始/预览，≥1）
         scale = self._preview_scale_now()
@@ -772,7 +772,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_region_list(self) -> None:
         """刷新区域列表（红框不再常驻，仅悬浮列表项时临时高亮）。"""
-        from PyQt6.QtWidgets import QListWidgetItem
+        from PySide6.QtWidgets import QListWidgetItem
 
         lst = self._ui.region_list
         lst.blockSignals(True)
@@ -841,7 +841,7 @@ class MainWindow(QMainWindow):
 
     def _show_region_highlight(self, row: int | None) -> None:
         """在预览图上临时高亮指定区域；row 为 None 时清除高亮。"""
-        from PyQt6.QtCore import QRect
+        from PySide6.QtCore import QRect
 
         if row is None or not 0 <= row < len(self._regions):
             self._ui.label_11.set_region_rects([])
@@ -875,7 +875,7 @@ class MainWindow(QMainWindow):
         row = self._ui.region_list.row(item)
         if not 0 <= row < len(self._regions):
             return
-        from PyQt6.QtCore import QRect
+        from PySide6.QtCore import QRect
 
         region = self._regions[row]
         # 区域在其他页时先翻过去，调整框才有意义
@@ -925,7 +925,7 @@ class MainWindow(QMainWindow):
         self._show_region_highlight(None)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        from PyQt6.QtCore import QEvent
+        from PySide6.QtCore import QEvent
 
         if obj is self._ui.region_list.viewport() and event.type() == QEvent.Type.Leave:
             self._show_region_highlight(None)
@@ -953,7 +953,7 @@ class MainWindow(QMainWindow):
 
     def _edit_region(self, item) -> None:
         """双击列表项重新编辑该区域。"""
-        from PyQt6.QtWidgets import QDialog
+        from PySide6.QtWidgets import QDialog
 
         row = self._ui.region_list.row(item)
         if not 0 <= row < len(self._regions):
@@ -1434,8 +1434,8 @@ class MainWindow(QMainWindow):
         通过 QTextFragment 的 UserProperty 或背景色还原 role_id，
         合并连续同角色片段为 TextRun，实现自然流式混排。
         """
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtGui import QTextCharFormat
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QTextCharFormat
 
         from ..core.models import Paragraph, TextRun
 

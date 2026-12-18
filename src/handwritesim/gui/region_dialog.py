@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.models import Paragraph, parse_color
 from .ui import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox

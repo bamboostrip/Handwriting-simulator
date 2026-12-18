@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QRect, QSettings
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QRect, QSettings
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from handwritesim.core.grid import GridLayout
 from handwritesim.core.models import (

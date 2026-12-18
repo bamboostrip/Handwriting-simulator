@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt6 import QtCore, QtGui, QtWidgets
-from PyQt6.QtCore import QThread, pyqtSignal
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import QThread, Signal
 
 from .. import __version__
 from ..core.updater import (
@@ -22,7 +22,7 @@ from .update_dialog import UpdateDialog
 class CheckUpdateWorker(QThread):
     """后台异步检查更新线程。"""
 
-    finished = pyqtSignal(object)  # UpdateInfo or None
+    finished = Signal(object)  # UpdateInfo or None
 
     def __init__(self, current_version: str) -> None:
         super().__init__()

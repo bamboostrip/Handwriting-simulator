@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PyQt6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 # 折叠态图标：与 Rust 版折叠头一致（展开 ▼ / 折叠 ▶）
 _ARROW_EXPANDED = "▼"
@@ -36,7 +36,7 @@ class CollapsibleSection(QtWidgets.QWidget):
     """
 
     # 折叠态变化：True = 已折叠
-    toggled = QtCore.pyqtSignal(bool)
+    toggled = QtCore.Signal(bool)
 
     def __init__(
         self,

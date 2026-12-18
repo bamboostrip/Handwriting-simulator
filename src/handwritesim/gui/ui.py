@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.paths import bundled_sdt_pack_path
 from ..core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
@@ -694,9 +694,9 @@ class PreviewLabel(QtWidgets.QLabel):
     坐标换算以实际显示位图的逻辑尺寸为基准，兼容系统 DPI 缩放。
     """
 
-    region_selected = QtCore.pyqtSignal(object)  # QtCore.QRect（预览图坐标）
-    region_geometry_changed = QtCore.pyqtSignal(object)  # 调整后的新矩形（预览图坐标）
-    region_edit_cancelled = QtCore.pyqtSignal()  # 编辑态被取消（Esc/点击框外）
+    region_selected = QtCore.Signal(object)  # QtCore.QRect（预览图坐标）
+    region_geometry_changed = QtCore.Signal(object)  # 调整后的新矩形（预览图坐标）
+    region_edit_cancelled = QtCore.Signal()  # 编辑态被取消（Esc/点击框外）
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)

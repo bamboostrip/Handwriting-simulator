@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Qt 绑定由 PyQt6 迁移至 PySide6**：全部 `PyQt6` 导入改为 `PySide6`，信号声明 `pyqtSignal` 改为 `Signal`；运行时依赖由 `PyQt6>=6.6` 改为 `PySide6-Essentials>=6.6`（仅包含 QtCore/QtGui/QtWidgets 等基础模块，不引入 WebEngine 等 Addons）；`HandWriteSim.spec` 适配 PySide6 的包布局与模块名，保持原有插件裁剪与行为不变。
+
 ## [0.6.3] - 2026-12-18
 
 ### Added

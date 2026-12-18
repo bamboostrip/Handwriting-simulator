@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 # GUI 用例使用 offscreen 平台：无显示环境下也能创建 QApplication。
-# 必须在导入 PyQt6 之前设置（本项目其他 GUI 测试文件同策略）。
+# 必须在导入 PySide6 之前设置（本项目其他 GUI 测试文件同策略）。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
@@ -478,7 +478,7 @@ def test_region_paragraph_runs_survive_serialization_roundtrip() -> None:
 @pytest.fixture(scope="module")
 def qapp():
     """模块级 QApplication（offscreen），GUI 用例共享。"""
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
 
     return QApplication.instance() or QApplication([])
 
@@ -486,7 +486,7 @@ def qapp():
 @pytest.fixture()
 def panel_settings(tmp_path: Path, monkeypatch):
     """把右栏折叠态的 QSettings 指向临时 INI，避免污染真实注册表。"""
-    from PyQt6.QtCore import QSettings
+    from PySide6.QtCore import QSettings
 
     import handwritesim.gui.ui as ui_module
 
@@ -567,7 +567,7 @@ def test_apply_font_to_table_only_same_table(panel_window, monkeypatch) -> None:
 
 def test_edit_region_passes_table_context(panel_window, monkeypatch) -> None:
     """双击编辑区域时：表格区域传入 table_index 与整表字体回调，普通区域为 None。"""
-    from PyQt6.QtWidgets import QDialog
+    from PySide6.QtWidgets import QDialog
 
     import handwritesim.gui.main_window as mw_module
     from handwritesim.core.models import TextRegion
@@ -628,7 +628,7 @@ def test_region_dialog_font_controls_enabled_for_handwriting(qapp) -> None:
 
 def test_region_dialog_apply_font_to_table_button(qapp, monkeypatch) -> None:
     """表格区域显示整表字体按钮：点击回调当前字体+字号，且不关闭对话框。"""
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     from handwritesim.gui.region_dialog import RegionDialog
 
@@ -665,7 +665,7 @@ def test_region_dialog_apply_font_to_table_button(qapp, monkeypatch) -> None:
 
 def test_region_dialog_apply_table_font_without_callback(qapp, monkeypatch) -> None:
     """未配置整表字体回调时点击按钮给出提示而非静默失败。"""
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     from handwritesim.gui.region_dialog import RegionDialog
 
@@ -689,7 +689,7 @@ def test_region_dialog_validates_font_file_for_handwriting(
     qapp, monkeypatch, tmp_path: Path
 ) -> None:
     """手写体区域的字体文件存在性校验同样生效（原先只在打印体校验）。"""
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     from handwritesim.gui.region_dialog import RegionDialog
 

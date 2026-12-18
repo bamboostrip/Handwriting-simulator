@@ -21,7 +21,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QSettings
+from PySide6.QtCore import QSettings
 
 logger = logging.getLogger(__name__)
 
