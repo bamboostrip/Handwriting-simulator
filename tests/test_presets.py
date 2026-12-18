@@ -310,3 +310,17 @@ def test_every_bundled_preset_loads_and_validates() -> None:
     for path in paths:
         params = presets.load(path)
         params.validate(require_text=False)
+
+
+def test_bundled_sdt_pack_path_is_saved_portably_and_resolved(tmp_path: Path) -> None:
+    from handwritesim.core.paths import bundled_sdt_pack_path
+
+    bundled = bundled_sdt_pack_path()
+    assert Path(bundled).is_file()
+    params = HandwritingParams(sdt_enabled=True, sdt_pack_path=bundled)
+    path = tmp_path / "with_sdt.json"
+    presets.save(path, params)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["params"]["sdt_pack_path"] == "assets/sdt_trajectories.zip"
+    loaded = presets.load(path)
+    assert Path(loaded.sdt_pack_path) == Path(bundled)

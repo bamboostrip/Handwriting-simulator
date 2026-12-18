@@ -36,7 +36,7 @@ from ..core import doc_render
 from ..core import presets
 from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragraphs, _is_chinese_heading, has_docx_highlights
 from .role_manager import RoleManagerDialog, role_background
-from ..core.paths import assets_root, ensure_assets_dirs
+from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
 from ..core.updater import (
     GITHUB_REPO_URL,
     RUST_REPO_URL,
@@ -1700,7 +1700,8 @@ class MainWindow(QMainWindow):
             self._applying_grid = previous_grid
 
         ui.checkBox_sdt.setChecked(bool(p.sdt_enabled))
-        ui.lineEdit_sdt_pack.setText(p.sdt_pack_path or "")
+        # 旧预设/显式空路径启用时回填便携包随附的默认包；未携带 assets/ 的独立 exe 仍为空。
+        ui.lineEdit_sdt_pack.setText(p.sdt_pack_path or bundled_sdt_pack_path())
         ink = p.ink
         if ink is not None:
             ui.doubleSpinBox_ink_elasticity.setValue(float(ink.elasticity))

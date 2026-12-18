@@ -20,7 +20,7 @@
 - **SDT 轨迹渲染（实验，默认关闭）**：新增 `sdt_enabled` / `sdt_pack_path` 与 `core/sdt.py`，支持自定义 zip/目录轨迹包（`<码点>.npy`，float32 `(N,4..)`、单字与包体积限制、损坏拒绝），仅替换手写汉字字形绘制；未覆盖字符、英文数字、打印体（角色/区域）与公式回退字体，字宽/行高/分页不变。开启后同 seed 可复现。
 - **墨迹级后处理（实验，默认关闭）**：新增 `InkParams` / `params.ink` 与 `core/ink.py`，支持弹性形变、按连续墨迹行施加浓淡与干笔飞白；引擎新增局部 `uint8` alpha 覆盖率层契约与统一混合（`blend_alpha`，0~255 四舍五入混合、越界裁剪），打印体层/区域保持旧直写不参与后处理。
 - **多页预览底图复用（P1）**：FastEngine 按「背景路径 + 文件 mtime/大小 + 目标尺寸」做有界 LRU 缓存，同背景多页只解码/缩放一次；不同背景或首页尺寸不一致仍走原加载/缩放路径，逐页像素与未缓存路径一致。
-- **预设/模型实验字段**：旧 JSON/18 行文本预设缺 `grid` / `ink` / `sdt_*` 时分别按 `None` / `None` / 关闭处理；`HandwritingParams.validate` 拒绝非法 grid、越界 ink 参数及启用 SDT 却无自定义轨迹包；`handright` 可选后端对格子/SDT/墨迹明确报错，不静默错排。
+- **预设/模型实验字段**：旧 JSON/18 行文本预设缺 `grid` / `ink` / `sdt_*` 时分别按 `None` / `None` / 关闭处理；`HandwritingParams.validate` 拒绝非法 grid、越界 ink 参数及启用 SDT 但既无内置包又无自定义轨迹包的情况；`handright` 可选后端对格子/SDT/墨迹明确报错，不静默错排。
 
 ### Changed
 
@@ -46,7 +46,7 @@
 ### Docs
 
 - 新增 `docs/2026-12-17-rust-063-sync-acceptance.md`（Phase 1–5 验收、SDT 许可审计、性能记录）与 `docs/2026-12-17-pr4-triage.md`（PR #4 按需分件结论）；README 更新格子/Markdown/SDT/墨迹说明、CLI 与预设兼容性。
-- **SDT 内置轨迹包未随 Python 版分发**：上游 `assets/sdt_trajectories.zip` 的数据来源/再分发许可未明确记录，按交接文档 §6 仅保留自定义轨迹包导入；空 `sdt_pack_path` 会给出可操作报错。
+- **便携 zip 集成 SDT 轨迹包（按负责人要求）**：将 Rust v0.6.3 参考仓库的 `assets/sdt_trajectories.zip`（6763 个字形轨迹，5,896,642 字节）纳入本仓库 `assets/`，`build.ps1` 与 GitHub Actions 便携包均复制到解压后的 `assets/`。SDT 路径为空时自动解析并使用该内置包；便携包 GUI 默认显示实际路径，预设保存为相对路径 `assets/sdt_trajectories.zip`，解压到新目录仍可用。单文件 exe 不内嵌轨迹数据，未携带 `assets/` 时保留明确报错并允许选择自定义包。
 
 ## [0.5.1] - 2026-10-29
 

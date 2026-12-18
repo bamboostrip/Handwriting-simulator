@@ -49,15 +49,16 @@ jobs:
         if: runner.os == 'macOS'
         run: codesign --force --deep -s - "dist/${{ matrix.exe_name }}"
 
-      # 组装便携包：exe + 预设 + 背景(webp) + 空 fonts 目录（用户自备字体）
+      # 组装便携包：exe + 预设 + 背景(webp) + assets/内置 SDT 包 + 空 fonts 目录（用户自备字体）
       # 同时产出单文件 exe（老用户升级直接替换旧 exe，应用内自动更新优先使用）
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force "staging/fonts", "staging/backgrounds", "staging/presets" | Out-Null
+          New-Item -ItemType Directory -Force "staging/fonts", "staging/backgrounds", "staging/presets", "staging/assets" | Out-Null
           Copy-Item -Recurse "backgrounds/*" "staging/backgrounds/"
           Copy-Item -Recurse "presets/*" "staging/presets/"
+          Copy-Item -Recurse "assets/*" "staging/assets/"
           Copy-Item "dist/${{ matrix.exe_name }}" "staging/"
           Copy-Item "packaging/fonts-README.txt" "staging/fonts/README.txt"
           Compress-Archive -Path "staging/*" -DestinationPath "${{ matrix.artifact }}.zip" -Force
@@ -68,9 +69,10 @@ jobs:
         shell: bash
         run: |
           set -e
-          mkdir -p staging/fonts staging/backgrounds staging/presets
+          mkdir -p staging/fonts staging/backgrounds staging/presets staging/assets
           cp -r backgrounds/. staging/backgrounds/
           cp -r presets/. staging/presets/
+          cp -r assets/. staging/assets/
           cp "dist/${{ matrix.exe_name }}" staging/
           cp packaging/fonts-README.txt staging/fonts/README.txt
           cd staging

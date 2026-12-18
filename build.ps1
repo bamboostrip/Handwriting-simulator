@@ -3,7 +3,7 @@
 # Output:
 #   dist/HandWriteSim.exe                 (single file, copy it anywhere)
 #   dist/HandWriteSim-windows-x86_64.zip  (portable bundle:
-#                                          exe + presets + backgrounds + fonts dir,
+#                                          exe + presets + backgrounds + fonts dir + assets/,
 #                                          same layout as the GitHub Actions artifact)
 
 $ErrorActionPreference = "Stop"
@@ -19,10 +19,12 @@ uv run --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 # 组装便携包：exe + 预设 + 背景 + fonts 目录（与 Actions 产物结构一致）
 # 本地打包额外携带 fonts/ 下的字体（自用，版权字体不入库不上传）
 Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force "$staging\fonts", "$staging\backgrounds", "$staging\presets" | Out-Null
+New-Item -ItemType Directory -Force "$staging\fonts", "$staging\backgrounds", "$staging\presets", "$staging\assets" | Out-Null
 # 背景源素材已统一为 webp（体积小质量高），直接拷贝
 Copy-Item -Recurse (Join-Path $root "backgrounds\*") "$staging\backgrounds\"
 Copy-Item -Recurse (Join-Path $root "presets\*") "$staging\presets\"
+# 便携包随附 SDT 轨迹包（单文件 exe 不内嵌；应用从 exe 旁 assets/ 自动发现）
+Copy-Item -Recurse (Join-Path $root "assets\*") "$staging\assets\"
 Copy-Item (Join-Path $dist "HandWriteSim.exe") "$staging\"
 # 本地字体目录（存在则全部携带，供自用）
 if (Test-Path (Join-Path $root "fonts")) {

@@ -31,7 +31,7 @@
 > 两个版本功能保持同步（PDF 导出、错字率模拟 Python 版已对齐）。
 > 由于 Rust 版性能优异，部分新功能可能由 Rust 版先行实现，随后同步到 Python 版。
 >
-> 本轮已同步 Rust v0.6.3 的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，自定义轨迹包）、墨迹级后处理（实验）与多页底图复用**；公式排版/符号图形/预览缩放引导/MCP 等列为后续独立排期。SDT 上游轨迹包的数据许可未确认，Python 版不内置，只支持自定义轨迹包。
+> 本轮已同步 Rust v0.6.3 的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，便携包随附轨迹包）、墨迹级后处理（实验）与多页底图复用**；公式排版/符号图形/预览缩放引导/MCP 等列为后续独立排期。便携 zip 已按负责人要求附带 `assets/sdt_trajectories.zip`，可直接启用，也支持自定义轨迹包。
 
 ## 技术栈
 
@@ -75,7 +75,7 @@
 - **多页预览**：上一页 / 下一页 / 页码指示，自动分页
 - **预览底色切换**：浅灰绿 / 深灰两档，背景图与底色撞色时可切换以区分边界
 - **预设系统**：预设文件夹（`presets/`）内预设可直接下拉切换，也支持保存 / 载入任意位置（JSON 格式，颜色为 `#RRGGBB`），旧版预设自动兼容
-- **SDT 轨迹渲染（实验，默认关闭）**：「笔迹仿真与版式 → SDT 轨迹渲染（实验）」可选自定义轨迹包（zip 或目录，内含 `<码点>.npy`）；只替换手写汉字的字形绘制，未覆盖字符/英文数字/打印体/公式回退字体轮廓，字宽、行高、分页不变。**Python 版未内置轨迹包**（上游数据许可审计未通过），空路径启用会明确报错。
+- **SDT 轨迹渲染（实验，默认关闭）**：「笔迹仿真与版式 → SDT 轨迹渲染（实验）」在便携 zip 中默认填入随附的 `assets/sdt_trajectories.zip`，勾选即可使用；也可改成自定义轨迹包（zip 或目录，内含 `<码点>.npy`）。只替换手写汉字的字形绘制，未覆盖字符/英文数字/打印体/公式回退字体轮廓，字宽、行高、分页不变。单独运行未携带 `assets/` 的 exe 时，启用但路径为空会明确报错而不是静默回退字体。
 - **墨迹级后处理（实验，默认关闭）**：弹性形变、逐行墨色浓淡与干笔飞白；打印体角色/区域不参与后处理，固定 seed 可复现；关闭时与旧路径逐像素一致。
 - **右栏六组折叠布局**：参数面板分为「预设 / 文本内容 / 文字区域 / 笔迹角色 / 导入素材 / 笔迹仿真与版式」六组；高频的「预设」置顶并默认展开（旧版底部折叠记录迁移一次，之后仍按用户选择记忆），组头带箭头、计数徽标与折叠记忆（`QSettings`）；四种「导入文件」入口（Word 正文 `.docx` / PDF·Word 打印底图 / 背景图片 / 字体）统一收进「导入素材」组并配语义说明；「选区角色」标记条仅在编辑器选中文字时出现
 - **深色模式与状态栏**：底部状态栏左侧为「v{版本} · 关于与更新」，右侧一键轮转「跟随系统 / 浅色 / 深色」主题并即时生效、重启后保持
@@ -277,7 +277,7 @@ uv run handwrite-cli "很长很长的正文……" --font f.ttf --background bg.
 
 - `grid` 坐标/尺寸单位为**背景原图像素**；`cols/rows=0` 表示按画布自动推算，显式值也会裁剪到画布可容纳范围；`cell_h=0` 表示与 `row_step` 相同。示例见 `presets/楷书 红作文格子 对齐.json`。**不存在 `fixed_advance` 字段**，也不接受该字段。
 - `ink` 启用示例：`{"enabled": true, "elasticity": 1.0, "density_jitter": 0.30, "dry_brush_probability": 0.60, "dry_brush_min_opacity": 0.55}`（各数值范围 0~1；默认关闭）。
-- `sdt_pack_path` 指向自定义轨迹包（zip 或目录）。Python 版不内置上游轨迹包；启用 SDT 时留空会被校验拒绝。
+- `sdt_pack_path` 指向轨迹包（zip 或目录）；留空时自动使用便携包随附的 `assets/sdt_trajectories.zip`。在便携包内保存预设时该路径会写成相对路径 `assets/sdt_trajectories.zip`，换机器解压后仍可解析。独立 exe 未携带 `assets/` 时，启用 SDT 必须显式指定自定义包。
 
 ### 兼容性
 
@@ -321,7 +321,7 @@ Handwriting-simulator/
 │   │   ├── engine_handright.py  # HandrightEngine：handright 经典后端
 │   │   ├── grid.py              # GridLayout/GridDetection、格子几何裁剪与 Pillow 格线识别
 │   │   ├── markdown_io.py       # Markdown → Paragraph/TextRun（标题/列表/表格/代码/公式提示）
-│   │   ├── sdt.py               # 自定义 SDT 轨迹包读取与笔顺折线栅格化（不内置资产）
+│   │   ├── sdt.py               # SDT 轨迹包读取（内置/自定义）与笔顺折线栅格化
 │   │   ├── ink.py               # alpha 覆盖率墨迹后处理：弹性/浓淡/飞白与混合
 │   │   ├── docx_io.py           # docx 解析：段落对齐 + 首行缩进（含样式链继承）、表格 body 元素流
 │   │   ├── docx_tables.py       # docx 表格视图与单元格定位（跨页匹配 / 行列带矩形推断）
@@ -392,7 +392,7 @@ Handwriting-simulator/
 
 ### SDT 轨迹与墨迹后处理（实验）
 
-- **SDT**：`sdt_enabled=True` 时按 `sdt_pack_path` 打开自定义轨迹包（zip/目录，`<码点>.npy`），仅对手写 CJK 统一表意文字中 `contains()` 的字符用笔顺折线替代字体轮廓；绘制保留字形墨迹框（字宽/行高/分页仍由原字体布局决定），未覆盖字符/ASCII/打印体角色与区域回退字体轮廓。单个 npy ≤8MiB、包条目/解压体积有上限、损坏轨迹拒绝并回退字体。**不读取/不分发 Rust 资产目录的 sdt_trajectories.zip**。
+- **SDT**：`sdt_enabled=True` 时打开 `sdt_pack_path` 指定的轨迹包（zip/目录，`<码点>.npy`）；路径留空则自动使用资产根目录下的 `assets/sdt_trajectories.zip`。仅对手写 CJK 统一表意文字中 `contains()` 的字符用笔顺折线替代字体轮廓；绘制保留字形墨迹框（字宽/行高/分页仍由原字体布局决定），未覆盖字符/ASCII/打印体角色与区域回退字体轮廓。单个 npy ≤8MiB、包条目/解压体积有上限、损坏轨迹拒绝并回退字体。便携 zip 与本地 `build.ps1`、GitHub Actions 便携包都会带入仓库 `assets/sdt_trajectories.zip`；单文件 exe 不内嵌该数据。
 - **墨迹后处理**：`params.ink` 启用时先对笔画扰动后的 bool 掩码生成 0/255 alpha 覆盖率层，再调用 `core/ink.py` 做平滑位移场弹性形变（前向双线性 splat）、按连续墨迹行做浓淡（水平正弦 × band_gain）与概率干笔飞白（四方向渐浓 + 低分辨率纹理 n³），最后按 `blend_alpha` 以 0..255 覆盖率混合到 RGB；`blend_alpha` 的输入契约支持任意 0..255 alpha，打印体层/区域保持旧直写不进入后处理。关闭/无效果时完全走旧二值直写路径，输出逐像素不变。
 
 ### 多页底图复用
@@ -450,7 +450,7 @@ uv run pytest tests/test_presets.py -v
 
 仓库内置的 `backgrounds/`（信纸、格子纸等）与 `presets/`（参数示例）均为原创素材，可自由使用与分发。
 
-**SDT 轨迹包版权提示**：Rust 参考仓库的 `assets/sdt_trajectories.zip` 未随附轨迹数据来源/再分发许可说明，因此 Python 版**不内置、不再分发该轨迹包**，只支持用户导入许可明确的自定义轨迹包；若未来确认上游数据许可，可在独立变更中审计并纳入打包资产。
+**SDT 轨迹包说明**：应负责人明确要求，便携 zip 现已附带从 Rust v0.6.3 参考仓库取得的 `assets/sdt_trajectories.zip`（6763 个 `.npy` 字形轨迹，5,896,642 字节）。仓库内副本位于 `assets/sdt_trajectories.zip`，便携包解压后位于 exe 同级的 `assets/`；单文件 exe 不内嵌，若脱离便携包单独运行，可把 `assets/sdt_trajectories.zip` 放到 exe 旁的 `assets/`，或在界面中选择自定义轨迹包。应用只读本地资产，不依赖 Rust 工作区路径。
 
 ## 打包发布
 
@@ -464,7 +464,7 @@ uv run --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 
 > 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），会自动在 Windows / Linux / macOS 三平台打包并组装便携 zip + 单文件升级包（exe + 预设 + 背景 + fonts 目录），打标签时自动发布到 Release。
 
-- 产物：`dist/HandWriteSim`（**单文件**，Windows 约 55 MB，Linux/macOS 体积相近）；Release 中每个平台另有**便携 zip**（首次使用，解压即用）与**单文件升级包**（老用户直接替换旧可执行文件即可，应用内自动更新用的就是这个文件）
+- 产物：`dist/HandWriteSim`（**单文件**，Windows 约 55 MB，Linux/macOS 体积相近）；Release 中每个平台另有**便携 zip**（首次使用，解压即用，含 `assets/sdt_trajectories.zip` 等资源）与**单文件升级包**（老用户直接替换旧可执行文件即可，应用内自动更新用的就是这个文件；不含独立的 `assets/` 轨迹包）
 - 便携模式：首次运行自动创建 `fonts/`、`backgrounds/`、`presets/` 目录，把资源放进去即可，整个文件夹可随意拷贝
 - 打包配置见 `HandWriteSim.spec`（PyInstaller onefile 模式），已按 `sys.platform` 跨平台适配：
   - imageformats 插件按平台文件名收集（`qjpeg.dll` / `libqjpeg.so` / `libqjpeg.dylib`）

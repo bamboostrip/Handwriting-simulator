@@ -263,3 +263,13 @@ def test_sdt_corrupt_pack_raises_instead_of_silent_font_fallback(tmp_path: Path)
     p.sdt_pack_path = str(bad)
     with pytest.raises(SdtError):
         _img(p)
+
+
+def test_bundled_sdt_pack_is_used_when_path_empty(tmp_path: Path) -> None:
+    """便携包/开发目录的内置轨迹包应可直接启用，无需手动填写路径。"""
+    old = _arr(_img(_base(tmp_path, "永")))
+    p = _base(tmp_path, "永")
+    assert p.sdt_pack_path == ""
+    p.sdt_enabled = True
+    new = _arr(_img(p))
+    assert not np.array_equal(new, old), "启用 SDT 后覆盖字应由内置轨迹包绘制"

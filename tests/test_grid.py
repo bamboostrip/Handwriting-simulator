@@ -189,12 +189,14 @@ def test_bad_grid_dict_in_preset_raises_validation_error() -> None:
         HandwritingParams.from_dict({"ink": {"elasticity": 0.2, "unknown": 1}})
 
 
-def test_sdt_empty_pack_is_explicitly_rejected(tmp_path: Path) -> None:
-    # 上游轨迹数据许可未确认：不内置、不静默回退。
+def test_sdt_empty_pack_uses_bundled_or_rejects_when_missing(tmp_path: Path, monkeypatch) -> None:
+    # 便携包/开发目录随附内置轨迹包：空路径自动使用；未携带 assets/ 时才明确拒绝。
     params = HandwritingParams(
         font_path=_font(), background_path=_bg(tmp_path), sdt_enabled=True, sdt_pack_path=""
     )
-    with pytest.raises(HandwritingParams.ValidationError, match="未内置 SDT 轨迹包"):
+    params.validate(require_text=False)
+    monkeypatch.setattr("handwritesim.core.paths.bundled_sdt_pack_path", lambda: "")
+    with pytest.raises(HandwritingParams.ValidationError, match="未找到内置 SDT 轨迹包"):
         params.validate(require_text=False)
 
 

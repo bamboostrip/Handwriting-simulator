@@ -215,15 +215,35 @@ def test_coords_subdirectory_is_scanned(tmp_path: Path) -> None:
     assert strokes is not None and strokes[0].shape == (1, 2)
 
 
-def test_open_for_params_disabled_none_and_empty_path_explicit_error(tmp_path: Path) -> None:
+def test_open_for_params_disabled_none_and_empty_path_uses_bundled_pack(tmp_path: Path, monkeypatch) -> None:
     assert open_for_params(HandwritingParams(sdt_enabled=False)) is None
-    with pytest.raises(SdtError, match="未内置 SDT 轨迹包"):
-        open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=""))
+    # 空路径默认使用便携包随附的 assets/sdt_trajectories.zip。
+    bundled = open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=""))
+    assert bundled is not None and bundled.contains("一") and bundled.contains("永")
+    assert len(bundled.strokes("永") or []) == 4
     d = _make_store_dir(tmp_path)
     store = open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=str(d)))
     assert store is not None and store.contains("一")
     with pytest.raises(SdtError, match="不存在"):
         open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=str(tmp_path / "no.zip")))
+    # 单文件 exe 不带 assets/ 时没有内置包，必须明确报错而不是静默回退字体。
+    monkeypatch.setattr("handwritesim.core.paths.bundled_sdt_pack_path", lambda: "")
+    with pytest.raises(SdtError, match="未找到内置 SDT 轨迹包"):
+        open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=""))
+
+
+def test_model_validation_accepts_bundled_pack_and_reports_missing_bundle(monkeypatch) -> None:
+    from handwritesim.core.paths import bundled_sdt_pack_path
+
+    path = Path(bundled_sdt_pack_path())
+    assert path.is_file() and path.name == "sdt_trajectories.zip"
+    params = HandwritingParams(sdt_enabled=True, sdt_pack_path="")
+    # 校验启用 SDT 所需的背景；使用仓库自带背景避免依赖临时文件。
+    params.background_path = str(Path(__file__).resolve().parent.parent / "backgrounds" / "红作文 格子.webp")
+    params.validate(require_text=False)
+    monkeypatch.setattr("handwritesim.core.paths.bundled_sdt_pack_path", lambda: "")
+    with pytest.raises(HandwritingParams.ValidationError, match="未找到内置 SDT 轨迹包"):
+        params.validate(require_text=False)
 
 
 def test_extreme_finite_trajectory_does_not_overflow_or_hang_resample() -> None:

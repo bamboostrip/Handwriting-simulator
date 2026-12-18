@@ -28,6 +28,7 @@ from scipy import ndimage
 from .grid import GridLayout, grid_metrics, is_closing_punct
 from .ink import apply_and_blend as _ink_apply_and_blend, effect_seed as _ink_effect_seed
 from .models import HandwritingParams, Paragraph, TextRegion, TextRun, HandwritingRole, parse_color
+from .paths import resolve_sdt_pack_path
 from .sdt import SdtStore, open_for_params as _open_sdt_for_params
 
 try:
@@ -1780,14 +1781,15 @@ class FastEngine:
         return random.Random(self._seed)
 
     def _sdt_store_for(self, params: HandwritingParams) -> SdtStore | None:
-        """按参数打开（并在引擎实例内复用）自定义 SDT 轨迹包。"""
+        """按参数打开（并在引擎实例内复用）SDT 轨迹包；空路径回退内置包。"""
         if not params.sdt_enabled:
             return None
-        pack = (params.sdt_pack_path or "").strip()
+        pack = resolve_sdt_pack_path(params.sdt_pack_path)
         if not pack:
-            # validate() 通常已拦截；这里兜底确保编辑器/直接调用也不静默回退。
+            # 单文件 exe 未携带 assets/ 且未指定自定义路径；不静默回退字体。
             raise HandwritingParams.ValidationError(
-                "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+                "未找到内置 SDT 轨迹包（便携包应在 assets/sdt_trajectories.zip），"
+                "请选择自定义轨迹包并填写 sdt_pack_path"
             )
         try:
             st = os.stat(pack)

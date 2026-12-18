@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .grid import GridLayout
+from .paths import resolve_sdt_pack_path
 
 
 def parse_color(value: str) -> tuple[int, int, int]:
@@ -308,7 +309,7 @@ class HandwritingParams:
 
     # ---- SDT 轨迹渲染（实验，默认关闭）----
     sdt_enabled: bool = False
-    sdt_pack_path: str = ""  # 自定义 zip/目录；空值在 Rust 为内置包（Python 本轮未内置）
+    sdt_pack_path: str = ""  # 自定义 zip/目录；空值自动使用便携包随附的 assets/sdt_trajectories.zip
 
     # ---- 墨迹级后处理（实验，默认关闭）----
     ink: InkParams | None = None
@@ -649,12 +650,12 @@ class HandwritingParams:
         if not isinstance(self.sdt_pack_path, str):
             raise self.ValidationError("sdt_pack_path 必须是字符串")
         if self.sdt_enabled:
-            pack = self.sdt_pack_path.strip()
+            pack = resolve_sdt_pack_path(self.sdt_pack_path)
             if not pack:
-                # 交接文档 §6：上游轨迹包未给出可再分发许可时禁止内置；
-                # Python 版只支持自定义轨迹包，空路径必须明确报错而非静默回退。
+                # 单文件 exe 未携带 assets/ 时没有内置包，明确报错而非静默回退字体。
                 raise self.ValidationError(
-                    "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+                    "未找到内置 SDT 轨迹包（便携包应在 assets/sdt_trajectories.zip）；"
+                    "请选择自定义轨迹包并填写 sdt_pack_path"
                 )
             if not Path(pack).exists():
                 raise self.ValidationError(f"SDT 轨迹包不存在：{pack}")

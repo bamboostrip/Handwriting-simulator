@@ -15,6 +15,7 @@ from collections.abc import Mapping
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from ..core.paths import bundled_sdt_pack_path
 from ..core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
 from .collapsible import CollapsibleSection
 from .resources import resource_path
@@ -1523,7 +1524,7 @@ class Ui_Form(object):
         gg.setColumnStretch(3, 1)
         body_sim.addWidget(self.group_grid)
 
-        # SDT 轨迹渲染（实验，默认关闭；Python 版不内置许可未确认的上游轨迹包）
+        # SDT 轨迹渲染（实验，默认关闭；便携包随附内置轨迹包，也支持自定义包）
         self.group_sdt = QtWidgets.QGroupBox(panel)
         self.group_sdt.setObjectName("group_sdt")
         gs = QtWidgets.QGridLayout(self.group_sdt)
@@ -1535,10 +1536,13 @@ class Ui_Form(object):
         gs.addWidget(self.checkBox_sdt, 0, 0, 1, 3)
         self.lineEdit_sdt_pack = QtWidgets.QLineEdit(self.group_sdt)
         self.lineEdit_sdt_pack.setObjectName("lineEdit_sdt_pack")
-        self.lineEdit_sdt_pack.setPlaceholderText("自定义轨迹包（zip 或目录，必填）")
+        bundled_sdt = bundled_sdt_pack_path()
+        if bundled_sdt:
+            self.lineEdit_sdt_pack.setText(bundled_sdt)
+        self.lineEdit_sdt_pack.setPlaceholderText("轨迹包路径（默认使用便携包内置的 sdt_trajectories.zip）")
         self.lineEdit_sdt_pack.setToolTip(
             "zip 内为 <码点>.npy（如 4e00.npy），或目录内同样布局。"
-            "上游轨迹数据许可未确认，Python 版不内置轨迹包，请选择许可明确的自定义包。"
+            "便携版默认使用 assets/sdt_trajectories.zip；也可点击“选择…”或直接填写自定义包路径。"
         )
         gs.addWidget(self.lineEdit_sdt_pack, 1, 0, 1, 2)
         self.pushButton_sdt_pack = QtWidgets.QPushButton("选择…", self.group_sdt)
@@ -1547,8 +1551,8 @@ class Ui_Form(object):
         gs.addWidget(
             _hint_label(
                 self.group_sdt,
-                "实验且默认关闭。未内置轨迹包；请选择许可明确的自定义包（zip 或目录），"
-                "空路径启用会明确报错而不是静默错排。",
+                "实验且默认关闭。便携包已附带内置轨迹包，可直接勾选启用；也可改用自定义 zip 或目录。"
+                "单独运行未携带 assets/ 的 exe 时，需另行选择轨迹包。",
             ),
             2,
             0,

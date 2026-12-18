@@ -350,11 +350,17 @@ def test_downsample_preserves_grid_floats_and_new_fields(window, tmp_path: Path)
 
 
 def test_sdt_and_ink_controls_default_off_and_roundtrip(window, tmp_path: Path) -> None:
+    from handwritesim.core.paths import bundled_sdt_pack_path
+
     ui = window._ui
     assert ui.checkBox_sdt.isChecked() is False
     assert ui.checkBox_ink.isChecked() is False
     assert window.collect_params().sdt_enabled is False
     assert window.collect_params().ink is None
+    bundled = Path(bundled_sdt_pack_path())
+    assert bundled.is_file() and bundled.name == "sdt_trajectories.zip"
+    assert ui.lineEdit_sdt_pack.text() == str(bundled)
+    assert window.collect_params().sdt_pack_path == str(bundled)
     assert "实验" in ui.group_sdt.title() and "实验" in ui.group_ink.title()
     pack = tmp_path / "custom.zip"
     pack.write_bytes(b"not-empty")
@@ -381,6 +387,10 @@ def test_sdt_and_ink_controls_default_off_and_roundtrip(window, tmp_path: Path) 
     ui.checkBox_sdt.setChecked(False)
     got = window.collect_params()
     assert got.ink is None and got.sdt_enabled is False
+    # 旧预设/空路径回填时显示实际生效的内置包，而不是留下空白输入框。
+    p.sdt_pack_path = ""
+    window.apply_params(p)
+    assert ui.lineEdit_sdt_pack.text() == str(bundled)
 
 
 def test_markdown_button_present_in_import_group(window) -> None:

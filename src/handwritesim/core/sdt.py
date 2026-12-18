@@ -8,8 +8,9 @@
   整字结束；
 - 轨迹只替换手写汉字的字形栅格化，未覆盖字符由引擎回退字体轮廓；打印体不走这里。
 
-**许可证约束**：上游 ``sdt_trajectories.zip`` 的轨迹数据来源/再分发许可未明确，
-本模块不提供内置轨迹包、不会读取 Rust 工作区里的资产；空路径由调用方明确报错。
+**轨迹包来源**：便携版随附 ``assets/sdt_trajectories.zip``；``sdt_pack_path``
+为空时自动使用资产根目录中的该包，也可显式指定自定义 zip 或目录。单独运行
+未携带 assets/ 的 exe 时没有内置包，启用且未指定自定义包会明确报错。
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from .models import HandwritingParams
+from .paths import resolve_sdt_pack_path
 
 MAX_GLYPH_FILE_BYTES = 8 * 1024 * 1024
 MAX_PACK_ENTRIES = 20000
@@ -503,16 +505,18 @@ class SdtStore:
 
 
 def open_for_params(params: Any) -> SdtStore | None:
-    """按 HandwritingParams 的 sdt 字段打开自定义轨迹包；关闭返回 None。
+    """按 HandwritingParams 的 sdt 字段打开轨迹包；关闭返回 None。
 
-    空 ``sdt_pack_path`` 明确报错：Python 版未内置上游许可未确认的轨迹包。
+    空 ``sdt_pack_path`` 自动使用便携包随附的内置包；未携带内置包且未指定
+    自定义路径时明确报错。
     """
     if not getattr(params, "sdt_enabled", False):
         return None
-    pack = str(getattr(params, "sdt_pack_path", "") or "").strip()
+    pack = resolve_sdt_pack_path(str(getattr(params, "sdt_pack_path", "") or ""))
     if not pack:
         raise SdtError(
-            "未内置 SDT 轨迹包（上游轨迹数据许可未确认），请导入自定义轨迹包并填写 sdt_pack_path"
+            "未找到内置 SDT 轨迹包（便携包应在 assets/sdt_trajectories.zip），"
+            "请选择自定义轨迹包并填写 sdt_pack_path"
         )
     if not Path(pack).exists():
         raise SdtError(f"SDT 轨迹包不存在：{pack}")
