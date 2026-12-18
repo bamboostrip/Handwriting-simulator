@@ -484,3 +484,31 @@ def test_table_display_math_and_code_bracket_in_link_label() -> None:
     mi2 = parse_markdown("[`a]b`](https://example.test)", 36)
     assert texts(mi2) == ["a]b"]
     assert mi2.paragraphs[0].runs and mi2.paragraphs[0].runs[0].no_math is True
+
+
+def test_nested_emphasis_link_title_continuations_and_table_escapes() -> None:
+    assert texts(parse_markdown("**a *b***", 36)) == ["a b"]
+    assert texts(parse_markdown("*a **b***", 36)) == ["a b"]
+    assert texts(parse_markdown('[x](u "a ( b")', 36)) == ["x"]
+    assert texts(parse_markdown('[x](u "a ) b")', 36)) == ["x"]
+    assert texts(parse_markdown("hello\n  world\n", 36)) == ["hello world"]
+    assert texts(parse_markdown("第一行\n  第二行", 36)) == ["第一行第二行"]
+    assert texts(parse_markdown("> 引用\n续行\n", 36)) == ["＞ 引用续行"]
+    mi = parse_markdown("| A |\n| --- |\n| `a\\|b` |\n", 36)
+    assert texts(mi)[-1] == "a|b"
+
+
+def test_img_alt_attr_autolink_apostrophe_and_huge_ordered_marker() -> None:
+    mi = parse_markdown("<img title=\"x alt='wrong' y\" alt=\"right\">", 36)
+    assert texts(mi) == ["［图片：right］"]
+    assert texts(parse_markdown("<https://example.com/it's>", 36)) == ["https://example.com/it's"]
+    huge = "1" * 4301 + ". x\n"
+    assert texts(parse_markdown(huge, 36)) == ["1" * 4301 + ". x"]
+
+
+def test_reference_links_and_shortcut_references_are_resolved() -> None:
+    assert texts(parse_markdown("[x][id]\n\n[id]: /u", 36)) == ["x"]
+    assert texts(parse_markdown("[x][]\n\n[x]: /u", 36)) == ["x"]
+    assert texts(parse_markdown("[x]\n\n[x]: /u", 36)) == ["x"]
+    assert texts(parse_markdown("![图][id]\n\n[id]: /u", 36)) == ["［图片：图］"]
+    assert texts(parse_markdown("[x][missing]\n", 36)) == ["[x][missing]"]

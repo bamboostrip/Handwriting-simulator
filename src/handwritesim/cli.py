@@ -180,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"docx 导入失败：{exc}", file=sys.stderr)
             return 2
+        if not params.paragraphs:
+            print("docx 导入失败：文档没有可导入的正文内容", file=sys.stderr)
+            return 2
     elif args.markdown:
         try:
             imported = load_markdown(args.markdown, params.font_size)
@@ -203,16 +206,28 @@ def main(argv: list[str] | None = None) -> int:
     if not params.font_path:
         print("错误：未指定字体文件（请使用 --font 或在预设中包含 font_path）", file=sys.stderr)
         return 2
+    if not Path(params.font_path).is_file():
+        print(f"错误：字体文件不存在：{params.font_path}", file=sys.stderr)
+        return 2
+    if args.width <= 0 or args.height <= 0:
+        print("错误：背景宽度和高度必须为正整数", file=sys.stderr)
+        return 2
 
     # 背景：显式指定 > 预设已有背景 > 生成纯白背景
+    generated_bg_path: Path | None = None
     if args.background:
         params.background_path = args.background
     elif not params.background_path:
-        bg = Image.new("RGB", (args.width, args.height), "white")
-        bg_path = Path(args.out) / "__background__.png"
-        bg_path.parent.mkdir(parents=True, exist_ok=True)
-        bg.save(bg_path)
-        params.background_path = str(bg_path)
+        try:
+            bg = Image.new("RGB", (args.width, args.height), "white")
+            bg_path = Path(args.out) / "__background__.png"
+            bg_path.parent.mkdir(parents=True, exist_ok=True)
+            bg.save(bg_path)
+            generated_bg_path = bg_path
+            params.background_path = str(bg_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"创建背景失败：{exc}", file=sys.stderr)
+            return 2
 
     engine = HandwritingEngine()
     try:
@@ -231,9 +246,19 @@ def main(argv: list[str] | None = None) -> int:
             for f in files:
                 print(f"  {f}")
     except HandwritingParams.ValidationError as exc:
+        if generated_bg_path is not None:
+            try:
+                generated_bg_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         print(f"参数错误：{exc}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
+        if generated_bg_path is not None:
+            try:
+                generated_bg_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         print(f"生成失败：{exc}", file=sys.stderr)
         return 1
     if args.save_preset:

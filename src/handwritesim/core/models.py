@@ -395,6 +395,46 @@ class HandwritingParams:
             if any(not isinstance(role, HandwritingRole) for role in self.roles):
                 raise self.ValidationError("roles 的元素必须是 HandwritingRole")
 
+        for attr_label, attr_value in (
+            ("text", self.text),
+            ("font_path", self.font_path),
+            ("background_path", self.background_path),
+        ):
+            if not isinstance(attr_value, str):
+                raise self.ValidationError(f"{attr_label} 必须是字符串")
+        if self.background_pages is not None:
+            if not isinstance(self.background_pages, (list, tuple)):
+                raise self.ValidationError("background_pages 必须是路径字符串列表或 None")
+            for bg_i, bg_item in enumerate(self.background_pages, start=1):
+                if not isinstance(bg_item, str):
+                    raise self.ValidationError(f"第 {bg_i} 页背景路径必须是字符串")
+        all_paragraphs: list[Paragraph] = list(self.paragraphs or [])
+        for region_for_types in self.regions or []:
+            if not isinstance(region_for_types.text, str):
+                raise self.ValidationError("region.text 必须是字符串")
+            all_paragraphs.extend(region_for_types.paragraphs or [])
+        for para_for_types in all_paragraphs:
+            if not isinstance(para_for_types.text, str):
+                raise self.ValidationError("paragraph.text 必须是字符串")
+            for run_for_types in para_for_types.runs or []:
+                if not isinstance(run_for_types.text, str):
+                    raise self.ValidationError("run.text 必须是字符串")
+                for str_field in ("font_family", "font_file", "color"):
+                    field_val = getattr(run_for_types, str_field)
+                    if field_val is not None and not isinstance(field_val, str):
+                        raise self.ValidationError(f"run.{str_field} 必须是字符串或 None")
+                for bool_field in ("bold", "no_math"):
+                    if not isinstance(getattr(run_for_types, bool_field), bool):
+                        raise self.ValidationError(f"run.{bool_field} 必须是布尔值")
+
+        def _check_number(value: Any, label: str, *, allow_none: bool = False) -> None:
+            if value is None and allow_none:
+                return
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise self.ValidationError(f"{label} 必须是数值")
+            if not math.isfinite(float(value)):
+                raise self.ValidationError(f"{label} 必须是有限数值")
+
         has_content = (
             bool(self.text.strip())
             or bool(self.paragraphs and any(p.plain_text().strip() or p.text.strip() for p in self.paragraphs))
@@ -423,9 +463,9 @@ class HandwritingParams:
             raise self.ValidationError("未指定字体文件")
         if has_content and not Path(self.font_path).is_file():
             raise self.ValidationError(f"字体文件不存在：{self.font_path}")
-        if not self.background_path:
+        if not self.background_path and not (self.background_pages or []):
             raise self.ValidationError("未指定背景图片")
-        if not Path(self.background_path).is_file():
+        if self.background_path and not Path(self.background_path).is_file():
             raise self.ValidationError(f"背景图片不存在：{self.background_path}")
         if (
             isinstance(self.font_size, (int, float))
@@ -467,6 +507,11 @@ class HandwritingParams:
         if self.roles is not None:
             seen_ids: set[int] = set()
             for role in self.roles:
+                if isinstance(role.id, bool) or not isinstance(role.id, int):
+                    raise self.ValidationError("角色 id 必须是整数")
+                _check_number(role.font_size, f"角色 {role.id} 的 font_size")
+                if role.font_path is not None and not isinstance(role.font_path, str):
+                    raise self.ValidationError(f"角色 {role.id} 的字体路径必须是字符串")
                 if role.id < 0:
                     raise self.ValidationError(f"角色 id 不能为负：{role.id}")
                 if role.id in seen_ids:
@@ -476,19 +521,25 @@ class HandwritingParams:
                     raise self.ValidationError(f"角色 {role.id} 的字号必须为 0（继承）或至少 1")
                 if role.font_path and not Path(role.font_path).is_file():
                     raise self.ValidationError(f"角色 {role.id} 的字体文件不存在：{role.font_path}")
+                _check_number(role.word_spacing, f"角色 {role.id} 的 word_spacing", allow_none=True)
+                _check_number(role.line_spacing, f"角色 {role.id} 的 line_spacing", allow_none=True)
                 if role.word_spacing is not None and role.word_spacing < 0:
                     raise self.ValidationError(f"角色 {role.id} 的 word_spacing 不能为负")
                 if role.line_spacing is not None and role.line_spacing < 0:
                     raise self.ValidationError(f"角色 {role.id} 的 line_spacing 不能为负")
                 if role.color is not None:
+                    if not isinstance(role.color, str):
+                        raise self.ValidationError(f"角色 {role.id} 的颜色必须是字符串")
                     try:
                         parse_color(role.color)
                     except ValueError as exc:
                         raise self.ValidationError(f"角色 {role.id} 的颜色格式无效：{exc}") from exc
                 for s_name in ("font_size_sigma", "word_spacing_sigma", "line_spacing_sigma", "perturb_x_sigma", "perturb_y_sigma"):
                     s_val = getattr(role, s_name)
+                    _check_number(s_val, f"角色 {role.id} 的 {s_name}", allow_none=True)
                     if s_val is not None and s_val < 0:
                         raise self.ValidationError(f"角色 {role.id} 的 {s_name} 不能为负")
+                _check_number(role.perturb_theta_sigma, f"角色 {role.id} 的 perturb_theta_sigma", allow_none=True)
                 if role.perturb_theta_sigma is not None and role.perturb_theta_sigma < 0:
                     raise self.ValidationError(f"角色 {role.id} 的 perturb_theta_sigma 不能为负")
         # 校验 paragraphs（含 runs）
@@ -496,20 +547,35 @@ class HandwritingParams:
             for idx, para in enumerate(self.paragraphs, start=1):
                 if para.align not in ("left", "center", "right"):
                     raise self.ValidationError(f"段落 {idx} 的未知对齐方式：{para.align!r}")
+                _check_number(para.first_line_indent, f"段落 {idx} 的 first_line_indent")
                 if para.first_line_indent < 0:
                     raise self.ValidationError(f"段落 {idx} 的首行缩进不能为负")
                 if para.runs is not None:
                     for ri, run in enumerate(para.runs, start=1):
+                        if isinstance(run.role_id, bool) or not isinstance(run.role_id, int):
+                            raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 role_id 必须是整数")
+                        if run.font_size is not None:
+                            _check_number(run.font_size, f"段落 {idx} 的第 {ri} 个 Run 的 font_size")
+                            if run.font_size < 0:
+                                raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 font_size 不能为负")
+                        if run.color is not None and not isinstance(run.color, str):
+                            raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的颜色必须是字符串")
                         if run.role_id < 0:
                             raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 role_id 不能为负")
                         # role 存在性不强制，渲染时回落 0
         for i, region in enumerate(self.regions or [], start=1):
+            for n_name in ("x", "y", "w", "h", "page", "font_size", "indent_em"):
+                _check_number(getattr(region, n_name), f"文字区域 {i} 的 {n_name}")
+            if region.font_path is not None and not isinstance(region.font_path, str):
+                raise self.ValidationError(f"文字区域 {i} 的字体路径必须是字符串")
             if region.w <= 0 or region.h <= 0:
                 raise self.ValidationError(f"文字区域 {i} 的宽高必须为正")
             if region.x < 0 or region.y < 0:
                 raise self.ValidationError(f"文字区域 {i} 的坐标不能为负")
             if region.page < 1:
                 raise self.ValidationError(f"文字区域 {i} 的页码必须从 1 开始")
+            if region.page > 2000:
+                raise self.ValidationError(f"文字区域 {i} 的页码不能超过 2000（渲染页数上限）")
             if region.font_path and not Path(region.font_path).is_file():
                 raise self.ValidationError(f"文字区域 {i} 的字体文件不存在：{region.font_path}")
             if region.font_size < 0 or 0 < region.font_size < 1:
@@ -522,6 +588,7 @@ class HandwritingParams:
                 raise self.ValidationError(f"文字区域 {i} 的首行缩进不能为负")
             for m_name in ("margin_top", "margin_bottom", "margin_left", "margin_right"):
                 m_val = getattr(region, m_name)
+                _check_number(m_val, f"文字区域 {i} 的 {m_name}", allow_none=True)
                 if m_val is not None and m_val < 0:
                     raise self.ValidationError(f"文字区域 {i} 的 {m_name} 不能为负")
             for s_name in (
@@ -530,10 +597,13 @@ class HandwritingParams:
                 "perturb_y_sigma",
             ):
                 s_val = getattr(region, s_name)
+                _check_number(s_val, f"文字区域 {i} 的 {s_name}", allow_none=True)
                 if s_val is not None and s_val < 0:
                     raise self.ValidationError(f"文字区域 {i} 的 {s_name} 不能为负")
+            _check_number(region.perturb_theta_sigma, f"文字区域 {i} 的 perturb_theta_sigma", allow_none=True)
             if region.perturb_theta_sigma is not None and region.perturb_theta_sigma < 0:
                 raise self.ValidationError(f"文字区域 {i} 的 perturb_theta_sigma 不能为负")
+            _check_number(region.miswrite_rate, f"文字区域 {i} 的 miswrite_rate", allow_none=True)
             if region.miswrite_rate is not None and not 0.0 <= region.miswrite_rate <= 1.0:
                 raise self.ValidationError(f"文字区域 {i} 的 miswrite_rate 必须在 0~1 之间")
             if region.miswrite_strikeout_style is not None and region.miswrite_strikeout_style not in (
@@ -543,6 +613,8 @@ class HandwritingParams:
                     f"文字区域 {i} 的未知涂改方式：{region.miswrite_strikeout_style!r}，可选 line/double_line/slash/cross"
                 )
             if region.color is not None:
+                if not isinstance(region.color, str):
+                    raise self.ValidationError(f"文字区域 {i} 的颜色必须是字符串")
                 try:
                     parse_color(region.color)
                 except ValueError as exc:
@@ -693,6 +765,8 @@ class HandwritingParams:
                                 for r in p_dict["runs"]
                             ]
                         paras.append(Paragraph(**p_dict))
+                    else:
+                        raise cls.ValidationError("预设 paragraphs 的元素必须是对象")
                 clean["paragraphs"] = paras
             if isinstance(clean.get("regions"), list):
                 clean_regions = []
@@ -716,6 +790,8 @@ class HandwritingParams:
                                     fixed.append(pp)
                             r_dict["paragraphs"] = fixed
                         clean_regions.append(TextRegion(**r_dict))
+                    else:
+                        raise cls.ValidationError("预设 regions 的元素必须是对象")
                 clean["regions"] = clean_regions
         except cls.ValidationError:
             raise

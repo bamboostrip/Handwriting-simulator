@@ -101,11 +101,48 @@ def _image_placeholder(alt: str) -> str:
 
 
 def _extract_attr(tag: str, attr: str) -> str | None:
-    pattern = rf"""(?:^|\s){re.escape(attr.lower())}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))"""
-    m = re.search(pattern, tag, flags=re.IGNORECASE)
-    if not m:
-        return None
-    return m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+    """按属性边界读取标签属性，忽略其它属性引号内的伪 ``alt=`` 文本。"""
+    m0 = re.match(r"\s*<\s*[A-Za-z][A-Za-z0-9-]*", tag)
+    pos = m0.end() if m0 else 0
+    n = len(tag)
+    while pos < n:
+        while pos < n and tag[pos].isspace():
+            pos += 1
+        if pos >= n or tag[pos] in "/>":
+            break
+        m = re.match(r"[A-Za-z_:][A-Za-z0-9_.:-]*", tag[pos:])
+        if not m:
+            pos += 1
+            continue
+        name = m.group(0)
+        pos += m.end()
+        while pos < n and tag[pos].isspace():
+            pos += 1
+        value: str | None = None
+        if pos < n and tag[pos] == "=":
+            pos += 1
+            while pos < n and tag[pos].isspace():
+                pos += 1
+            if pos < n and tag[pos] in "\"'":
+                quote = tag[pos]
+                pos += 1
+                end = tag.find(quote, pos)
+                if end == -1:
+                    value = tag[pos:]
+                    pos = n
+                else:
+                    value = tag[pos:end]
+                    pos = end + 1
+            else:
+                mv = re.match(r"[^\s\"'=<>`]+", tag[pos:])
+                if mv:
+                    value = mv.group(0)
+                    pos += mv.end()
+                else:
+                    value = ""
+        if name.lower() == attr.lower() and value is not None:
+            return value
+    return None
 
 
 def _find_tag_end(text: str, start: int) -> int | None:
@@ -116,12 +153,24 @@ def _find_tag_end(text: str, start: int) -> int | None:
         gt = text.find(">", i)
         if gt == -1:
             return None
-        dq = text.find('"', i, gt)
-        sq = text.find("'", i, gt)
-        if dq == -1 and sq == -1:
+        qpos = -1
+        q = ""
+        for quote in ('"', "'"):
+            k = text.find(quote, i, gt)
+            while k != -1 and k < gt:
+                back = k - 1
+                while back >= i and text[back] in " \t\r\n":
+                    back -= 1
+                # 属性引号只在 `=` 后开启；自动链接里的撇号（如 /it's）
+                # 或普通正文引号不能把后面的 > 藏掉。
+                if back >= i and text[back] == "=":
+                    if qpos == -1 or k < qpos:
+                        qpos = k
+                        q = quote
+                    break
+                k = text.find(quote, k + 1, gt)
+        if qpos == -1:
             return gt
-        # 最早的引号开启引用值，跳过到配对引号后才继续找 >。
-        qpos = dq if sq == -1 or (dq != -1 and dq < sq) else sq
         q = text[qpos]
         qend = text.find(q, qpos + 1)
         if qend == -1:
@@ -186,6 +235,7 @@ class _MarkdownParser:
     def __init__(self, font_size: float) -> None:
         self.font_size = font_size
         self.warnings: list[str] = []
+        self._link_refs: dict[str, str] = {}
 
     # ---- warning -----------------------------------------------------------
     def warn(self, message: str) -> None:
@@ -199,8 +249,46 @@ class _MarkdownParser:
     def parse(self, source: str) -> MarkdownImport:
         text = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         lines = text.split("\n")
+        lines = self._collect_link_reference_definitions(lines)
         paragraphs = self._parse_blocks(lines, depth=0)
         return MarkdownImport(paragraphs=paragraphs, warnings=list(self.warnings))
+
+    def _collect_link_reference_definitions(self, lines: list[str]) -> list[str]:
+        """收集顶层 ``[label]: url "title"`` 引用定义并从块流中隐藏。"""
+        refs: dict[str, str] = {}
+        out: list[str] = []
+        fence_char = ""
+        fence_len = 0
+        for line in lines:
+            stripped = line.lstrip(" ")
+            if fence_char:
+                out.append(line)
+                fm = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+                if fm:
+                    fence_char = ""
+                continue
+            fm = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+            if fm:
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                out.append(line)
+                continue
+            if self._indent_of(line) < 4:
+                dm = re.match(
+                    r"""^ {0,3}\[([^\[\]\n]+)\]:[ \t]*(?:<([^<>\n]+)>|(\S+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$""",
+                    line,
+                )
+                if dm:
+                    label = " ".join(dm.group(1).strip().split()).casefold()
+                    url = dm.group(2) if dm.group(2) is not None else dm.group(3)
+                    if label and label not in refs:
+                        refs[label] = url
+                    # 定义不是可见段落；空行等效，保持前后段落边界。
+                    out.append("")
+                    continue
+            out.append(line)
+        self._link_refs = refs
+        return out
 
     # ---- indentation helpers ----------------------------------------------
     @staticmethod
@@ -218,7 +306,9 @@ class _MarkdownParser:
 
     @staticmethod
     def _list_match(line: str):
-        return re.match(r"^( *)([-+*]|\d+[.)])([ \t]+)(.*)$", line)
+        # CommonMark 有序列表标记最多 9 位数字；超长数字串是普通正文，也避免
+        # Python 对超长十进制整数的 ValueError 上限。
+        return re.match(r"^( *)([-+*]|\d{1,9}[.)])([ \t]+)(.*)$", line)
 
     @staticmethod
     def _is_hr(line: str) -> bool:
@@ -366,6 +456,16 @@ class _MarkdownParser:
                             rest = rest[1:]
                         quote_lines.append(rest)
                         i += 1
+                    elif (
+                        lines[i].strip()
+                        and quote_lines
+                        and quote_lines[-1].strip()
+                        and not self._is_block_start(lines, i)
+                    ):
+                        # CommonMark lazy continuation：引用段落下一行省略 >
+                        # 且不是新块/空行时仍归属该引用段落。
+                        quote_lines.append(lines[i].lstrip(" \t"))
+                        i += 1
                     else:
                         break
                 inner = self._parse_blocks(quote_lines, depth=depth)
@@ -428,7 +528,9 @@ class _MarkdownParser:
                 # 缩进 4 空格的行不能中断段落（只有从块首开始才算缩进代码）。
                 if self._indent_of(lines[i]) < 4 and self._is_block_start(lines, i):
                     break
-                para_lines.append(lines[i])
+                # 续行行首缩进是块级 Markdown 缩进，不是可见空格；去掉它，
+                # 由软换行按中西文规则决定是否补一个连接空格。
+                para_lines.append(lines[i].lstrip(" \t"))
                 i += 1
             raw = "\n".join(para_lines).strip()
             if not raw:
@@ -1110,6 +1212,31 @@ class _MarkdownParser:
             n = len(s)
             last_gt = s.rfind(">")
             last_close_bracket = s.rfind("]")
+            last_link_target = s.rfind("](")
+            possible_closer_cache: dict[str, bool] = {}
+
+            def has_possible_closer(marker_char: str) -> bool:
+                cached = possible_closer_cache.get(marker_char)
+                if cached is not None:
+                    return cached
+                found = False
+                for pos, char in enumerate(s):
+                    if char != marker_char:
+                        continue
+                    if pos > 0 and s[pos - 1] == marker_char:
+                        continue  # 只看连续标记串的首字符
+                    if pos == 0 or s[pos - 1].isspace():
+                        continue
+                    backslashes = 0
+                    k = pos - 1
+                    while k >= 0 and s[k] == "\\":
+                        backslashes += 1
+                        k -= 1
+                    if backslashes % 2 == 0:
+                        found = True
+                        break
+                possible_closer_cache[marker_char] = found
+                return found
             while i < n:
                 ch = s[i]
                 # ---- 反斜杠：公式定界符 / 转义 / 硬换行 ----
@@ -1161,11 +1288,19 @@ class _MarkdownParser:
                 if ch == "!" and i + 1 < n and s[i + 1] == "[":
                     parsed = (
                         self._parse_bracket_target(s, i + 2)
-                        if i + 1 < last_close_bracket
+                        if i + 1 < last_close_bracket and i < last_link_target
                         else None
                     )
                     if parsed is not None:
                         alt_raw, after = parsed
+                        alt_spans, _ = self._parse_inline(alt_raw)
+                        alt_text = "".join(t for t, _ in alt_spans)
+                        add(_image_placeholder(alt_text))
+                        i = after
+                        continue
+                    ref_parsed = self._parse_reference_link(s, i + 2)
+                    if ref_parsed is not None:
+                        alt_raw, _url, after = ref_parsed
                         alt_spans, _ = self._parse_inline(alt_raw)
                         alt_text = "".join(t for t, _ in alt_spans)
                         add(_image_placeholder(alt_text))
@@ -1181,11 +1316,17 @@ class _MarkdownParser:
                             continue
                     parsed = (
                         self._parse_bracket_target(s, i + 1)
-                        if i < last_close_bracket
+                        if i < last_close_bracket and i < last_link_target
                         else None
                     )
                     if parsed is not None:
                         label_raw, after = parsed
+                        parse_sequence(label_raw, allow_html=False)
+                        i = after
+                        continue
+                    ref_parsed = self._parse_reference_link(s, i + 1)
+                    if ref_parsed is not None:
+                        label_raw, _url, after = ref_parsed
                         parse_sequence(label_raw, allow_html=False)
                         i = after
                         continue
@@ -1292,6 +1433,8 @@ class _MarkdownParser:
                     opener = bool(after_open) and not after_open.isspace()
                     if opener and ch == "_" and before_open.isalnum() and after_open.isalnum():
                         opener = False
+                    if opener and not has_possible_closer(ch):
+                        opener = False
                     # 找到未被转义、且满足 right-flanking 的闭合标记；跳过代码 span。
                     close = -1
                     k = run_end
@@ -1308,17 +1451,19 @@ class _MarkdownParser:
                             continue
                         if s.startswith(marker, k):
                             before_close = s[k - 1] if k > 0 else ""
-                            after_close = s[k + run] if k + run < n else ""
+                            close_run_end = k + run
+                            while close_run_end < n and s[close_run_end] == ch:
+                                close_run_end += 1
+                            after_close = s[close_run_end] if close_run_end < n else ""
                             valid_close = bool(before_close) and not before_close.isspace()
                             if valid_close and ch == "_" and before_close.isalnum() and after_close.isalnum():
                                 valid_close = False
                             if valid_close:
-                                close = k
+                                # 嵌套闭合：外层 run=2 遇 *** 时用最后两个标记闭合，
+                                # 前面多出的 * 留给内层强调配对（**a *b*** -> a b）。
+                                close = k + (close_run_end - k - run)
                                 break
-                            kr = k
-                            while kr < n and s[kr] == ch:
-                                kr += 1
-                            k = kr
+                            k = close_run_end
                             continue
                         k += 1
                     if close != -1:
@@ -1390,6 +1535,49 @@ class _MarkdownParser:
         out = [(t, nm) for t, nm in spans if t]
         return out, flags
 
+    def _parse_reference_link(self, s: str, start: int) -> tuple[str, str, int] | None:
+        """解析 ``[text][ref]`` / ``[text][]`` / 快捷 ``[ref]``（仅当定义存在）。"""
+        if not self._link_refs:
+            return None
+        depth = 1
+        i = start
+        while i < len(s):
+            if s[i] == "\\":
+                i += 2
+                continue
+            if s[i] == "`":
+                run_end = i
+                while run_end < len(s) and s[run_end] == "`":
+                    run_end += 1
+                close = self._find_backtick_close(s, run_end, run_end - i)
+                i = (close + (run_end - i)) if close is not None else run_end
+                continue
+            if s[i] == "[":
+                depth += 1
+            elif s[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            return None
+        label_raw = s[start:i]
+        pos = i + 1
+        if pos < len(s) and s[pos] == "[":
+            close_ref = s.find("]", pos + 1)
+            if close_ref != -1:
+                ref_raw = s[pos + 1 : close_ref]
+                key = ref_raw if ref_raw.strip() else label_raw
+                norm = " ".join(key.strip().split()).casefold()
+                url = self._link_refs.get(norm)
+                if url is not None:
+                    return label_raw, url, close_ref + 1
+        norm = " ".join(label_raw.strip().split()).casefold()
+        url = self._link_refs.get(norm)
+        if url is not None:
+            return label_raw, url, i + 1
+        return None
+
     def _parse_bracket_target(self, s: str, start: int) -> tuple[str, int] | None:
         """从 ``[`` 后（start）解析 label 与后续 ``(url)``；返回 (label, 结束后下标)。"""
         depth = 1
@@ -1421,9 +1609,24 @@ class _MarkdownParser:
         label = s[start:i]
         j = i + 2
         pdepth = 1
+        quote: str | None = None
         while j < len(s):
+            if quote is not None:
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                if s[j] == quote:
+                    quote = None
+                j += 1
+                continue
             if s[j] == "\\":
                 j += 2
+                continue
+            # 合法链接 title 的引号内可含括号；只在空白后遇到的引号才作为
+            # title 起始，避免把 URL 中的撇号误当引用（如 /it's）。
+            if s[j] in "\"'" and j > i + 2 and s[j - 1].isspace():
+                quote = s[j]
+                j += 1
                 continue
             if s[j] == "(":
                 pdepth += 1
@@ -1450,6 +1653,12 @@ def _split_table_cells(row: str) -> list[str]:
     while i < n:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
+            if code_run != 0 and text[i + 1] == "|":
+                # GFM：表格单元格行内代码里的 \| 表示字面管道，反斜杠是
+                # 表格转义而非代码内容，去掉它（`a\\|b` 这类双反斜杠不受影响）。
+                cur.append("|")
+                i += 2
+                continue
             cur.append(ch)
             cur.append(text[i + 1])
             i += 2

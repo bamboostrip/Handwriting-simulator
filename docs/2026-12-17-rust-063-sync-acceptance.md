@@ -13,7 +13,7 @@
 | M0 基线（`main@6f7263d`） | `289 passed, 1 skipped in 40.17s`（记录见 `docs/2026-12-17-baseline-pytest.txt`） |
 | Phase 1 后阶段性全量 | `417 passed, 1 skipped in 42.31s` |
 | 首次最终全量 | `420 passed, 1 skipped in 44.54s`（唯一 skip 为仓库原有跳过项） |
-| Review 加固后全量 | **`461 passed, 1 skipped in 28.61s`**（补齐第五轮边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
+| Review 加固后全量 | **`475 passed, 1 skipped in 44.65s`**（补齐第六轮边界测试后的最终结果；唯一 skip 为仓库原有跳过项） |
 | Windows 打包 | `build.ps1` 成功；`dist/HandWriteSim.exe` ≈59.6 MB + `dist/HandWriteSim-windows-x86_64.zip`；打包 GUI 以 `QT_QPA_PLATFORM=offscreen` 启动后稳定运行（随后清理进程） |
 
 **默认行为回归**：不启用 `grid` / `sdt_enabled` / `ink` 时，旧预设与旧渲染路径保持原行为；关闭/无效果 ink 时与旧输出逐像素一致，并已用开关对照测试锁定。
@@ -94,6 +94,10 @@
   - **Markdown / CLI**：强调/删除线按 flanking、转义、代码 span 约束配对，修复 `a * b * c`、`_private_var` 误删标记；行内代码首尾空格与尾部反斜杠不再被裁剪/误判硬换行；未闭合块级 `$$` 回落普通文本不吞后续标题正文；块首多行 HTML 注释不再泄漏隐藏内容/标题；表格单元格内显示公式保留 `\[…\]` 并 warning；链接 label 内代码 span 的 `]` 不再破坏链接识别；独立 `<noindent>` 跨空行仍生效；未匹配 `<`/`[` 扫描消除二次复杂度（8000 个分隔符从秒级降至约 10ms 量级）；CLI 空 Markdown 不再回落渲染被忽略的位置参数文本。
   - **引擎**：段落路径前导空行按纯文本语义推进分页，不再把后续真实文本推出画布；空行推进/紧行距按实际字形 bbox 归属墨迹带，修复 `msyh`、`line_spacing=0` 时最后一行丢失及行归属错位；打印体区域多 Run 段落走分层绘制保留各 Run 颜色且零扰动/不进 ink；区域显式颜色、字体、字号、扰动/σ 覆盖在混排段落/区域分层中优先于角色继承；自定义角色 0 的单 Run 不再回落 plain（颜色/字体/打印体隔离/零扰动在段落与格子路径一致）；角色/区域的非零小数 `<1` 字号在校验阶段拒绝，避免 Pillow `truetype(size=0)`。
   - **GUI / 模型 / CLI**：Run 颜色经编辑器往返与 DOCX 导入不再丢失；sigma 控件扩展至合法大值范围，`miswrite_rate` 滑块覆盖 0~100%，回填不再静默截断；多页底图预览全部页等比缩放，角色字距/行距/σ 同步缩放，非零微小区域字号至少保留 1；角色负 `word_spacing`/`line_spacing` 校验拒绝；`from_dict` 未知嵌套字段与校验容器/元素类型统一为 `ValidationError`，全局数值拒绝 NaN/Inf/布尔/字符串；非法 `miswrite_*` 枚举在 `apply_params` 修改 UI 前原子拒绝；CLI 缺失/损坏预设或 DOCX 给出可读错误码，`--save-preset` 仅在内容校验与生成成功后落盘。
+- **第六轮复核补充（子代理审计 + 根代理复核）**：
+  - **引擎**：段落与 mixed 路径改为逐行局部画布绘制再裁剪，完全避免 `Above` 小字重写、紧行距、跨行重叠墨迹被连通行带错配/丢失；角色 `word_spacing` 在主文档单 Run/多 Run 混排中逐字生效（角色 0 单 Run 不再回落 plain），区域有效字距/σ 按区域字号缩放后写入局部角色；区域笔画扰动只按整页边界裁剪，越出区域框但在页内的墨迹可见且 ink 不丢字；主文字墨迹种子统一为 `"main"`，空区域或仅位于其它页的区域不改变首页纹理；`region.page > 2000` 按渲染页数上限拒绝；仅提供 `background_pages`、`background_path=""` 可通过校验。
+  - **Markdown / CLI**：嵌套强调闭合（`**a *b***`、`*a **b***`）、链接 title 引号内括号、引用式/折叠式/快捷引用链接与图片引用、续行缩进不产生可见多余空格、引用块 lazy continuation、表格行内代码 `\\|`、`<img>` 引号属性内伪 `alt=`、含撇号自动链接；未闭合强调扫描与 `*a ` 重复模式、前导 `[` 后跟 `]` 的扫描恢复线性级别（约 10ms 量级）；超长有序列表标记按普通正文处理，不再触发整数位数上限；CLI 空 DOCX 不再回落位置参数文本，自动背景创建移入受控错误处理并在失败时清理、输入尺寸/字体在落盘前校验。
+  - **GUI / 模型 / SDT**：导出失败提示按本次 worker 的 `quiet` 标志判断，自动预览残留不再吞掉导出错误；翻页/新预览/跨页拖拽取消区域调整或拒绝跨页写回；`perturb_theta_sigma`、sigma 控件、`miswrite_rate` 滑块、ink/grid 小数框提高精度，合法小数预设不再静默量化；角色编辑对话框保留隐藏的绑定高亮/字距/σ 字段；`apply_params` 使用完整模型校验兜底使坏角色预设原子拒绝且不抛裸异常；`Paragraph.text` 回退在有全空 runs 时仍往返保留；模型校验补齐 text/路径/background_pages/run 字段类型与有限性；SDT `fit_strokes` 用 float64 中间运算并校验有限性、`resample_stroke` 拒绝非有限弧长并增加步进前进保护，极端 float32 轨迹不再溢出成 inf 死循环。
 
 ## 4. 复现命令
 

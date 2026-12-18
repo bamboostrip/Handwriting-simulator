@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QSettings
+from PyQt6.QtCore import QRect, QSettings
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from handwritesim.core.grid import GridLayout
@@ -415,3 +415,74 @@ def test_downsample_scales_multipage_backgrounds_role_spacing_and_tiny_region_fo
     assert role.word_spacing_sigma == pytest.approx(8 * scale)
     assert role.line_spacing_sigma == pytest.approx(10 * scale)
     assert preview.regions[0].font_size == 1
+
+
+def test_gui_preserves_valid_fractional_precision_without_silent_quantization(window) -> None:
+    params = window.collect_params()
+    params.perturb_theta_sigma = 0.004
+    params.miswrite_rate = 0.12345
+    params.word_spacing_sigma = 2.5
+    params.ink = InkParams(
+        enabled=True, elasticity=0.125, density_jitter=0.123,
+        dry_brush_probability=0.125, dry_brush_min_opacity=0.555,
+    )
+    params.grid = GridLayout(
+        x0=1.23456, y0=2.34567, cell_w=30.12345, row_step=30.54321, cell_h=20.98765, cols=2, rows=2,
+    )
+    window.apply_params(params)
+    got = window.collect_params()
+    assert got.perturb_theta_sigma == pytest.approx(0.004)
+    assert got.miswrite_rate == pytest.approx(0.12345)
+    assert got.word_spacing_sigma == pytest.approx(2.5)
+    assert got.ink is not None
+    assert got.ink.elasticity == pytest.approx(0.125)
+    assert got.ink.density_jitter == pytest.approx(0.123)
+    assert got.ink.dry_brush_probability == pytest.approx(0.125)
+    assert got.ink.dry_brush_min_opacity == pytest.approx(0.555)
+    assert got.grid is not None
+    for field, expected in (
+        ("x0", 1.23456), ("y0", 2.34567), ("cell_w", 30.12345),
+        ("row_step", 30.54321), ("cell_h", 20.98765),
+    ):
+        assert getattr(got.grid, field) == pytest.approx(expected)
+
+
+def test_role_dialog_preserves_hidden_fields_and_bad_role_is_atomic(window) -> None:
+    from handwritesim.gui.role_manager import RoleEditDialog
+
+    role = HandwritingRole(
+        id=2, name="角色2", highlight="yellow", word_spacing=17, line_spacing=61,
+        word_spacing_sigma=6, line_spacing_sigma=9,
+    )
+    dlg = RoleEditDialog(None, role)
+    dlg.edit_name.setText("改名")
+    result = dlg.result_role
+    assert result.name == "改名"
+    assert result.highlight == "yellow"
+    assert (result.word_spacing, result.line_spacing,
+            result.word_spacing_sigma, result.line_spacing_sigma) == (17, 61, 6, 9)
+    dlg.deleteLater()
+
+    before = [(r.id, r.name) for r in window._roles]
+    bad = window.collect_params()
+    bad.roles = [HandwritingRole(id=0, name="NEW ROLE", font_path=123)]
+    with pytest.raises(HandwritingParams.ValidationError):
+        window.apply_params(bad)
+    assert [(r.id, r.name) for r in window._roles] == before
+
+
+def test_failure_warning_uses_current_worker_quiet_flag_and_page_mismatch_is_rejected(window, monkeypatch) -> None:
+    calls: list[tuple] = []
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: calls.append(a)))
+    window._auto = True             # 上次自动预览残留的旧标志
+    window._worker_quiet = False    # 本次是导出/手动任务，失败必须提示
+    window._on_failure("导出失败")
+    assert len(calls) == 1
+
+    window._regions = [TextRegion(x=100, y=100, w=200, h=120, text="永", page=1)]
+    window._editing_row = 0
+    window._preview_index = 1
+    window._on_region_geometry_changed(QRect(10, 10, 30, 30))
+    region = window._regions[0]
+    assert (region.x, region.y, region.w, region.h) == (100, 100, 200, 120)
+    assert window._editing_row is None

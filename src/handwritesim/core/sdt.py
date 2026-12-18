@@ -126,17 +126,26 @@ def fit_strokes(strokes: list[np.ndarray], width: float, height: float, pad_rati
     pad_x = max(width * pad_ratio, 0.5)
     pad_y = max(height * pad_ratio, 0.5)
     scale = min(max(width - 2.0 * pad_x, 1.0) / ex, max(height - 2.0 * pad_y, 1.0) / ey)
+    if not math.isfinite(scale) or scale <= 0.0:
+        return []
     used_x = ex * scale
     used_y = ey * scale
     off_x = (width - used_x) * 0.5
     off_y = (height - used_y) * 0.5
     fitted: list[np.ndarray] = []
     for stroke in strokes:
-        pts = np.asarray(stroke, dtype=np.float32).reshape(-1, 2)
+        # 中间运算用 float64：两个 float32 极值相减可能超出 float32 上限，
+        # 若直接写回 float32 会溢出为 inf，后续重采样按 inf 弧长循环永不前进。
+        pts = np.asarray(stroke, dtype=np.float64).reshape(-1, 2)
         out = np.empty_like(pts)
         out[:, 0] = (pts[:, 0] - min_x) * scale + off_x
         out[:, 1] = (pts[:, 1] - min_y) * scale + off_y
-        fitted.append(out)
+        if not np.isfinite(out).all():
+            return []
+        as32 = out.astype(np.float32)
+        if not np.isfinite(as32).all():
+            return []
+        fitted.append(as32)
     return fitted
 
 
@@ -144,6 +153,9 @@ def resample_stroke(points: np.ndarray, spacing: float) -> np.ndarray:
     """按弧长等距重采样，保留首尾点（对应 Rust ``resample_stroke``）。"""
     pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
     if len(pts) <= 1:
+        return pts.copy()
+    if not np.isfinite(pts).all():
+        # 非有限输入无法定义弧长；原样返回而不是进入 inf 步进死循环。
         return pts.copy()
     clean: list[tuple[float, float]] = []
     for x, y in pts:
@@ -161,9 +173,15 @@ def resample_stroke(points: np.ndarray, spacing: float) -> np.ndarray:
         dy = clean[i][1] - clean[i - 1][1]
         dist.append(dist[-1] + math.hypot(dx, dy))
     total = dist[-1]
+    if not math.isfinite(total):
+        return np.asarray([clean[0]], dtype=np.float32)
     if total <= 1e-5:
         return np.asarray([clean[0]], dtype=np.float32)
-    step = max(float(spacing), 0.1)
+    step = float(spacing)
+    if not math.isfinite(step) or step <= 0.0:
+        step = 0.1
+    else:
+        step = max(step, 0.1)
     out: list[tuple[float, float]] = []
     seg = 0
     s = 0.0
@@ -175,7 +193,10 @@ def resample_stroke(points: np.ndarray, spacing: float) -> np.ndarray:
         t = min(1.0, max(0.0, (s - d0) / (d1 - d0))) if d1 > d0 else 0.0
         out.append((clean[seg][0] + (clean[seg + 1][0] - clean[seg][0]) * t,
                     clean[seg][1] + (clean[seg + 1][1] - clean[seg][1]) * t))
-        s += step
+        next_s = s + step
+        if next_s <= s or not math.isfinite(next_s):
+            break
+        s = next_s
     last = clean[-1]
     if not out or math.hypot(out[-1][0] - last[0], out[-1][1] - last[1]) > 1e-4:
         out.append(last)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 from pathlib import Path
 
@@ -105,6 +106,7 @@ class MainWindow(QMainWindow):
         self._preview_max_width = 4096
         # 输入防抖：停止输入后自动预览，实现实时效果
         self._auto = False
+        self._worker_quiet = False
         # 预设回填期间暂不接受“换背景作废旧 grid”的联动，回填完成后统一设置。
         self._applying_params = False
         self._applying_grid = False
@@ -250,8 +252,8 @@ class MainWindow(QMainWindow):
         self._connect_auto_preview()
 
     def _update_miswrite_rate_label(self, value: int) -> None:
-        """滑块值（0~300）同步为百分比显示（0.0%~30.0%）。"""
-        self._ui.label_miswrite_rate_value.setText(f"{value / 10.0:.1f}%")
+        """滑块值（0~100000）同步为百分比显示（0.00%~100.00%）。"""
+        self._ui.label_miswrite_rate_value.setText(f"{value / 1000.0:.2f}%")
 
     # ------------------------------------------------------------------
     # 角色管理
@@ -514,8 +516,9 @@ class MainWindow(QMainWindow):
             # 等 UserProperty；不重置会把标题字号或代码标记泄漏到后续普通段落。
             cursor.setCharFormat(QTextCharFormat())
             # 若含 runs，按角色逐段插入并附背景色与 UserProperty（含字体信息以便打印体沿用原文系统字体及加粗）
-            if para.runs:
-                for run in para.runs:
+            has_run_text = bool(para.runs and any(run.text for run in para.runs))
+            if has_run_text:
+                for run in para.runs or []:
                     cfmt = QTextCharFormat()
                     bg = self._role_bg(run.role_id)
                     if bg is not None and run.role_id != 0:
@@ -875,10 +878,10 @@ class MainWindow(QMainWindow):
         from PyQt6.QtCore import QRect
 
         region = self._regions[row]
-        self._editing_row = row
         # 区域在其他页时先翻过去，调整框才有意义
         if region.page - 1 != self._preview_index:
             self._show_page(region.page - 1)
+        self._editing_row = row
         s = self._preview_scale_now()
         self._ui.label_11.begin_region_edit(QRect(
             round(region.x / s), round(region.y / s),
@@ -903,6 +906,10 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         region = self._regions[self._editing_row]
+        if region.page - 1 != self._preview_index:
+            # 防跨页拖拽把当前页坐标写进另一页区域：页已切换就只取消调整。
+            self._cancel_region_edit()
+            return
         region.x, region.y, region.w, region.h = x, y, w, h
         self._refresh_region_list()
         self._preview_timer.start()
@@ -910,6 +917,12 @@ class MainWindow(QMainWindow):
     def _on_region_edit_cancelled(self) -> None:
         """预览图上结束了区域调整（Esc / 点击框外）。"""
         self._editing_row = None
+
+    def _cancel_region_edit(self) -> None:
+        """取消列表调整态并移除预览图上的调整框，不改区域数据。"""
+        self._editing_row = None
+        self._ui.label_11.end_region_edit()
+        self._show_region_highlight(None)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         from PyQt6.QtCore import QEvent
@@ -1208,19 +1221,19 @@ class MainWindow(QMainWindow):
             p.background_pages = list(self._doc_pages)
         p.red, p.green, p.blue = self._color_of(ui.lineEdit_10, (0, 0, 0))
         p.word_spacing = self._int_of(ui.lineEdit_7, p.word_spacing)
-        p.word_spacing_sigma = self._int_of(ui.spinBox, p.word_spacing_sigma)
+        p.word_spacing_sigma = self._float_of(ui.spinBox, p.word_spacing_sigma)
         p.line_spacing = self._int_of(ui.lineEdit_8, p.line_spacing)
-        p.line_spacing_sigma = self._int_of(ui.spinBox_2, p.line_spacing_sigma)
+        p.line_spacing_sigma = self._float_of(ui.spinBox_2, p.line_spacing_sigma)
         p.font_size = self._int_of(ui.lineEdit_9, p.font_size)
-        p.font_size_sigma = self._int_of(ui.spinBox_3, p.font_size_sigma)
-        p.perturb_x_sigma = self._int_of(ui.spinBox_5, p.perturb_x_sigma)
-        p.perturb_y_sigma = self._int_of(ui.spinBox_4, p.perturb_y_sigma)
+        p.font_size_sigma = self._float_of(ui.spinBox_3, p.font_size_sigma)
+        p.perturb_x_sigma = self._float_of(ui.spinBox_5, p.perturb_x_sigma)
+        p.perturb_y_sigma = self._float_of(ui.spinBox_4, p.perturb_y_sigma)
         p.perturb_theta_sigma = self._float_of(ui.doubleSpinBox_6, p.perturb_theta_sigma)
         p.top_margin = self._int_of(ui.lineEdit_3, p.top_margin)
         p.left_margin = self._int_of(ui.lineEdit_5, p.left_margin)
         p.right_margin = self._int_of(ui.lineEdit_6, p.right_margin)
         p.bottom_margin = self._int_of(ui.lineEdit_4, p.bottom_margin)
-        p.miswrite_rate = ui.miswrite_rate_slider.value() / 1000.0
+        p.miswrite_rate = ui.miswrite_rate_slider.value() / 100000.0
         p.miswrite_rewrite_mode = ("above", "rewrite")[ui.miswrite_mode_combo.currentIndex()]
         p.miswrite_strikeout_style = ("line", "double_line", "slash", "cross")[
             ui.miswrite_style_combo.currentIndex()
@@ -1548,6 +1561,25 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _validate_ui_preset_fields(p: HandwritingParams) -> None:
         """回填前检查新字段类型/范围，避免 QSpinBox 范围截断把非法预设悄悄改值。"""
+        for name in (
+            "word_spacing", "line_spacing", "word_spacing_sigma", "line_spacing_sigma",
+            "font_size", "font_size_sigma", "perturb_x_sigma", "perturb_y_sigma",
+            "perturb_theta_sigma", "top_margin", "bottom_margin", "left_margin", "right_margin",
+        ):
+            value = getattr(p, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise HandwritingParams.ValidationError(f"预设中的 {name} 必须是有限数值")
+            if value < 0:
+                raise HandwritingParams.ValidationError(f"预设中的 {name} 不能为负")
+        if p.font_size < 1:
+            raise HandwritingParams.ValidationError("预设中的 font_size 必须至少为 1")
+        for name in ("font_path", "background_path", "color"):
+            if not isinstance(getattr(p, name), str):
+                raise HandwritingParams.ValidationError(f"预设中的 {name} 必须是字符串")
         if p.miswrite_rewrite_mode not in ("above", "rewrite"):
             raise HandwritingParams.ValidationError(
                 f"未知重写方式：{p.miswrite_rewrite_mode!r}，可选 above/rewrite"
@@ -1575,6 +1607,9 @@ class MainWindow(QMainWindow):
             raise HandwritingParams.ValidationError("预设中的 sdt_enabled 必须是布尔值")
         if not isinstance(p.sdt_pack_path, str):
             raise HandwritingParams.ValidationError("预设中的 sdt_pack_path 必须是字符串")
+        # 最后用模型完整校验兜底 roles/段落/背景列表等尚未在 UI 层逐项检查的字段，
+        # 确保 apply_params 在修改任何控件或内部状态前原子拒绝坏预设。
+        p.validate(require_text=False)
 
     def apply_params(self, p: HandwritingParams) -> None:
         """将 HandwritingParams 回填到界面控件（异常时也恢复内部回填标志）。"""
@@ -1602,19 +1637,19 @@ class MainWindow(QMainWindow):
         ui.lineEdit_2.setText(p.background_path)
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
-        ui.spinBox.setValue(int(p.word_spacing_sigma))
+        ui.spinBox.setValue(float(p.word_spacing_sigma))
         ui.lineEdit_8.setText(str(p.line_spacing))
-        ui.spinBox_2.setValue(int(p.line_spacing_sigma))
+        ui.spinBox_2.setValue(float(p.line_spacing_sigma))
         ui.lineEdit_9.setText(str(p.font_size))
-        ui.spinBox_3.setValue(int(p.font_size_sigma))
-        ui.spinBox_5.setValue(int(p.perturb_x_sigma))
-        ui.spinBox_4.setValue(int(p.perturb_y_sigma))
+        ui.spinBox_3.setValue(float(p.font_size_sigma))
+        ui.spinBox_5.setValue(float(p.perturb_x_sigma))
+        ui.spinBox_4.setValue(float(p.perturb_y_sigma))
         ui.doubleSpinBox_6.setValue(float(p.perturb_theta_sigma))
         ui.lineEdit_3.setText(str(p.top_margin))
         ui.lineEdit_5.setText(str(p.left_margin))
         ui.lineEdit_6.setText(str(p.right_margin))
         ui.lineEdit_4.setText(str(p.bottom_margin))
-        ui.miswrite_rate_slider.setValue(round(p.miswrite_rate * 1000))
+        ui.miswrite_rate_slider.setValue(round(p.miswrite_rate * 100000))
         ui.miswrite_mode_combo.setCurrentIndex(0 if p.miswrite_rewrite_mode == "above" else 1)
         ui.miswrite_style_combo.setCurrentIndex(
             ("line", "double_line", "slash", "cross").index(p.miswrite_strikeout_style)
@@ -2025,6 +2060,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", "任务进行中，请稍候")
             return False
         self._set_busy(True)
+        # 失败提示按「本次 worker」判断是否静默；不能用跨任务残留的 _auto。
+        self._worker_quiet = bool(quiet)
         bounds = None
         ui = self._ui
         if mode == "preview" and ui.checkBox_bounds.isChecked():
@@ -2055,6 +2092,8 @@ class MainWindow(QMainWindow):
 
     def _on_preview_ready(self, pages) -> None:
         # 预览全部页已生成，在主线程将 PIL.Image 安全转换为 QPixmap
+        if self._editing_row is not None:
+            self._cancel_region_edit()
         self._preview_pages = [
             ImageQt.toqpixmap(p) if isinstance(p, Image.Image) else p
             for p in pages
@@ -2070,6 +2109,8 @@ class MainWindow(QMainWindow):
             self._update_page_nav()
             return
         index = max(0, min(index, len(self._preview_pages) - 1))
+        if index != self._preview_index and self._editing_row is not None:
+            self._cancel_region_edit()
         self._preview_index = index
         # PreviewLabel 内部已按比例缩放，直接设置原图即可
         self._ui.label_11.setPixmap(self._preview_pages[index])
@@ -2118,7 +2159,7 @@ class MainWindow(QMainWindow):
 
     def _on_failure(self, message: str) -> None:
         self._set_busy(False)
-        if not self._auto:
+        if not getattr(self, "_worker_quiet", False):
             QMessageBox.warning(self, "失败", message)
 
     def _show_about(self) -> None:

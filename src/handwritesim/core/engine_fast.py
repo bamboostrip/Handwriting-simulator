@@ -684,51 +684,65 @@ def _layout_paragraph_plain(
             for li in range(len(line_ys))
         ]
 
-    # 阶段二：按段落实际高度创建画布并绘制（不被页高裁剪）
-    canvas_h = max(int(y + float(params.font_size) + 4 * float(params.line_spacing_sigma) + 4), 1)
-    page = Image.new("1", (width, canvas_h), 0)
-    draw = ImageDraw.Draw(page)
-    sdt_overlay = np.zeros((canvas_h, width), dtype=bool) if sdt is not None else None
-    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x in chars:
-        font = base_font if size == font_size_int else resolve_font(size)
-        shift = 0.0
-        if shifts is not None:
-            shift = shifts[li]
-        elif center_shifts is not None:
-            shift = center_shifts[li]
-        dx = cx + shift
-        if not _sdt_try_draw(sdt, wrong_ch, dx, cy, font, sdt_overlay):
-            draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
-        if miswrite:
-            local = random.Random(local_seed)
-            wrong_advance = _char_offset(offset_cache, size, wrong_ch, font)
-            _draw_miswrite(
-                draw, local, dx, cy, size, wrong_advance, angle,
-                strikeout_style, font, correct_ch, mode == "above",
-                resolve_font, offset_cache,
-            )
-            if mode == "rewrite":
-                if not _sdt_try_draw(sdt, correct_ch, rewrite_x + shift, cy, font, sdt_overlay):
-                    draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
-
-    mask = np.asarray(page, dtype=bool)
-    if sdt_overlay is not None:
-        mask = mask | sdt_overlay
-
-    # 按实际字形 bbox 将行带归属逻辑行（紧行距/大字 top bearing 下也稳定）。
-    bounds_by_line: dict[int, list[tuple[float, float]]] = {}
-    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x in chars:
-        font = base_font if size == font_size_int else resolve_font(size)
-        try:
-            bbox = font.getbbox(wrong_ch)
-            top = float(cy) + float(bbox[1])
-            bottom = float(cy) + float(bbox[3])
-            if bottom <= top:
-                top, bottom = float(cy), float(cy) + float(size)
-        except Exception:
-            top, bottom = float(cy), float(cy) + float(size)
-        bounds_by_line.setdefault(li, []).append((top, bottom))
-    return _assign_text_bands(mask, line_ys, bounds_by_line, float(params.font_size), line_spacing)
+    # 阶段二：逐行在局部画布绘制再裁剪墨迹。每个字的扰动/错字随机种子已在
+    # 阶段一固定，逐行绘制与整段画布像素等价；关键是 Above 小字、重写或紧行距
+    # 产生跨行重叠墨迹时，不会再把一个连通行带整体错配给某一行而丢失/串行。
+    chars_by_line: dict[int, list[tuple]] = {}
+    for item in chars:
+        chars_by_line.setdefault(item[5], []).append(item)
+    off_min = -0.85 * float(params.font_size) - 0.25 * line_spacing
+    off_max = 0.8 * line_spacing
+    lines: list[tuple[np.ndarray | None, float]] = []
+    for li, yk in enumerate(line_ys):
+        items = chars_by_line.get(li)
+        if not items:
+            lines.append((None, 0.0))
+            continue
+        max_cy = max(int(item[3]) for item in items)
+        min_cy = min(int(item[3]) for item in items)
+        max_size = max(int(item[4]) for item in items)
+        pad = int(math.ceil(1.5 * max_size + 4))
+        # 允许局部画布原点为负：首行 y≈0 时 Above 小字会落在段落下边界上方，
+        # 必须保留并通过负 off 在页面偏上位置绘制，不能从 0 行裁掉。
+        origin_y = min_cy - pad
+        local_h = max(1, max_cy + pad - origin_y + 1)
+        page = Image.new("1", (width, local_h), 0)
+        draw = ImageDraw.Draw(page)
+        sdt_overlay = np.zeros((local_h, width), dtype=bool) if sdt is not None else None
+        for wrong_ch, correct_ch, cx, cy_abs, size, _li, miswrite, angle, local_seed, rewrite_x in items:
+            font = base_font if size == font_size_int else resolve_font(size)
+            cy = int(cy_abs) - origin_y
+            shift = 0.0
+            if shifts is not None:
+                shift = shifts[li]
+            elif center_shifts is not None:
+                shift = center_shifts[li]
+            dx = cx + shift
+            if not _sdt_try_draw(sdt, wrong_ch, dx, cy, font, sdt_overlay):
+                draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+            if miswrite:
+                local = random.Random(local_seed)
+                wrong_advance = _char_offset(offset_cache, size, wrong_ch, font)
+                _draw_miswrite(
+                    draw, local, dx, cy, size, wrong_advance, angle,
+                    strikeout_style, font, correct_ch, mode == "above",
+                    resolve_font, offset_cache,
+                )
+                if mode == "rewrite":
+                    if not _sdt_try_draw(sdt, correct_ch, rewrite_x + shift, cy, font, sdt_overlay):
+                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+        mask = np.asarray(page, dtype=bool)
+        if sdt_overlay is not None:
+            mask = mask | sdt_overlay
+        rows = np.flatnonzero(np.any(mask, axis=1))
+        if rows.size == 0:
+            lines.append((None, 0.0))
+            continue
+        s, e = int(rows[0]), int(rows[-1]) + 1
+        abs_s = origin_y + s
+        off = min(max(float(abs_s) - yk, off_min), off_max)
+        lines.append((mask[s:e].copy(), off))
+    return lines
 
 
 def _layout_paragraph_mixed(
@@ -874,6 +888,11 @@ def _layout_paragraph_mixed(
         while pos < n:
             ch, run_idx = flat[pos]
             _, fp, base_sz, col, printed, role, is_bold, r_id = run_bases[run_idx]
+            cur_word_spacing = (
+                float(role.word_spacing)
+                if role is not None and role.word_spacing is not None
+                else float(params.word_spacing)
+            )
             if ch == "\n":
                 pos += 1
                 break
@@ -922,14 +941,14 @@ def _layout_paragraph_mixed(
             offset = char_offset_for(run_idx, size, wrong_ch)
             if is_bold:
                 offset += 1
-            x_next = x + params.word_spacing + offset + word_noise
+            x_next = x + cur_word_spacing + offset + word_noise
             rewrite_x = x_next if (miswrite and mode == "rewrite") else 0.0
             chars.append((wrong_ch, ch, x, yj, size, len(line_ys)-1, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold))
             x = x_next
             if miswrite and mode == "rewrite":
                 # 重写字的宽度额外推进（加粗同样 +1）
                 extra = 1 if is_bold else 0
-                x += char_offset_for(run_idx, size, ch) + extra + params.word_spacing
+                x += char_offset_for(run_idx, size, ch) + extra + cur_word_spacing
             line_has_char = True
             pos += 1
             # 若刚填满一行且下一个字符会导致超宽，外层循环会换行；这里继续直到 pos 满行条件在下一迭代触发
@@ -967,127 +986,115 @@ def _layout_paragraph_mixed(
             for li in range(len(line_ys))
         ]
 
-    # 阶段二：按 (角色,颜色) 分层绘制（避免打印/手写同色被合并导致扰动错误）
-    canvas_h = max(int(y + float(params.font_size) + 4 * float(params.line_spacing_sigma) + 4), 1)
-    # (role_id, color) -> PIL 1-bit 画布
-    key_to_image: dict[tuple[int, str], Image.Image] = {}
-    key_to_draw: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
-    sdt_overlays: dict[tuple[int, str], np.ndarray] = {}
-    for rid, col in distinct_keys:
-        key = (rid, col)
-        img = Image.new("1", (width, canvas_h), 0)
-        key_to_image[key] = img
-        key_to_draw[key] = ImageDraw.Draw(img)
-    # 额外颜色/角色可能在绘制时动态出现（如标签新色），兜底
-    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold in chars:
-        rid = run_bases[run_idx][7]
-        key = (rid, col)
-        if key not in key_to_image:
-            img = Image.new("1", (width, canvas_h), 0)
-            key_to_image[key] = img
-            key_to_draw[key] = ImageDraw.Draw(img)
-        font = char_font_and_size(run_idx, size)
-        shift = 0.0
-        if shifts is not None:
-            shift = shifts[li]
-        elif center_shifts is not None:
-            shift = center_shifts[li]
-        dx = cx + shift
-        draw = key_to_draw[key]
-        printed = bool(run_bases[run_idx][4])
-        used_sdt = False
-        if not printed and sdt is not None and _is_sdt_han(wrong_ch) and sdt.contains(wrong_ch):
-            overlay = sdt_overlays.get(key)
-            if overlay is None:
-                overlay = np.zeros((canvas_h, width), dtype=bool)
-                sdt_overlays[key] = overlay
-            used_sdt = _sdt_try_draw(sdt, wrong_ch, dx, cy, font, overlay, printed=printed)
-        # 加粗：打印体 bold 用描边模拟（兼容 1-bit 模式）
-        if used_sdt:
-            pass
-        elif is_bold:
-            try:
-                draw.text((round(dx), cy), wrong_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
-            except TypeError:
-                draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
-                draw.text((round(dx)+1, cy), wrong_ch, fill=1, font=font)
-        else:
-            draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
-        if miswrite:
-            local = random.Random(local_seed)
-            wrong_advance = char_offset_for(run_idx, size, wrong_ch) + (1 if is_bold else 0)
-            def resolve_for_mis(s: int):
-                return char_font_and_size(run_idx, s)
-            _draw_miswrite(
-                draw, local, dx, cy, size, wrong_advance, angle,
-                strikeout_style, font, correct_ch, mode == "above",
-                resolve_for_mis, {},
-            )
-            if mode == "rewrite":
-                used_correct_sdt = False
-                if not printed and sdt is not None and _is_sdt_han(correct_ch) and sdt.contains(correct_ch):
-                    overlay = sdt_overlays.get(key)
-                    if overlay is None:
-                        overlay = np.zeros((canvas_h, width), dtype=bool)
-                        sdt_overlays[key] = overlay
-                    used_correct_sdt = _sdt_try_draw(
-                        sdt, correct_ch, rewrite_x + shift, cy, font, overlay, printed=printed
-                    )
-                if used_correct_sdt:
-                    pass
-                elif is_bold:
-                    try:
-                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
-                    except TypeError:
-                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
-                        draw.text((round(rewrite_x + shift)+1, cy), correct_ch, fill=1, font=font)
-                else:
-                    draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
-
-    # 转为 numpy 并求并集用于行带切分
-    key_to_mask: dict[tuple[int, str], np.ndarray] = {k: np.asarray(img, dtype=bool) for k, img in key_to_image.items()}
-    for key, overlay in sdt_overlays.items():
-        if key in key_to_mask:
-            key_to_mask[key] = key_to_mask[key] | overlay
-        else:
-            key_to_mask[key] = overlay
-    # union
-    if key_to_mask:
-        union = np.zeros((canvas_h, width), dtype=bool)
-        for m in key_to_mask.values():
-            union |= m
-    else:
-        union = np.zeros((canvas_h, width), dtype=bool)
-    bounds_by_line: dict[int, list[tuple[float, float]]] = {}
-    for wrong_ch, correct_ch, cx, cy, size, li, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold in chars:
-        font = char_font_and_size(run_idx, size)
-        try:
-            bbox = font.getbbox(wrong_ch)
-            top = float(cy) + float(bbox[1])
-            bottom = float(cy) + float(bbox[3])
-            if bottom <= top:
-                top, bottom = float(cy), float(cy) + float(size)
-        except Exception:
-            top, bottom = float(cy), float(cy) + float(size)
-        bounds_by_line.setdefault(li, []).append((top, bottom))
-    assigned = _assign_band_spans(union, line_ys, bounds_by_line)
-    lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
+    # 阶段二：逐行按 (角色,颜色) 分层绘制。与 plain 同理，逐行局部画布能保留
+    # 紧行距/Above 小字跨行重叠时的全部墨迹，不再依赖连通行带猜测归属。
+    chars_by_line: dict[int, list[tuple]] = {}
+    for item in chars:
+        chars_by_line.setdefault(item[5], []).append(item)
     off_min = -0.85 * float(params.font_size) - 0.25 * line_spacing
     off_max = 0.8 * line_spacing
+    lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
     for li, yk in enumerate(line_ys):
-        span = assigned.get(li)
-        if span is not None:
-            s, e = span
-            off = min(max(float(s) - yk, off_min), off_max)
-            # 为该行提取各 (角色,颜色) 切片
-            band_dict: dict[tuple[int, str], np.ndarray] = {}
-            for key, full in key_to_mask.items():
-                sl = full[s:e]
-                if sl.any():
-                    band_dict[key] = sl.copy()
-            lines.append((band_dict if band_dict else None, off))
-        else:
+        items = chars_by_line.get(li)
+        if not items:
             lines.append((None, 0.0))
+            continue
+        max_cy = max(int(item[3]) for item in items)
+        min_cy = min(int(item[3]) for item in items)
+        max_size = max(int(item[4]) for item in items)
+        pad = int(math.ceil(1.5 * max_size + 4))
+        origin_y = min_cy - pad
+        local_h = max(1, max_cy + pad - origin_y + 1)
+        key_to_image: dict[tuple[int, str], Image.Image] = {}
+        key_to_draw: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
+        sdt_overlays: dict[tuple[int, str], np.ndarray] = {}
+        for wrong_ch, correct_ch, cx, cy_abs, size, _li, miswrite, angle, local_seed, rewrite_x, run_idx, col, is_bold in items:
+            rid = run_bases[run_idx][7]
+            key = (rid, col)
+            if key not in key_to_image:
+                img = Image.new("1", (width, local_h), 0)
+                key_to_image[key] = img
+                key_to_draw[key] = ImageDraw.Draw(img)
+            font = char_font_and_size(run_idx, size)
+            cy = int(cy_abs) - origin_y
+            shift = 0.0
+            if shifts is not None:
+                shift = shifts[li]
+            elif center_shifts is not None:
+                shift = center_shifts[li]
+            dx = cx + shift
+            draw = key_to_draw[key]
+            printed = bool(run_bases[run_idx][4])
+            used_sdt = False
+            if not printed and sdt is not None and _is_sdt_han(wrong_ch) and sdt.contains(wrong_ch):
+                overlay = sdt_overlays.get(key)
+                if overlay is None:
+                    overlay = np.zeros((local_h, width), dtype=bool)
+                    sdt_overlays[key] = overlay
+                used_sdt = _sdt_try_draw(sdt, wrong_ch, dx, cy, font, overlay, printed=printed)
+            # 加粗：打印体 bold 用描边模拟（兼容 1-bit 模式）
+            if used_sdt:
+                pass
+            elif is_bold:
+                try:
+                    draw.text((round(dx), cy), wrong_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
+                except TypeError:
+                    draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+                    draw.text((round(dx)+1, cy), wrong_ch, fill=1, font=font)
+            else:
+                draw.text((round(dx), cy), wrong_ch, fill=1, font=font)
+            if miswrite:
+                local = random.Random(local_seed)
+                wrong_advance = char_offset_for(run_idx, size, wrong_ch) + (1 if is_bold else 0)
+                def resolve_for_mis(s: int):
+                    return char_font_and_size(run_idx, s)
+                _draw_miswrite(
+                    draw, local, dx, cy, size, wrong_advance, angle,
+                    strikeout_style, font, correct_ch, mode == "above",
+                    resolve_for_mis, {},
+                )
+                if mode == "rewrite":
+                    used_correct_sdt = False
+                    if not printed and sdt is not None and _is_sdt_han(correct_ch) and sdt.contains(correct_ch):
+                        overlay = sdt_overlays.get(key)
+                        if overlay is None:
+                            overlay = np.zeros((local_h, width), dtype=bool)
+                            sdt_overlays[key] = overlay
+                        used_correct_sdt = _sdt_try_draw(
+                            sdt, correct_ch, rewrite_x + shift, cy, font, overlay, printed=printed
+                        )
+                    if used_correct_sdt:
+                        pass
+                    elif is_bold:
+                        try:
+                            draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font, stroke_width=1, stroke_fill=1)
+                        except TypeError:
+                            draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+                            draw.text((round(rewrite_x + shift)+1, cy), correct_ch, fill=1, font=font)
+                    else:
+                        draw.text((round(rewrite_x + shift), cy), correct_ch, fill=1, font=font)
+        key_to_mask: dict[tuple[int, str], np.ndarray] = {k: np.asarray(img, dtype=bool) for k, img in key_to_image.items()}
+        for key, overlay in sdt_overlays.items():
+            if key in key_to_mask:
+                key_to_mask[key] = key_to_mask[key] | overlay
+            else:
+                key_to_mask[key] = overlay
+        union = np.zeros((local_h, width), dtype=bool)
+        for m in key_to_mask.values():
+            union |= m
+        rows = np.flatnonzero(np.any(union, axis=1))
+        if rows.size == 0:
+            lines.append((None, 0.0))
+            continue
+        s, e = int(rows[0]), int(rows[-1]) + 1
+        abs_s = origin_y + s
+        off = min(max(float(abs_s) - yk, off_min), off_max)
+        band_dict: dict[tuple[int, str], np.ndarray] = {}
+        for key, full in key_to_mask.items():
+            sl = full[s:e]
+            if sl.any():
+                band_dict[key] = sl.copy()
+        lines.append((band_dict if band_dict else None, off))
     return lines
 
 
@@ -1101,6 +1108,7 @@ def _role0_has_custom_style(params: HandwritingParams) -> bool:
         or role.color is not None
         or role.font_path
         or role.font_size > 0
+        or role.word_spacing is not None
         or role.font_size_sigma is not None
         or role.word_spacing_sigma is not None
         or role.line_spacing_sigma is not None
@@ -1577,6 +1585,8 @@ def _perturbed_positions(
     mask: np.ndarray,
     params: HandwritingParams,
     rng: np.random.Generator,
+    *,
+    clip: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """对前景掩码按笔画做独立随机扰动，返回扰动后的墨迹像素坐标 (ys, xs)。
 
@@ -1619,8 +1629,10 @@ def _perturbed_positions(
 
     nx = np.rint(fx + dx).astype(np.int64)
     ny = np.rint(fy + dy).astype(np.int64)
-    valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
-    return ny[valid], nx[valid]
+    if clip:
+        valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
+        return ny[valid], nx[valid]
+    return ny, nx
 
 
 def _perturbed_positions_with_sigmas(
@@ -1629,6 +1641,8 @@ def _perturbed_positions_with_sigmas(
     perturb_y_sigma: int | float,
     perturb_theta_sigma: float,
     rng: np.random.Generator,
+    *,
+    clip: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """按显式 sigma 对掩码做扰动（用于多角色分色）。"""
     height, width = mask.shape
@@ -1661,8 +1675,10 @@ def _perturbed_positions_with_sigmas(
     fy = (ys - cy) * ct - (xs - cx) * st + cy
     nx = np.rint(fx + dx).astype(np.int64)
     ny = np.rint(fy + dy).astype(np.int64)
-    valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
-    return ny[valid], nx[valid]
+    if clip:
+        valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
+        return ny[valid], nx[valid]
+    return ny, nx
 
 
 def _perturb_mask(
@@ -2068,24 +2084,22 @@ class FastEngine:
         local_roles: list[HandwritingRole] = []
         for original in params.effective_roles():
             lr = copy.copy(original)
+            # 区域的间距/噪声统一取 rp 的有效值（显式覆盖已合并、按区域字号
+            # 缩放、打印体清零），避免局部角色原值反向覆盖区域缩放结果。
+            # 主文档混排则按 Run 的角色字距逐字生效。
+            lr.word_spacing = rp.word_spacing
+            lr.word_spacing_sigma = rp.word_spacing_sigma
+            lr.line_spacing_sigma = rp.line_spacing_sigma
+            lr.font_size_sigma = rp.font_size_sigma
+            lr.perturb_x_sigma = rp.perturb_x_sigma
+            lr.perturb_y_sigma = rp.perturb_y_sigma
+            lr.perturb_theta_sigma = rp.perturb_theta_sigma
             if region.color is not None:
                 lr.color = region.color
             if region.font_path:
                 lr.font_path = region.font_path
             if region.font_size > 0:
                 lr.font_size = region.font_size
-            if region.font_size_sigma is not None:
-                lr.font_size_sigma = region.font_size_sigma
-            if region.word_spacing_sigma is not None:
-                lr.word_spacing_sigma = region.word_spacing_sigma
-            if region.line_spacing_sigma is not None:
-                lr.line_spacing_sigma = region.line_spacing_sigma
-            if region.perturb_x_sigma is not None:
-                lr.perturb_x_sigma = region.perturb_x_sigma
-            if region.perturb_y_sigma is not None:
-                lr.perturb_y_sigma = region.perturb_y_sigma
-            if region.perturb_theta_sigma is not None:
-                lr.perturb_theta_sigma = region.perturb_theta_sigma
             if is_printed:
                 lr.printed = True
                 lr.word_spacing_sigma = 0
@@ -2274,7 +2288,7 @@ class FastEngine:
             ).copy()
             for entry_index, (
                 rp, ox, oy, rw, rh, mask, target_page, printed, region_layers
-            ) in enumerate(entries):
+                ) in enumerate(entries):
                 if page_index != target_page or not mask.any():
                     continue
                 if region_layers:
@@ -2291,14 +2305,21 @@ class FastEngine:
                         apply_ink=ink_active,
                     )
                     continue
+                # 仅取区域框内原始掩码做笔画扰动；扰动后的笔画可越出区域框，
+                # 但必须保留在当前页内（Rust perturb_region_into 的整页裁剪语义）。
+                base_mask = mask[:rh] if mask.shape[0] > rh else mask
+                ys, xs = _perturbed_positions(base_mask, rp, self._rng, clip=False)
+                py = oy + ys
+                px = ox + xs
+                page_h, page_w = canvas.shape[:2]
+                valid = (py >= 0) & (py < page_h) & (px >= 0) & (px < page_w)
+                py, px = py[valid], px[valid]
+                if not py.size:
+                    continue
                 if ink_active and not printed:
-                    # 手写区域也进入墨迹 alpha 后处理；先按区域局部参数扰动再裁剪回框内。
-                    ys, xs = _perturbed_positions(mask, rp, self._rng)
-                    keep = ys < rh
-                    ys, xs = ys[keep], xs[keep]
-                    alpha = np.zeros((rh, rw), dtype=np.uint8)
-                    if ys.size:
-                        alpha[ys, xs] = 255
+                    alpha, ax, ay = self._region_alpha_window(
+                        py, px, ox, oy, rw, rh, page_h, page_w, float(rp.font_size)
+                    )
                     _ink_apply_and_blend(
                         alpha,
                         params.ink,  # type: ignore[arg-type]
@@ -2306,22 +2327,16 @@ class FastEngine:
                         rp.fill,
                         canvas,
                         _ink_effect_seed(self._seed, "region", page_index, entry_index),
-                        ox=ox,
-                        oy=oy,
+                        ox=ax,
+                        oy=ay,
                     )
                 else:
-                    ys, xs = _perturbed_positions(mask, rp, self._rng)
-                    # 排版画布给了 4 倍盒高：把墨迹裁剪回区域框内（对齐 Rust 版
-                    # to_combined_mask 的盒高裁剪语义）
-                    keep = ys < rh
-                    ys, xs = ys[keep], xs[keep]
-                    if ys.size:
-                        canvas[oy + ys, ox + xs] = np.array(rp.fill, dtype=np.uint8)
+                    canvas[py, px] = np.array(rp.fill, dtype=np.uint8)
             if page_index < len(main_masks):
                 mm = main_masks[page_index]
                 if ink_active:
                     self._apply_ink_mask_to_canvas(
-                        canvas, params, mm, page_index, seed_tag="main_with_regions"
+                        canvas, params, mm, page_index, seed_tag="main"
                     )
                 elif isinstance(mm, dict):
                     # 混排主文字：分色扰动
@@ -2330,6 +2345,38 @@ class FastEngine:
                 elif isinstance(mm, np.ndarray) and mm.any():
                     canvas = _perturb_mask(mm, params, self._rng, canvas)
             yield Image.fromarray(canvas, mode="RGB")
+
+    @staticmethod
+    def _region_alpha_window(
+        py: np.ndarray,
+        px: np.ndarray,
+        ox: int,
+        oy: int,
+        rw: int,
+        rh: int,
+        page_h: int,
+        page_w: int,
+        font_size: float,
+    ) -> tuple[np.ndarray, int, int]:
+        """区域扰动后 alpha 的合成窗口。
+
+        全部墨迹仍在区域框内时沿用原 ``(rh, rw)`` 窗口保持既有像素结果；
+        有笔画越出区域框时扩大到包含所有越界墨迹的页内包围盒，避免先按
+        区域局部尺寸裁剪把出框部分直接丢掉。
+        """
+        inside = (px >= ox) & (px < ox + rw) & (py >= oy) & (py < oy + rh)
+        if bool(np.all(inside)):
+            alpha = np.zeros((rh, rw), dtype=np.uint8)
+            alpha[py - oy, px - ox] = 255
+            return alpha, ox, oy
+        pad = max(2, int(math.ceil(float(font_size) * 0.5)))
+        x0 = max(0, int(px.min()) - pad)
+        y0 = max(0, int(py.min()) - pad)
+        x1 = min(page_w, int(px.max()) + 1 + pad)
+        y1 = min(page_h, int(py.max()) + 1 + pad)
+        alpha = np.zeros((max(1, y1 - y0), max(1, x1 - x0)), dtype=np.uint8)
+        alpha[py - y0, px - x0] = 255
+        return alpha, x0, y0
 
     def _draw_region_layers(
         self,
@@ -2376,19 +2423,27 @@ class FastEngine:
                 pt = role.perturb_theta_sigma if role.perturb_theta_sigma is not None else rp.perturb_theta_sigma
             else:
                 px, py, pt = rp.perturb_x_sigma, rp.perturb_y_sigma, rp.perturb_theta_sigma
+            source_mask = layer_mask[:rh] if layer_mask.shape[0] > rh else layer_mask
             ys, xs = _perturbed_positions_with_sigmas(
-                layer_mask, float(px), float(py), float(pt), self._rng
+                source_mask, float(px), float(py), float(pt), self._rng, clip=False
             )
-            keep = ys < rh
-            ys, xs = ys[keep], xs[keep]
-            if not ys.size:
+            page_h, page_w = canvas.shape[:2]
+            py_page = oy + ys
+            px_page = ox + xs
+            valid = (
+                (py_page >= 0) & (py_page < page_h)
+                & (px_page >= 0) & (px_page < page_w)
+            )
+            py_page, px_page = py_page[valid], px_page[valid]
+            if not py_page.size:
                 continue
             if is_printed or not use_ink:
-                canvas[oy + ys, ox + xs] = np.array(fill, dtype=np.uint8)
+                canvas[py_page, px_page] = np.array(fill, dtype=np.uint8)
                 continue
             assert effects is not None
-            alpha = np.zeros((rh, rw), dtype=np.uint8)
-            alpha[ys, xs] = 255
+            alpha, ax, ay = self._region_alpha_window(
+                py_page, px_page, ox, oy, rw, rh, page_h, page_w, float(rp.font_size)
+            )
             _ink_apply_and_blend(
                 alpha,
                 effects,
@@ -2398,8 +2453,8 @@ class FastEngine:
                 _ink_effect_seed(
                     self._seed, f"region_layers:{entry_index}", page_index, layer_index
                 ),
-                ox=ox,
-                oy=oy,
+                ox=ax,
+                oy=ay,
             )
 
     def _paragraph_pages(self, params: HandwritingParams) -> Iterator[Image.Image]:

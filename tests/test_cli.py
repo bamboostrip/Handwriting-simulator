@@ -206,3 +206,26 @@ def test_cli_missing_preset_and_docx_return_clean_errors(tmp_path: Path, capsys)
     assert "读取预设失败" in capsys.readouterr().err
     assert cli.main(["--docx", str(tmp_path / "missing.docx"), "--font", _font()]) == 2
     assert "docx 导入失败" in capsys.readouterr().err
+
+
+def test_cli_empty_docx_does_not_render_positional_text(tmp_path: Path, capsys) -> None:
+    from docx import Document
+
+    blank = tmp_path / "blank.docx"
+    Document().save(blank)
+    out_dir = tmp_path / "out_blank"
+    ret = cli.main([
+        "SHOULD_NOT_APPEAR", "--docx", str(blank), "--font", _font(),
+        "--preview-only", "--out", str(out_dir),
+    ])
+    assert ret == 2
+    assert not list(out_dir.glob("*.png"))
+    assert "没有可导入的正文内容" in capsys.readouterr().err
+
+
+def test_cli_invalid_auto_background_has_no_side_effect(tmp_path: Path, capsys) -> None:
+    out_dir = tmp_path / "out_invalid_bg"
+    ret = cli.main(["测试", "--font", _font(), "--width", "0", "--height", "10", "--out", str(out_dir)])
+    assert ret == 2
+    assert not (out_dir / "__background__.png").exists()
+    assert "必须为正整数" in capsys.readouterr().err

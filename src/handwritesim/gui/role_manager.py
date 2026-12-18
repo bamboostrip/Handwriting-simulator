@@ -40,6 +40,7 @@ class RoleEditDialog(QtWidgets.QDialog):
         self.setWindowTitle("编辑角色" if role else "新增角色")
         self.resize(480, 360)
         init = role or HandwritingRole(id=0, name="新角色")
+        self._init_role = init
         v = QtWidgets.QVBoxLayout(self)
         v.setSpacing(8)
 
@@ -174,19 +175,22 @@ class RoleEditDialog(QtWidgets.QDialog):
 
     @property
     def result_role(self) -> HandwritingRole:
+        # 对话框只展示部分字段（名称/字体/字号/颜色/打印体与部分 sigma）。
+        # highlight、word/line_spacing 及其 sigma 未展示，编辑时原样保留，
+        # 不能因为改个名字就悄悄丢失。
+        result = HandwritingRole(**vars(self._init_role))
         col = self.edit_color.text().strip() or None
-        return HandwritingRole(
-            id=self._role_id,
-            name=self.edit_name.text().strip() or f"角色{self._role_id}",
-            font_path=self.edit_font.text().strip(),
-            font_size=self.spin_size.value(),
-            color=col,
-            printed=self.check_printed.isChecked(),
-            font_size_sigma=self.spin_fs.value() or None,
-            perturb_x_sigma=self.spin_px.value() or None,
-            perturb_y_sigma=self.spin_py.value() or None,
-            perturb_theta_sigma=self.spin_pt.value() or None,
-        )
+        result.id = self._role_id
+        result.name = self.edit_name.text().strip() or f"角色{self._role_id}"
+        result.font_path = self.edit_font.text().strip()
+        result.font_size = self.spin_size.value()
+        result.color = col
+        result.printed = self.check_printed.isChecked()
+        result.font_size_sigma = self.spin_fs.value() or None
+        result.perturb_x_sigma = self.spin_px.value() or None
+        result.perturb_y_sigma = self.spin_py.value() or None
+        result.perturb_theta_sigma = self.spin_pt.value() or None
+        return result
 
 
 class RoleManagerDialog(QtWidgets.QDialog):

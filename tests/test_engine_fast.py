@@ -575,3 +575,140 @@ def test_role0_single_run_keeps_custom_color_printed_semantics_and_region_layers
     rgb = np.asarray(HandwritingEngine(seed=1).render_preview(params).convert("RGB"))
     assert int(((rgb == [204, 0, 0]).all(axis=2)).sum()) > 50
     assert int(((rgb == [0, 68, 204]).all(axis=2)).sum()) > 50
+
+
+def test_tight_miswrite_above_keeps_all_lines_in_paragraph_paths(tmp_path: Path) -> None:
+    font = r"C:\Windows\Fonts\msyh.ttc"
+    if not os.path.exists(font):
+        pytest.skip("未找到 msyh.ttc")
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (320, 300), "white").save(bg)
+    base = dict(
+        font_path=font, background_path=str(bg), font_size=40, line_spacing=0, word_spacing=0,
+        top_margin=20, bottom_margin=20, left_margin=20, right_margin=20,
+        word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+        perturb_x_sigma=0, perturb_y_sigma=0, perturb_theta_sigma=0,
+        miswrite_rate=1.0, miswrite_rewrite_mode="above", miswrite_strikeout_style="line",
+    )
+    text = "gggg\ngggg\ngggg\ngggg"
+    plain = np.asarray(HandwritingEngine(seed=1).render_preview(HandwritingParams(**base, text=text)).convert("L"))
+    para = np.asarray(HandwritingEngine(seed=1).render_preview(
+        HandwritingParams(**base, paragraphs=[Paragraph(text=text)])
+    ).convert("L"))
+    mix = np.asarray(HandwritingEngine(seed=1).render_preview(
+        HandwritingParams(**base, paragraphs=[Paragraph(runs=[TextRun(text=text, role_id=0, color="#123456")])])
+    ).convert("L"))
+    assert np.array_equal(plain, para), "逐行画布必须保留与纯文本相同的 Above 小字与全部行"
+    ys = np.flatnonzero((plain < 128).any(axis=1))
+    ysm = np.flatnonzero((mix < 128).any(axis=1))
+    assert ysm.size and abs(int(ys[0]) - int(ysm[0])) <= 2 and abs(int(ys[-1]) - int(ysm[-1])) <= 2
+    assert int((mix < 128).sum()) >= int((plain < 128).sum())
+
+
+def test_role_word_spacing_applies_to_single_mixed_and_region_local_roles(tmp_path: Path) -> None:
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (420, 240), "white").save(bg)
+    roles = [
+        HandwritingRole(id=0, color="#000000", word_spacing=0),
+        HandwritingRole(id=2, color="#cc0000", word_spacing=0),
+        HandwritingRole(id=3, color="#0044cc", word_spacing=0),
+    ]
+    base = dict(
+        font_path=_font(), background_path=str(bg), font_size=40, roles=roles,
+        word_spacing=0, word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+        perturb_x_sigma=0, perturb_y_sigma=0, perturb_theta_sigma=0,
+    )
+
+    def bbox_x(paragraph):
+        p = HandwritingParams(**base, paragraphs=[paragraph])
+        arr = np.asarray(HandwritingEngine(seed=1).render_preview(p).convert("RGB"))
+        xs = np.flatnonzero((arr < 250).any(axis=(0, 2)))
+        return int(xs[0]), int(xs[-1])
+
+    narrow = bbox_x(Paragraph(runs=[TextRun("国国国国", role_id=2)]))
+    roles[1].word_spacing = 80
+    wide = bbox_x(Paragraph(runs=[TextRun("国国国国", role_id=2)]))
+    assert wide[1] - wide[0] > narrow[1] - narrow[0] + 100
+
+    roles[1].word_spacing = 0
+    roles[2].word_spacing = 0
+    mixed_narrow = bbox_x(Paragraph(runs=[TextRun("国", role_id=2), TextRun("国国", role_id=3)]))
+    roles[2].word_spacing = 80
+    mixed_wide = bbox_x(Paragraph(runs=[TextRun("国", role_id=2), TextRun("国国", role_id=3)]))
+    assert mixed_wide[1] - mixed_wide[0] > mixed_narrow[1] - mixed_narrow[0] + 50
+
+    # 区域分层路径读取的角色 sigma 必须是已按区域字号缩放并合并覆盖后的 rp 值。
+    roles2 = [HandwritingRole(id=0), HandwritingRole(id=2, color="#cc0000", perturb_x_sigma=8, perturb_y_sigma=8)]
+    region = TextRegion(
+        x=5, y=5, w=300, h=120, role_id=2, font_size=20, text="",
+        perturb_x_sigma=4, perturb_y_sigma=4, perturb_theta_sigma=0,
+        font_size_sigma=0, word_spacing_sigma=0, line_spacing_sigma=0,
+        paragraphs=[Paragraph(runs=[TextRun("永国中一", role_id=2)])],
+    )
+    params = HandwritingParams(
+        font_path=_font(), background_path=str(bg), font_size=40, roles=roles2, regions=[region],
+    )
+    from handwritesim.core.engine_fast import FastEngine
+
+    rp = FastEngine(seed=1)._region_params(params, region)
+    rp_role = next(r for r in rp.roles if r.id == 2)
+    assert rp_role.perturb_x_sigma == pytest.approx(2.0)
+    assert rp_role.perturb_y_sigma == pytest.approx(2.0)
+
+
+def test_region_ink_seed_unchanged_by_empty_or_other_page_regions(tmp_path: Path) -> None:
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (400, 300), "white").save(bg)
+    base = dict(
+        font_path=_font(), background_path=str(bg), font_size=40,
+        word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+        perturb_x_sigma=0, perturb_y_sigma=0, perturb_theta_sigma=0,
+        ink=InkParams(enabled=True, elasticity=0.0, density_jitter=0.6, dry_brush_probability=0.0),
+    )
+    a = np.asarray(HandwritingEngine(seed=1).render_preview(HandwritingParams(**base, text="永国中一" * 4)).convert("RGB"))
+    for regions in (
+        [TextRegion(x=10, y=10, w=100, h=50, text="   ")],
+        [TextRegion(x=10, y=10, w=100, h=50, text="永", page=2)],
+    ):
+        b = np.asarray(HandwritingEngine(seed=1).render_preview(
+            HandwritingParams(**base, text="永国中一" * 4, regions=regions)
+        ).convert("RGB"))
+        assert np.array_equal(a, b)
+
+
+def test_region_perturb_spills_on_page_and_model_bounds(tmp_path: Path) -> None:
+    font = r"C:\Windows\Fonts\simhei.ttf"
+    if not os.path.exists(font):
+        pytest.skip("未找到 simhei.ttf")
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (500, 400), "white").save(bg)
+    base = dict(
+        font_path=font, background_path=str(bg), font_size=40,
+        word_spacing_sigma=0, line_spacing_sigma=0, font_size_sigma=0,
+    )
+    region = TextRegion(
+        x=150, y=120, w=120, h=60, text="一", font_size=40, word_spacing=0, line_spacing=10,
+        perturb_x_sigma=35, perturb_y_sigma=35, perturb_theta_sigma=0.5,
+    )
+    arr = np.asarray(HandwritingEngine(seed=5).render_preview(
+        HandwritingParams(**base, text="", regions=[region])
+    ).convert("L"))
+    assert int((arr < 250).sum()) > 100
+    arr_ink = np.asarray(HandwritingEngine(seed=5).render_preview(
+        HandwritingParams(**base, text="", regions=[region], ink=InkParams(enabled=True, elasticity=0.0, density_jitter=0.01, dry_brush_probability=0.0))
+    ).convert("L"))
+    assert int((arr_ink < 250).sum()) > 100
+
+    good_kw = dict(base)
+    good_kw["background_path"] = ""
+    good = HandwritingParams(**good_kw, text="永", background_pages=[str(bg)])
+    good.validate()
+    bad_region = HandwritingParams(**base, text="", regions=[TextRegion(x=1, y=1, w=50, h=50, text="永", page=2001)])
+    with pytest.raises(HandwritingParams.ValidationError, match="2000"):
+        bad_region.validate()
+    bad_run = HandwritingParams(**base, paragraphs=[Paragraph(runs=[TextRun(text="国", role_id=1, font_size="abc")])])
+    with pytest.raises(HandwritingParams.ValidationError, match="font_size"):
+        bad_run.validate()
+    bad_text = HandwritingParams(**base, text=123)
+    with pytest.raises(HandwritingParams.ValidationError, match="text"):
+        bad_text.validate()

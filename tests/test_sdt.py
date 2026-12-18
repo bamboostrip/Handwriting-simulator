@@ -13,8 +13,10 @@ from handwritesim.core.sdt import (
     MAX_GLYPH_FILE_BYTES,
     SdtError,
     SdtStore,
+    fit_strokes,
     open_for_params,
     parse_npy_bytes,
+    resample_stroke,
 )
 from handwritesim.core.models import HandwritingParams
 
@@ -214,3 +216,14 @@ def test_open_for_params_disabled_none_and_empty_path_explicit_error(tmp_path: P
     assert store is not None and store.contains("一")
     with pytest.raises(SdtError, match="不存在"):
         open_for_params(HandwritingParams(sdt_enabled=True, sdt_pack_path=str(tmp_path / "no.zip")))
+
+
+def test_extreme_finite_trajectory_does_not_overflow_or_hang_resample() -> None:
+    strokes = [np.asarray([[3.2e38, 0.0], [-3.2e38, 0.0]], dtype=np.float32)]
+    fitted = fit_strokes(strokes, 30.0, 30.0, 0.1)
+    for stroke in fitted:
+        assert np.isfinite(stroke).all()
+    # 非有限输入直接返回，不进入以 inf 为弧长终点的死循环。
+    pts = np.asarray([[0.0, 0.0], [np.inf, 1.0]], dtype=np.float32)
+    out = resample_stroke(pts, 1.0)
+    assert out.shape[1] == 2

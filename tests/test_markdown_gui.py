@@ -224,3 +224,11 @@ def test_run_colors_survive_editor_roundtrip_without_merging(window) -> None:
     assert got and got[0].runs and len(got[0].runs) == 2
     assert got[0].runs[0].color == "#cc0000"
     assert got[0].runs[1].color is None
+
+
+def test_empty_run_list_falls_back_to_paragraph_text_in_editor(window) -> None:
+    from handwritesim.core.models import Paragraph, TextRun
+
+    window._set_paragraphs([Paragraph(text="保留文字", runs=[TextRun(text="")])])
+    got = window._collect_paragraphs()
+    assert got and got[0].plain_text() == "保留文字"
