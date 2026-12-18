@@ -3,7 +3,7 @@
 提供可复用的核心引擎（core）、图形界面（gui）与命令行（cli）。
 """
 
-__version__ = "0.5.1"
+__version__ = "0.6.3"
 
 from .core.engine import HandwritingEngine
 from .core.models import HandwritingParams
