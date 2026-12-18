@@ -111,6 +111,56 @@ def test_first_line_chars_takes_priority(tmp_path):
     assert paras[0].first_line_indent == 280
 
 
+def test_hanging_indent_is_not_imported_as_negative_first_line(tmp_path):
+    """w:hanging / w:hangingChars 是悬挂缩进，不是负的首行缩进。
+
+    python-docx 会把悬挂缩进暴露为负的 first_line_indent；导入时应归零，
+    而不是让 HandwritingParams.validate 报“首行缩进不能为负”。
+    """
+    from handwritesim.core.models import HandwritingParams
+
+    doc = Document()
+    p = doc.add_paragraph("出租方（甲方）姓名：       身份证号：")
+    pPr = p._p.get_or_add_pPr()
+    pPr.append(pPr.makeelement(qn("w:ind"), {
+        qn("w:left"): "3",
+        qn("w:leftChars"): "-313",
+        qn("w:right"): "-693",
+        qn("w:rightChars"): "-330",
+        qn("w:hanging"): "660",
+        qn("w:hangingChars"): "275",
+    }))
+    path = tmp_path / "hanging.docx"
+    doc.save(path)
+
+    paras = load_paragraphs(path, font_size=36)
+    assert paras[0].first_line_indent == 0
+
+    font = tmp_path / "font.ttf"
+    background = tmp_path / "background.png"
+    font.write_bytes(b"x")
+    background.write_bytes(b"x")
+    params = HandwritingParams(
+        font_path=str(font),
+        background_path=str(background),
+        paragraphs=paras,
+        font_size=36,
+    )
+    params.validate(require_text=True)
+
+
+def test_hanging_indent_in_style_is_ignored(tmp_path):
+    """样式链上的悬挂缩进同样不应被还原成负的首行缩进。"""
+    doc = Document()
+    doc.styles["Normal"].paragraph_format.first_line_indent = Pt(-24)
+    doc.add_paragraph("沿用悬挂缩进样式的正文。")
+    path = tmp_path / "hanging_style.docx"
+    doc.save(path)
+
+    paras = load_paragraphs(path, font_size=36)
+    assert paras[0].first_line_indent == 0
+
+
 def test_has_docx_highlights_and_ignore(tmp_path):
     from handwritesim.core.docx_io import has_docx_highlights, load_paragraphs_with_runs
     from docx import Document

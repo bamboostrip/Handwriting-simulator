@@ -101,12 +101,20 @@ def _first_line_emu_chars(para, doc) -> float | None:
     （如 480twips = 12pt 字号的 2 字符）而不写 firstLineChars；
     先按文档字号换算回字符数，再随渲染字号等比缩放，
     否则缩进固定为 96dpi 像素，渲染字号大时明显偏小。
+
+    注意：w:hanging / w:hangingChars 是悬挂缩进，python-docx 会把它
+    暴露为负的 first_line_indent。悬挂缩进不是负的首行缩进，当前排版
+    只支持非负首行缩进，因此直接按无首行缩进处理，也不回退继承样式。
     """
     value = para.paragraph_format.first_line_indent
+    if value is not None and value < 0:
+        return None
     if not value:
         style = para.style
         while style is not None:
             value = style.paragraph_format.first_line_indent
+            if value is not None and value < 0:
+                return None
             if value:
                 break
             style = style.base_style
@@ -628,8 +636,10 @@ def load_paragraphs_with_runs(
     for idx, para in enumerate(doc.paragraphs):
         if not para.text.strip() and not any(r.text for r in para.runs):
             continue
-        chars = _first_line_chars(para) or _first_line_emu_chars(para, doc)
-        indent = int(round(chars * (font_size or 36))) if chars else 0
+        chars = _first_line_chars(para)
+        if chars is None:
+            chars = _first_line_emu_chars(para, doc)
+        indent = max(0, int(round(chars * (font_size or 36)))) if chars else 0
         align = _resolve_align(para)
         is_heading_para = _is_chinese_heading(para.text, align=align, is_first_para=(idx == 0))
 
