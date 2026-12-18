@@ -734,14 +734,14 @@ def test_panel_six_sections_default_state(panel_window: MainWindow) -> None:
     """六组顺序、默认折叠态与「折叠 = 隐藏但不销毁」的保活行为。"""
     ui = panel_window._ui
     expected_collapsed = {
+        "preset": False,   # 预设高频，置顶且默认展开
         "text": False,     # 文本内容默认展开
         "regions": True,   # 无区域时折叠（regions 非空后自动展开）
         "roles": True,     # 笔迹角色默认折叠
         "import": False,   # 导入素材默认展开
         "sim": True,       # 笔迹仿真与版式默认折叠
-        "preset": True,    # 预设默认折叠
     }
-    assert list(ui.sections) == ["text", "regions", "roles", "import", "sim", "preset"]
+    assert list(ui.sections) == ["preset", "text", "regions", "roles", "import", "sim"]
     # 面板布局顺序 == 六组顺序（预览/导出主按钮行在滚动区外，不进面板布局）
     layout = ui.panel.layout()
     assert [layout.itemAt(i).widget() for i in range(6)] == [
@@ -774,7 +774,10 @@ def test_collapse_state_persisted_and_restored(
     """折叠态写入 QSettings(panel/collapse)，重建窗口后读回上次状态。"""
     ui = panel_window._ui
     ui.sections["sim"].set_collapsed(False)     # 用户展开「笔迹仿真与版式」
-    ui.sections["preset"].btn_header.click()    # 用户点组头展开「预设」
+    assert ui.sections["preset"].is_collapsed() is False
+    ui.sections["preset"].btn_header.click()    # 用户点组头折叠「预设」
+    assert ui.sections["preset"].is_collapsed() is True
+    ui.sections["preset"].btn_header.click()    # 再展开，持久化最终选择
     assert ui.sections["preset"].is_collapsed() is False
 
     raw = QSettings(
@@ -794,6 +797,31 @@ def test_collapse_state_persisted_and_restored(
     assert restored._ui.sections["preset"].is_collapsed() is False
     assert restored._ui.sections["text"].is_collapsed() is False
     assert restored._ui.sections["roles"].is_collapsed() is True
+    restored.close()
+
+
+def test_old_collapse_state_migrates_preset_to_expanded_top_once(
+    panel_settings: Path, qapp, tmp_path: Path
+) -> None:
+    """旧版把预设默认折叠在底部；升级后首次忽略旧 preset 状态，之后继续记忆用户选择。"""
+    old_state = {
+        "text": False, "regions": True, "roles": True,
+        "import": False, "sim": True, "preset": True,
+    }
+    settings = QSettings(str(panel_settings), QSettings.Format.IniFormat)
+    settings.setValue("panel/collapse", json.dumps(old_state))
+    settings.sync()
+    window = MainWindow(out_dir=tmp_path / "migrated")
+    ui = window._ui
+    assert list(ui.sections)[0] == "preset"
+    assert ui.sections["preset"].is_collapsed() is False
+    assert ui.sections["sim"].is_collapsed() is True  # 其它分组旧偏好保留
+    assert int(QSettings(str(panel_settings), QSettings.Format.IniFormat).value("panel/layout_version")) == 2
+    # 迁移只发生一次：用户此后主动折叠预设，重启仍保持折叠。
+    ui.sections["preset"].set_collapsed(True)
+    window.close()
+    restored = MainWindow(out_dir=tmp_path / "restored")
+    assert restored._ui.sections["preset"].is_collapsed() is True
     restored.close()
 
 
@@ -970,5 +998,4 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     assert callbacks == [True, False]
     assert section.body.isHidden() is False
     assert section.header_text() == "▼ 测试组（3）"
-
 

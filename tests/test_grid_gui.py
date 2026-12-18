@@ -147,6 +147,41 @@ def test_detect_grid_button_populates_controls(window, monkeypatch) -> None:
     assert g.center is True
 
 
+def test_enabling_grid_automatically_detects_background(window, monkeypatch) -> None:
+    """首次勾选启用时直接识别当前稿纸，不需要再点“按背景识别格子”。"""
+    if not _BG.is_file():
+        pytest.skip("缺少真实稿纸背景")
+    ui = window._ui
+    ui.lineEdit_2.setText(str(_BG))
+    dialogs: list[tuple] = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: dialogs.append(a)))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: dialogs.append(a)))
+    assert ui.checkBox_grid.isChecked() is False
+    ui.checkBox_grid.click()
+    assert ui.checkBox_grid.isChecked() is True
+    g = window.collect_params().grid
+    assert g is not None and g.is_valid()
+    assert (g.cols, g.rows) == (20, 20)
+    assert abs(g.cell_w - 178.3) < 2.0
+    assert "已识别" in ui.label_grid_info.text() and "置信度" in ui.label_grid_info.text()
+    assert dialogs == []  # 自动识别成功不弹模态框
+
+
+def test_enabling_grid_auto_detection_failure_is_silent_and_allows_manual_entry(window, monkeypatch) -> None:
+    """白纸/横线纸自动识别失败只在状态行提示，不弹模态框；控件保持可手填。"""
+    ui = window._ui
+    dialogs: list[tuple] = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: dialogs.append(a)))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: dialogs.append(a)))
+    ui.checkBox_grid.click()
+    assert ui.checkBox_grid.isChecked() is True
+    g = window.collect_params().grid
+    assert g is not None and not g.is_valid()
+    assert "手动填写" in ui.label_grid_info.text() or "未识别" in ui.label_grid_info.text()
+    assert dialogs == []
+    assert ui.doubleSpinBox_grid_x0.isEnabled()
+
+
 def test_detect_grid_failure_prompts_manual_without_crashing(window, monkeypatch) -> None:
     ui = window._ui
     shown: list[tuple] = []

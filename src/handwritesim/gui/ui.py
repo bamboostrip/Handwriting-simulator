@@ -3,8 +3,8 @@
 所有界面文字均为真实 QLabel，窗口可自由缩放，控件随布局自适应，
 任何尺寸下都保持可读。控件属性名与旧版保持一致，main_window 可无缝复用。
 
-右栏按使用阶段分为 6 个可折叠分组（对齐 Rust 0.5.0 右栏重排）：
-① 文本内容 ② 文字区域 ③ 笔迹角色 ④ 导入素材 ⑤ 笔迹仿真与版式 ⑥ 预设；
+右栏分为 6 个可折叠分组：
+① 预设（高频操作置顶） ② 文本内容 ③ 文字区域 ④ 笔迹角色 ⑤ 导入素材 ⑥ 笔迹仿真与版式；
 折叠状态与主题偏好写入 QSettings（组织/应用名沿用 updater.py 的约定）。
 """
 
@@ -27,9 +27,11 @@ _ARROW_DARK = resource_path("ui", "arrow_down_dark.svg").replace("\\", "/")
 # ----------------------------------------------------------------------
 _KEY_THEME_PREFERENCE = "theme/preference"
 _KEY_PANEL_COLLAPSE = "panel/collapse"
+_KEY_PANEL_LAYOUT_VERSION = "panel/layout_version"
+_PANEL_LAYOUT_VERSION = 2  # v2: 预设置顶并默认展开；旧版折叠记录迁移一次
 
 # 六组的固定顺序与 QSettings 中的键（JSON，true = 折叠）
-PANEL_GROUPS: tuple[str, ...] = ("text", "regions", "roles", "import", "sim", "preset")
+PANEL_GROUPS: tuple[str, ...] = ("preset", "text", "regions", "roles", "import", "sim")
 
 # 主题三态：auto（跟随系统）/ light / dark
 THEME_PREFERENCES: tuple[str, ...] = ("auto", "light", "dark")
@@ -1166,8 +1168,22 @@ class Ui_Form(object):
 
         # ---- 右栏分组：按使用阶段分 6 组折叠（对齐 Rust 0.5.0 右栏重排） ----
         # 折叠状态读自 QSettings（键 panel/collapse，JSON，true=折叠），首次按默认策略；
-        # ①②③ 折叠时只隐藏内容、不销毁控件，保住编辑器焦点/选区与列表悬浮态。
+        # 各分组折叠时只隐藏内容、不销毁控件，保住编辑器焦点/选区与列表悬浮态。
         collapse_state = load_panel_collapse_state()
+        # 预设从底部移到最上方属于布局迁移：旧版本保存的 preset 折叠态（当时默认折叠）
+        # 只丢弃一次，让老用户首次升级也能直接看到高频预设控件；之后仍按用户选择记忆。
+        try:
+            settings = _panel_settings()
+            try:
+                layout_version = int(settings.value(_KEY_PANEL_LAYOUT_VERSION, 1) or 1)
+            except (TypeError, ValueError):
+                layout_version = 1
+            if layout_version < _PANEL_LAYOUT_VERSION:
+                collapse_state.pop("preset", None)
+                settings.setValue(_KEY_PANEL_LAYOUT_VERSION, _PANEL_LAYOUT_VERSION)
+                settings.sync()
+        except Exception:  # noqa: BLE001 - 偏好读写异常不应阻塞界面
+            pass
         self.sections: dict[str, CollapsibleSection] = {}
 
         def add_section(key: str, title: str, default_collapsed: bool) -> CollapsibleSection:
@@ -1183,10 +1199,13 @@ class Ui_Form(object):
             self.sections[key] = section
             return section
 
-        # ① 文本内容（默认展开）：对齐/缩进工具行 + 选区角色标记条 + 段落状态 + 编辑器
+        # ① 预设（高频操作，置顶且默认展开）：下拉快捷切换 + 载入/保存按钮
+        body_preset = add_section("preset", "预设", False).content_layout
+
+        # ② 文本内容（默认展开）：对齐/缩进工具行 + 选区角色标记条 + 段落状态 + 编辑器
         body_text = add_section("text", "文本内容", False).content_layout
 
-        # 排版工具按钮（「导入 docx」已移入 ④ 导入素材，统一导入入口）
+        # 排版工具按钮（「导入 docx」已移入 ⑤ 导入素材，统一导入入口）
         row_tools = QtWidgets.QHBoxLayout()
         self.btn_align_left = QtWidgets.QPushButton(panel)
         self.btn_align_left.setObjectName("btn_align_left")
@@ -1240,7 +1259,7 @@ class Ui_Form(object):
         self.textEdit.setMaximumHeight(200)
         body_text.addWidget(self.textEdit)
 
-        # ② 文字区域（N）：区域非空时展开（首次无区域则折叠，生成首个区域后自动展开，
+        # ③ 文字区域（N）：区域非空时展开（首次无区域则折叠，生成首个区域后自动展开，
         # 见 main_window._refresh_region_list）；group_regions 整体搬入，避免双标题
         body_regions = add_section("regions", "文字区域", True).content_layout
 
@@ -1268,7 +1287,7 @@ class Ui_Form(object):
         gr.addLayout(row_region_btns)
         body_regions.addWidget(self.group_regions)
 
-        # ③ 笔迹角色（N，默认折叠）：group_roles 整体搬入
+        # ④ 笔迹角色（N，默认折叠）：group_roles 整体搬入
         body_roles = add_section("roles", "笔迹角色", True).content_layout
 
         # 笔迹角色管理（多角色手写槽位，动态高亮映射）
@@ -1301,10 +1320,10 @@ class Ui_Form(object):
         gro.addLayout(row_role_btns)
         body_roles.addWidget(self.group_roles)
 
-        # ④ 导入素材（默认展开）：四个「导入文件」入口统一收拢，各配一句说明
+        # ⑤ 导入素材（默认展开）：四个「导入文件」入口统一收拢，各配一句说明
         body_import = add_section("import", "导入素材", False).content_layout
 
-        # (1) 待处理文本：Word 正文文本导入（原在 ① 对齐按钮行，属性名保持不变）
+        # (1) 待处理文本：Word 正文文本导入（原在文本内容组的对齐按钮行，属性名保持不变）
         self.btn_import_docx = QtWidgets.QPushButton(panel)
         self.btn_import_docx.setObjectName("btn_import_docx")
         body_import.addWidget(self.btn_import_docx)
@@ -1367,7 +1386,7 @@ class Ui_Form(object):
         )
         body_import.addLayout(grid_file)
 
-        # ⑤ 笔迹仿真与版式（默认折叠）：文字颜色 + 排版参数 + 笔画扰动 + 写错字 + 边距
+        # ⑥ 笔迹仿真与版式（默认折叠）：文字颜色 + 排版参数 + 笔画扰动 + 写错字 + 边距
         body_sim = add_section("sim", "笔迹仿真与版式", True).content_layout
 
         # 文字颜色（#RRGGBB 十六进制）
@@ -1690,9 +1709,7 @@ class Ui_Form(object):
         gm.addLayout(row_bounds, 3, 0, 1, 3)
         body_sim.addWidget(self.group_margin)
 
-        # 预设：下拉框快捷切换（预设文件夹内）+ 载入/保存按钮（任意位置）
-        # ⑥ 预设（默认折叠）：放在 ⑤ 之后，保持「先内容、后导入、再参数、末预设」的使用顺序
-        body_preset = add_section("preset", "预设", True).content_layout
+        # ① 预设控件（填充到顶部已创建的分组）：下拉快捷切换 + 载入/保存按钮
         row_preset = QtWidgets.QHBoxLayout()
         self.label_preset = QtWidgets.QLabel(panel)
         row_preset.addWidget(self.label_preset)

@@ -1317,8 +1317,13 @@ class MainWindow(QMainWindow):
         self._refresh_grid_controls()
         if checked:
             self._grid_background_path = self._ui.lineEdit_2.text().strip()
+            # 预设回填期间保持预设里的 grid，不用自动识别覆盖它。
+            if self._applying_grid:
+                return
             if not self._grid_from_ui().is_valid():
-                self._ui.label_grid_info.setText("已启用格子对齐：请填写有效参数，或点击“按背景识别格子”")
+                # 首次启用或换背景后重新启用：默认直接识别当前背景，省去再点一次按钮。
+                # 自动路径不弹模态框，失败时只在组内状态行提示手填，不打断操作。
+                self._detect_grid_for_controls(interactive=False)
             else:
                 # 重新勾选已有合法参数时刷新状态行，避免仍显示“未启用/失效”。
                 self._on_grid_param_edited()
@@ -1354,34 +1359,46 @@ class MainWindow(QMainWindow):
             self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
 
     def _detect_grid_from_background(self) -> None:
-        """按当前背景识别格子；成功写入控件，失败/低置信度提示手填。"""
+        """点击“按背景识别格子”：识别并给出完整的交互提示。"""
+        self._detect_grid_for_controls(interactive=True)
+
+    def _detect_grid_for_controls(self, *, interactive: bool) -> bool:
+        """按当前背景识别并回填格子控件，返回是否识别成功。
+
+        ``interactive=False`` 用于勾选启用时的自动识别：只更新控件和状态行，
+        不弹模态框；手动按钮仍保留失败/低置信度提示。
+        """
         path_text = self._ui.lineEdit_2.text().strip()
         if not path_text or not Path(path_text).is_file():
-            QMessageBox.information(self, "识别格子", "请先选择有效的背景图片，再按背景识别格子。")
             self._ui.label_grid_info.setText("未找到背景图片：请先选择背景")
-            return
+            if interactive:
+                QMessageBox.information(self, "识别格子", "请先选择有效的背景图片，再按背景识别格子。")
+            return False
         try:
             detection = detect_grid(path_text)
         except Exception as exc:  # noqa: BLE001
             self._ui.label_grid_info.setText(f"识别失败：{exc}")
-            QMessageBox.warning(
-                self,
-                "识别格子",
-                f"读取或识别背景图片失败：{exc}\n请更换可读的图片，或手动填写格子参数。",
-            )
-            return
+            if interactive:
+                QMessageBox.warning(
+                    self,
+                    "识别格子",
+                    f"读取或识别背景图片失败：{exc}\n请更换可读的图片，或手动填写格子参数。",
+                )
+            return False
         if detection is None:
             self._ui.label_grid_info.setText("未识别到等距格子：请手动填写格子参数或更换稿纸")
-            QMessageBox.information(
-                self,
-                "识别格子",
-                "未能在当前背景中识别出等距稿纸格子（纯白纸、横线信纸或横线不等距均会失败）。\n"
-                "请手动填写起点、格宽、格高、行步进与行列数。",
-            )
-            return
+            if interactive:
+                QMessageBox.information(
+                    self,
+                    "识别格子",
+                    "未能在当前背景中识别出等距稿纸格子（纯白纸、横线信纸或横线不等距均会失败）。\n"
+                    "请手动填写起点、格宽、格高、行步进与行列数。",
+                )
+            return False
         grid = detection.grid
         self._set_grid_controls(grid)
-        self._ui.checkBox_grid.setChecked(True)
+        if not self._ui.checkBox_grid.isChecked():
+            self._ui.checkBox_grid.setChecked(True)
         self._refresh_grid_controls()
         self._grid_background_path = path_text
         info = (
@@ -1392,12 +1409,13 @@ class MainWindow(QMainWindow):
         if detection.confidence < 0.5:
             info += "（置信度偏低，请核对后使用）"
         self._ui.label_grid_info.setText(info)
-        if detection.confidence < 0.5:
+        if detection.confidence < 0.5 and interactive:
             QMessageBox.information(
                 self,
                 "识别格子",
                 f"{info}\n建议人工核对起点与格距；如不正确请手动修改格子参数。",
             )
+        return True
 
     def _choose_sdt_pack(self) -> None:
         """为 SDT 轨迹渲染选择自定义 zip 轨迹包（目录可直接在路径框输入）。"""
