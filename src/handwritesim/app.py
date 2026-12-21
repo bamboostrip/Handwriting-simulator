@@ -74,7 +74,10 @@ def main() -> int:
     # 常规关窗已在 closeEvent 中等到后台 worker 结束；这里兜住其余两种结束
     # 事件循环的方式：程序化 quit（不经 closeEvent），以及关窗被暂缓后再次
     # 请求关闭（放弃等待）。仍有线程未结束就只能带可区分的退出码硬退出。
-    if not window.shutdown_workers():
+    # 暂缓关闭的那次 closeEvent 已经等过一轮宽限期，入口层不再重复整段等待：
+    # 再次关闭/程序化退出时仍在运行的线程直接按失败走硬退出。
+    timeout_ms = 0 if window.close_deferred else None
+    if not window.shutdown_workers(timeout_ms):
         _flush_and_hard_exit(EXIT_FORCED_SHUTDOWN, "后台线程未在限定时间内结束")
     return rc
 

@@ -12,6 +12,7 @@ import math
 import random
 import time
 from pathlib import Path
+from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QTimer
@@ -93,12 +94,15 @@ def _worker_is_running(worker: object) -> bool:
         return False
 
 
-def _connect_once(worker: QtCore.QThread, on_finished) -> None:
-    """挂接线程结束的一次性回调：触发后自行断开连接。
+def _connect_once(worker: QtCore.QThread, on_finished) -> Callable[[], None]:
+    """挂接线程结束的一次性回调，返回可主动断开该连接的函数。
 
     不能直接写 ``worker.finished.connect(lambda w=worker: ...)``：连接由线程的
     C++ 对象持有，闭包又持有线程的 Python 包装对象，GC 看不穿 C++ 这一侧，
-    线程结束后包装对象永远无法回收。断开后引用才解除。
+    线程结束后包装对象永远无法回收。触发后或主动断开后引用才解除。
+
+    返回值供“挂接时线程恰好已经结束”的竞态分支主动断开：这时 finished 已经
+    发过，一次性槽等不到触发，不断开就会把回调和它引用的对象钉在线程对象上。
     """
 
     def slot(w=worker):
@@ -110,14 +114,31 @@ def _connect_once(worker: QtCore.QThread, on_finished) -> None:
 
     worker.finished.connect(slot)
 
+    def disconnect() -> None:
+        try:
+            worker.finished.disconnect(slot)
+        except (RuntimeError, TypeError):
+            pass  # 连接已随 C++ 对象销毁而失效
+
+    return disconnect
+
 
 def _abandon_worker(worker: QtCore.QThread) -> None:
-    """放弃等待仍在运行的 Qt 线程：保活到其结束，之后从集合移除。"""
+    """放弃等待仍在运行的 Qt 线程：保活到其结束，之后从集合移除。
+
+    已被放弃过的线程不重复挂接；挂接前一刻刚好结束的线程（finished 已发出）
+    立即解除登记，避免已结束的包装对象永久留在集合里。
+    """
+    if worker in _ABANDONED_WORKERS:
+        return
     _ABANDONED_WORKERS.add(worker)
     try:
-        _connect_once(worker, _ABANDONED_WORKERS.discard)
+        disconnect = _connect_once(worker, _ABANDONED_WORKERS.discard)
     except (AttributeError, RuntimeError, TypeError):
-        pass  # 没有 finished 信号可挂接：留在集合里，直到解释器退出
+        return  # 没有 finished 信号可挂接：留在集合里，直到解释器退出
+    if not _worker_is_running(worker):
+        disconnect()
+        _ABANDONED_WORKERS.discard(worker)
 
 
 def _wait_for_abandoned_workers_at_exit() -> None:
@@ -2241,6 +2262,11 @@ class MainWindow(QMainWindow):
                 _abandon_worker(worker)
         return all_stopped
 
+    @property
+    def close_deferred(self) -> bool:
+        """关闭事件是否已进入暂缓等待后台线程的状态。"""
+        return self._close_pending
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """关闭主窗口时取消并收尾后台任务。
 
@@ -2267,7 +2293,7 @@ class MainWindow(QMainWindow):
             return
         self._close_pending = True
         self._close_deferred_at = time.monotonic()
-        self._status_label.setText("正在结束后台任务，完成后自动关闭（再次关闭将立即退出）")
+        self._status_label.setText("正在结束后台任务，完成后自动关闭（稍后再次关闭将直接退出）")
         event.ignore()
 
     def _watch_running_workers(self) -> bool:
@@ -2277,12 +2303,14 @@ class MainWindow(QMainWindow):
             if not isinstance(worker, QtCore.QThread) or not _worker_is_running(worker):
                 continue
             try:
-                _connect_once(worker, self._on_pending_worker_finished)
-            except RuntimeError:  # 底层 C++ 对象已销毁
+                disconnect = _connect_once(worker, self._on_pending_worker_finished)
+            except (AttributeError, RuntimeError, TypeError):  # 底层 C++ 对象已销毁/无信号
                 continue
             if not _worker_is_running(worker):
                 # 挂接前一刻刚好结束：finished 已发出（Qt 先清运行标志再发信号），
-                # 这条连接等不到它，不能挂进待等列表，否则窗口永远不会自动关闭
+                # 这条连接等不到它，主动断开并把线程留给释放，不挂进待等列表，
+                # 否则窗口既不会自动关闭，连接还会钉住窗口对象
+                disconnect()
                 continue
             pending.append(worker)
         self._pending_workers = pending
@@ -2404,6 +2432,8 @@ class MainWindow(QMainWindow):
         self._update_check_worker.start()
 
     def _on_startup_update_checked(self, info: UpdateInfo | None) -> None:
+        if self._close_pending:
+            return  # 暂缓关闭期间不再弹更新提示，也不拉起 UpdateDialog
         if info is None:
             return
         from ..core.updater import compare_versions

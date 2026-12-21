@@ -242,9 +242,12 @@ def run_app(worker_factory, closes, confirm_after=None, mode=None):
             if confirm_after is not None:
                 # 等忽略窗口过去之后的"确认关闭"：相对上一次关闭返回的时刻计时，
                 # 不受机器快慢影响
-                QTimer.singleShot(
-                    int(confirm_after * 1000), lambda: state["close_results"].append(self.close())
-                )
+                def confirm_close():
+                    state["close_results"].append(self.close())
+                    state["confirmed_at"] = time.time()
+                    print(f"confirmed_at={state['confirmed_at']}", flush=True)
+
+                QTimer.singleShot(int(confirm_after * 1000), confirm_close)
 
         for delay in closes:
             QTimer.singleShot(delay, request_close)
@@ -258,6 +261,8 @@ def run_app(worker_factory, closes, confirm_after=None, mode=None):
 
 
 _FORCED_EXIT_SCRIPT = _APP_ENTRY_PREAMBLE + r'''
+
+mw._WORKER_SHUTDOWN_TIMEOUT_MS = 1500  # 拉大与 1s 重复关闭忽略窗口的间隔
 
 class StuckWorker(QThread):
     def cancel(self):
@@ -274,10 +279,13 @@ sys.exit(run_app(StuckWorker, closes=[50], confirm_after=1.5))  # 停顿后的�
 
 def test_forced_exit_is_distinguishable_when_render_thread_ignores_cancel(tmp_path: Path) -> None:
     """渲染线程不响应取消：先 cancel；暂缓后（停顿片刻）再次关闭即放弃等待，入口层以
-    可区分的非 0 退出码终止进程并输出告警，而不是像正常退出那样报 0。"""
+    可区分的非 0 退出码终止进程并输出告警，而不是像正常退出那样报 0。
+
+    首次 closeEvent 已经等过宽限期；放弃等待后的入口层收尾不得再重复整段等待。"""
     from handwritesim import app as app_entry
 
     result, elapsed = _run_subprocess(tmp_path, _FORCED_EXIT_SCRIPT)
+    finished_at = time.time()
     assert result.returncode == app_entry.EXIT_FORCED_SHUTDOWN != 0, (
         f"退出码 {result.returncode}（elapsed={elapsed:.2f}s）\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -287,7 +295,15 @@ def test_forced_exit_is_distinguishable_when_render_thread_ignores_cancel(tmp_pa
     # 只断言 ASCII 片段：stderr 编码不了中文时告警退化为 \uXXXX 转义，含义不变
     assert "handwritesim:" in result.stderr, result.stderr
     assert f"exit code {app_entry.EXIT_FORCED_SHUTDOWN}" in result.stderr, result.stderr
-    # 上限只为兜住"卡死线程被无限等待"（那个线程睡 30s）；慢机器上启动与两段宽限等待都可能变慢
+    confirmed = next(
+        (line for line in result.stdout.splitlines() if line.startswith("confirmed_at=")), ""
+    )
+    assert confirmed, result.stdout
+    exit_delay = finished_at - float(confirmed.split("=", 1)[1])
+    assert exit_delay < 1.0, (
+        f"放弃等待后入口层不应再等完整宽限期：确认关闭到进程结束 {exit_delay:.2f}s"
+    )
+    # 上限只为兜住"卡死线程被无限等待"（那个线程睡 30s）；慢机器上启动与宽限等待都可能变慢
     assert elapsed < 12.0, f"不应无限等待卡死线程：{elapsed:.2f}s"
 
 
@@ -327,15 +343,16 @@ TMP_BEFORE = set(os.listdir(tempfile.gettempdir()))
 
 
 class SlowEngine:
-    """每页 1.2s：长过宽限期（0.6s）以触发暂缓，又在"忽略重复关闭"的窗口（1s）之内结束，
-    使自动关闭发生在忽略窗口之内——窗口自己发起的关闭不能被那道窗口吞掉。"""
+    """每页 2.0s：长过宽限期（0.6s）以触发暂缓；页结束后的自动关闭即使已过
+    "忽略重复关闭"的窗口，也必须由 _on_pending_worker_finished 显式清掉暂缓
+    时间戳而正常完成。"""
 
     def __init__(self, seed=None):
         pass
 
     def generate(self, params):
         for _ in range(50):
-            time.sleep(1.2)
+            time.sleep(2.0)
             yield Image.new("RGB", (16, 16), "white")
 
     # 两个导出入口都走真实的页间取消逻辑
@@ -630,7 +647,7 @@ def test_close_is_deferred_while_render_thread_is_busy(
     这里的线程在"忽略重复关闭请求"的窗口（1s）之内就结束了：窗口自己发起的
     自动关闭不得被那道忽略窗口吞掉，否则窗口再也不会关上。
     """
-    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.6)
+    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.8)
     assert win.close() is False, "关闭应被暂缓（事件被忽略）"
     assert win.isVisible()
     assert win._close_pending is True
@@ -647,7 +664,7 @@ def test_second_close_request_gives_up_waiting(
     shutdown_workers 返回 False 供入口层决定带可区分的退出码终止。"""
     import handwritesim.gui.main_window as mw
 
-    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.6)
+    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=1.2)
     assert win.close() is False
     assert win.close() is False, "紧随暂缓的重复请求应被忽略"
     assert win.isVisible()
@@ -666,7 +683,7 @@ def test_close_queued_during_shutdown_wait_is_not_taken_as_giving_up(
     """关窗前的有界等待会让界面卡住；用户在这期间补点的关闭排在事件队列里，界面
     一恢复就送达。它是同一次关闭请求的重复，不能被当成"放弃等待"（否则大页渲染时
     稍一点两次 X 就走强退，暂缓形同虚设）。"""
-    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.6)
+    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=1.2)
     queued: list[bool] = []
     QTimer.singleShot(0, lambda: queued.append(win.close()))  # 卡住期间排队的第二次关闭
     assert win.close() is False
@@ -692,11 +709,20 @@ def test_worker_finishing_right_before_watch_is_not_waited_on(
             self.asked = getattr(self, "asked", 0) + 1
             return self.asked == 1
 
+    _app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(mw, "_WORKER_SHUTDOWN_TIMEOUT_MS", 50)
     win = mw.MainWindow(out_dir=tmp_path / "out")
     win._worker = _FinishesDuringWatch()
     assert win._watch_running_workers() is False
     assert win._pending_workers == []
+    # 被跳过的线程不能还留着刚挂上的一次性槽：连接由 worker 的 C++ 对象持有，
+    # 槽又持有窗口绑定方法，不断开就会把窗口对象钉到 worker 释放为止
+    ref = weakref.ref(win)
+    win.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    del win
+    gc.collect()
+    assert ref() is None, "竞态分支应断开 finished 连接，不得钉住窗口对象"
 
 
 def test_result_dialogs_suppressed_while_close_is_pending(
@@ -705,7 +731,7 @@ def test_result_dialogs_suppressed_while_close_is_pending(
     """暂缓关闭期间 worker 的结果不得再弹框：取消恰好落在最后一页时仍会发 succeeded。"""
     import handwritesim.gui.main_window as mw
 
-    win, _ = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.3)
+    win, _ = _window_with_slow_worker(tmp_path, monkeypatch, seconds=1.0)
     shown: list[str] = []
     monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **k: shown.append("info"))
     monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: shown.append("warning"))
@@ -719,6 +745,7 @@ def test_result_dialogs_suppressed_while_close_is_pending(
     win._on_failure("渲染失败")
     win._on_success([str(tmp_path / "0.png")])
     assert shown == ["warning", "info"]
+    win._close_pending = True  # 恢复暂缓态，teardown 不再走完整关窗等待
 
 
 def test_no_new_background_work_while_close_is_pending(
@@ -729,7 +756,7 @@ def test_no_new_background_work_while_close_is_pending(
     import handwritesim.gui.main_window as mw
     from handwritesim.core.models import HandwritingParams
 
-    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=0.3)
+    win, worker = _window_with_slow_worker(tmp_path, monkeypatch, seconds=1.0)
     # 守卫若失效：worker 忙时会弹模态框（offscreen 下无人可点，用例会挂死而不是失败），
     # 更新检查会真的联网——两处都替换成可观察的空操作
     shown: list[str] = []
@@ -743,6 +770,52 @@ def test_no_new_background_work_while_close_is_pending(
     assert win._update_check_worker is None, "暂缓期间不得启动更新检查"
 
 
+def test_startup_update_result_ignored_while_close_is_pending(
+    tmp_path: Path, monkeypatch, isolated_settings
+) -> None:
+    """暂缓关闭期间启动更新检查的结果即使迟到也不得弹出更新提示框。"""
+    import handwritesim.gui.main_window as mw
+    from handwritesim.core.updater import UpdateInfo
+
+    win, _ = _window_with_slow_worker(tmp_path, monkeypatch, seconds=1.0)
+    shown: list[object] = []
+
+    class FakeUpdateDialog:
+        def __init__(self, info, current_version, parent) -> None:
+            shown.append(info)
+
+        def show(self) -> None:
+            shown.append("shown")
+
+    monkeypatch.setattr(mw, "UpdateDialog", FakeUpdateDialog)
+    monkeypatch.setattr(mw, "get_skipped_version", lambda: "")
+    info = UpdateInfo(
+        version="99.0.0",
+        tag_name="v99.0.0",
+        title="test",
+        body="test",
+        html_url="https://example.com",
+    )
+    assert win.close() is False
+    win._on_startup_update_checked(info)
+    assert shown == [], "暂缓关闭期间不得弹出更新提示框"
+    # 非暂缓态行为不变
+    win._close_pending = False
+    win._on_startup_update_checked(info)
+    assert shown == [info, "shown"]
+    win._close_pending = True
+
+
+def test_abandon_worker_does_not_keep_already_finished_thread() -> None:
+    """竞态：决定保活到挂接 finished 之间线程已结束（信号不会再发），应立刻解除登记。"""
+    import handwritesim.gui.main_window as mw
+
+    _app = QApplication.instance() or QApplication([])
+    worker = QThread()  # 未启动即已结束
+    mw._abandon_worker(worker)
+    assert worker not in mw._ABANDONED_WORKERS, "已结束的线程不得永久留在保活集合里"
+
+
 def test_abandoned_worker_is_released_after_it_finishes(
     tmp_path: Path, monkeypatch, isolated_settings
 ) -> None:
@@ -753,6 +826,7 @@ def test_abandoned_worker_is_released_after_it_finishes(
     """
     import handwritesim.gui.main_window as mw
 
+    _app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(mw, "_WORKER_SHUTDOWN_TIMEOUT_MS", 50)
     win = mw.MainWindow(out_dir=tmp_path / "out")
     worker = _SleepingThread(0.3)
