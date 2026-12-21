@@ -464,7 +464,7 @@ uv run --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 
 > 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），会自动在 Windows / Linux / macOS 三平台打包并组装便携 zip + 单文件升级包（exe + 预设 + 背景 + fonts 目录），打标签时自动发布到 Release。
 
-- 产物：`dist/HandWriteSim`（**单文件**，Windows 约 55 MB，Linux/macOS 体积相近）；Release 中每个平台另有**便携 zip**（首次使用，解压即用，含 `assets/sdt_trajectories.zip` 等资源）与**单文件升级包**（老用户直接替换旧可执行文件即可，应用内自动更新用的就是这个文件；不含独立的 `assets/` 轨迹包）
+- 产物：`dist/HandWriteSim`（**单文件**。Windows 实测：启用 UPX 约 65 MB，未启用约 76 MB——GitHub Actions 构建机未安装 UPX，Release 里的单文件即后者；Linux 产物明显更大、macOS 更小，以 Release 页面各平台产物大小为准）；Release 中每个平台另有**便携 zip**（首次使用，解压即用，含 `assets/sdt_trajectories.zip` 等资源）与**单文件升级包**（老用户直接替换旧可执行文件即可，应用内自动更新用的就是这个文件；不含独立的 `assets/` 轨迹包）
 - 便携模式：首次运行自动创建 `fonts/`、`backgrounds/`、`presets/` 目录，把资源放进去即可，整个文件夹可随意拷贝
 - 打包配置见 `HandWriteSim.spec`（PyInstaller onefile 模式），已按 `sys.platform` 跨平台适配：
   - imageformats 插件按平台文件名收集（`qjpeg.dll` / `libqjpeg.so` / `libqjpeg.dylib`）

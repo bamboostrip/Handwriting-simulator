@@ -29,7 +29,8 @@ _IS_MAC = sys.platform == "darwin"
 
 # PySide6 轮子布局：Windows 下 Qt 库/插件直接在 PySide6/ 下；
 # Linux/macOS 在 PySide6/Qt/ 下（与 PyInstaller 的 qt_rel_dir 一致）。
-# PySide6 为命名空间包，__file__ 为 None，改用 QtCore 定位包目录。
+# PySide6 是普通包（带 __init__.py，__file__ 可用）；这里通过 QtCore 模块定位
+# 包目录，写法不依赖包的 __init__ 布局。
 _pyside_root = os.path.dirname(PySide6.QtCore.__file__)
 _qt_rel_dir = "PySide6" if _IS_WIN else os.path.join("PySide6", "Qt")
 _qt_root = _pyside_root if _IS_WIN else os.path.join(_pyside_root, "Qt")

@@ -60,6 +60,52 @@ def test_save_all(tmp_path: Path) -> None:
     assert all(Path(f).exists() for f in files)
 
 
+def _engine_with_fake_pages(monkeypatch, backend: str):
+    """把后端的页面生成换成固定 5 页的假序列（不依赖字体），返回 (门面, 后端, 已生成页数记录)。"""
+    engine = HandwritingEngine(backend=backend)
+    impl = engine._impl
+    produced: list[int] = []
+
+    def fake_pages(self, params):
+        for index in range(5):
+            produced.append(index)
+            yield Image.new("RGB", (4, 4), "white")
+
+    # FastEngine.save_all 走 generate_pages，HandrightEngine 没有该方法（raising=False 跳过）
+    monkeypatch.setattr(type(impl), "generate", fake_pages, raising=False)
+    monkeypatch.setattr(type(impl), "generate_pages", fake_pages, raising=False)
+    return engine, impl, produced
+
+
+@pytest.mark.parametrize("backend", ["fast", "handright"])
+@pytest.mark.parametrize("entry", ["facade", "backend"])
+def test_save_all_cancel_check_stops_between_pages(
+    tmp_path: Path, monkeypatch, backend: str, entry: str
+) -> None:
+    """门面与两个后端的 save_all 共用同一导出循环：页间取消语义完全一致。"""
+    engine, impl, produced = _engine_with_fake_pages(monkeypatch, backend)
+    target = engine if entry == "facade" else impl
+    out = tmp_path / "out"
+    with pytest.raises(InterruptedError, match="导出已取消"):
+        target.save_all(HandwritingParams(), out, cancel_check=lambda: len(produced) >= 2)
+    assert len(produced) == 2, "取消后不得继续渲染后续页"
+    assert [p.name for p in out.iterdir()] == ["0.png"], "已取出的当前页丢弃、不再落盘"
+
+
+@pytest.mark.parametrize("backend", ["fast", "handright"])
+@pytest.mark.parametrize("entry", ["facade", "backend"])
+def test_save_all_rejects_empty_output(
+    tmp_path: Path, monkeypatch, backend: str, entry: str
+) -> None:
+    engine, impl, _ = _engine_with_fake_pages(monkeypatch, backend)
+    empty = lambda self, params: iter(())  # noqa: E731
+    monkeypatch.setattr(type(impl), "generate", empty, raising=False)
+    monkeypatch.setattr(type(impl), "generate_pages", empty, raising=False)
+    target = engine if entry == "facade" else impl
+    with pytest.raises(RuntimeError, match="未生成任何图片"):
+        target.save_all(HandwritingParams(), tmp_path / "out")
+
+
 def test_validate_requires_text(tmp_path: Path) -> None:
     params = HandwritingParams(text="", font_path=_font(), background_path=str(tmp_path / "x.png"))
     with pytest.raises(HandwritingParams.ValidationError):

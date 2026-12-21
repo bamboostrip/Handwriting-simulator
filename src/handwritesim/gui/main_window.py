@@ -6,11 +6,10 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import math
-import os
 import random
-import sys
 import time
 from pathlib import Path
 
@@ -41,8 +40,6 @@ from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragra
 from .role_manager import RoleManagerDialog, role_background
 from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
 from ..core.updater import (
-    _SETTINGS_APPLICATION,
-    _SETTINGS_ORGANIZATION,
     GITHUB_REPO_URL,
     RUST_REPO_URL,
     UpdateInfo,
@@ -75,6 +72,16 @@ def _is_under_assets(path: Path) -> bool:
 # 关闭窗口时等待渲染线程在页间响应取消的宽限期（毫秒）
 _WORKER_SHUTDOWN_TIMEOUT_MS = 2000
 
+# 关闭被暂缓后，把紧随其后的关闭请求当作重复请求忽略的时长（秒）。上面那段
+# 有界等待会让界面卡住一会儿，用户在卡住期间补点的关闭会排在事件队列里，
+# 界面一恢复就送达——那是同一次关闭请求的重复，不能当成"放弃等待"。
+_CLOSE_REPEAT_GRACE_S = 1.0
+
+# 已放弃等待、但仍在运行的 QThread。放弃后所有者（窗口）可能随即被宿主回收，
+# 若那是最后一个引用，QThread 会在运行中被析构并触发 Qt qFatal
+# （"QThread: Destroyed while thread is still running"）；这里保活到它自行结束。
+_ABANDONED_WORKERS: set[QtCore.QThread] = set()
+
 
 def _worker_is_running(worker: object) -> bool:
     is_running = getattr(worker, "isRunning", None)
@@ -86,23 +93,53 @@ def _worker_is_running(worker: object) -> bool:
         return False
 
 
-def _flush_and_hard_exit(code: int = 0) -> None:
-    """兜底硬退出：仅在仍有不可中断线程未结束时调用。
+def _connect_once(worker: QtCore.QThread, on_finished) -> None:
+    """挂接线程结束的一次性回调：触发后自行断开连接。
 
-    先刷新标准流并同步 QSettings，再跳过析构直接退出进程；避免解释器退出时
-    析构仍在运行的 QThread 触发 Qt qFatal。正常路径应先走 closeEvent 的
-    取消 + 有界等待，不应依赖本函数。
+    不能直接写 ``worker.finished.connect(lambda w=worker: ...)``：连接由线程的
+    C++ 对象持有，闭包又持有线程的 Python 包装对象，GC 看不穿 C++ 这一侧，
+    线程结束后包装对象永远无法回收。断开后引用才解除。
     """
+
+    def slot(w=worker):
+        try:
+            w.finished.disconnect(slot)
+        except (RuntimeError, TypeError):
+            pass  # 连接已随 C++ 对象销毁而失效
+        on_finished(w)
+
+    worker.finished.connect(slot)
+
+
+def _abandon_worker(worker: QtCore.QThread) -> None:
+    """放弃等待仍在运行的 Qt 线程：保活到其结束，之后从集合移除。"""
+    _ABANDONED_WORKERS.add(worker)
     try:
-        sys.stdout.flush()
-        sys.stderr.flush()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        QtCore.QSettings(_SETTINGS_ORGANIZATION, _SETTINGS_APPLICATION).sync()
-    except Exception:  # noqa: BLE001
-        pass
-    os._exit(code)
+        _connect_once(worker, _ABANDONED_WORKERS.discard)
+    except (AttributeError, RuntimeError, TypeError):
+        pass  # 没有 finished 信号可挂接：留在集合里，直到解释器退出
+
+
+def _wait_for_abandoned_workers_at_exit() -> None:
+    """解释器退出前再给被放弃的线程一个宽限期。
+
+    宿主（如 pytest）不处理事件循环时，线程结束的 finished 信号无人派发，
+    线程对象会一直留在集合里，直到退出时的模块清理才析构；若那时它还在
+    运行就会触发 Qt qFatal。期内结束的线程因此得以正常收尾，拒不结束的
+    线程无安全手段可止，仍按 Qt 的语义在退出时中止进程。
+    """
+    deadline = time.monotonic() + _WORKER_SHUTDOWN_TIMEOUT_MS / 1000.0
+    for worker in list(_ABANDONED_WORKERS):
+        wait = getattr(worker, "wait", None)
+        if not callable(wait) or not _worker_is_running(worker):
+            continue
+        try:
+            wait(max(0, int((deadline - time.monotonic()) * 1000)))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_wait_for_abandoned_workers_at_exit)
 
 
 class MainWindow(QMainWindow):
@@ -118,6 +155,12 @@ class MainWindow(QMainWindow):
         self._setup_status_bar()
         self._out_dir = Path(out_dir)
         self._worker: RenderWorker | None = None
+        # 关闭暂缓态：关窗时渲染线程仍在渲染当前页，等它结束后自动再关一次；
+        # 暂缓期间再次请求关闭视为放弃等待（紧随其后的重复请求除外）。
+        # _close_deferred_at 为 None 表示当前没有"忽略重复请求"的窗口。
+        self._close_pending = False
+        self._close_deferred_at: float | None = None
+        self._pending_workers: list[QtCore.QThread] = []
         # 便携模式：确保 exe 旁 fonts/backgrounds/presets 目录存在
         ensure_assets_dirs()
         # 最后一次预览使用的随机种子与参数快照：导出复用两者，
@@ -2117,6 +2160,8 @@ class MainWindow(QMainWindow):
         out_pdf: str | Path = "",
     ) -> bool:
         """启动后台任务；worker 忙时跳过并返回 False（调用方据此决定是否记录状态）。"""
+        if self._close_pending:
+            return False  # 暂缓关闭期间不再接新任务
         if self._worker is not None and self._worker.isRunning():
             if not quiet:
                 QMessageBox.information(self, "提示", "任务进行中，请稍候")
@@ -2146,15 +2191,9 @@ class MainWindow(QMainWindow):
         if self._worker is worker:
             self._worker = None
 
-    def shutdown_workers(self, timeout_ms: int | None = None) -> bool:
-        """取消并等待本窗口启动的后台 worker，返回是否全部结束。
-
-        更新检查等阻塞网络 worker 为守护线程：取消后不等待，避免关窗被网络
-        卡住；渲染导出 QThread 支持页间取消，这里等待其退出以免退出时析构
-        仍在运行的 QThread 触发 Qt qFatal。
-        """
-        timeout_ms = _WORKER_SHUTDOWN_TIMEOUT_MS if timeout_ms is None else timeout_ms
-        workers: list[object] = [
+    def _owned_workers(self) -> list:
+        """本窗口启动的全部后台 worker（启动更新检查、渲染导出），未创建的不计。"""
+        return [
             w
             for w in (
                 getattr(self, "_update_check_worker", None),
@@ -2162,6 +2201,17 @@ class MainWindow(QMainWindow):
             )
             if w is not None
         ]
+
+    def shutdown_workers(self, timeout_ms: int | None = None) -> bool:
+        """取消并等待本窗口启动的后台 worker，返回是否全部结束。
+
+        更新检查等阻塞网络 worker 为守护线程：取消后不等待，避免关窗被网络
+        卡住；渲染导出 QThread 支持页间取消，这里等待其退出以免退出时析构
+        仍在运行的 QThread 触发 Qt qFatal。宽限期内仍未结束的线程会被登记
+        保活（见 _ABANDONED_WORKERS），即使窗口随后被回收也不会在运行中被析构。
+        """
+        timeout_ms = _WORKER_SHUTDOWN_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        workers = self._owned_workers()
         for worker in workers:
             cancel = getattr(worker, "cancel", None)
             if callable(cancel):
@@ -2179,6 +2229,7 @@ class MainWindow(QMainWindow):
             wait = getattr(worker, "wait", None)
             if not callable(wait):
                 all_stopped = False
+                _abandon_worker(worker)
                 continue
             remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
             try:
@@ -2187,13 +2238,67 @@ class MainWindow(QMainWindow):
                 stopped = False
             if not stopped and _worker_is_running(worker):
                 all_stopped = False
+                _abandon_worker(worker)
         return all_stopped
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        """关闭主窗口时取消并收尾后台任务，避免残留线程在退出时崩溃。"""
-        if not self.shutdown_workers():
-            _flush_and_hard_exit(0)
-        super().closeEvent(event)
+        """关闭主窗口时取消并收尾后台任务。
+
+        渲染线程只在页间响应取消：当前页渲染超过宽限期时既不硬退出也不让界面
+        一直卡着，而是暂缓关闭（忽略本次事件），线程结束后自动再关一次。本类
+        不调用 os._exit——是否终止进程只由入口层决定（见 app.main），否则嵌入
+        pytest 等宿主时会把整个宿主进程连同后续用例一起结束掉。
+        """
+        if self._close_pending:
+            deferred_at = self._close_deferred_at
+            if deferred_at is not None and time.monotonic() - deferred_at < _CLOSE_REPEAT_GRACE_S:
+                # 紧随暂缓之后的重复请求（见 _CLOSE_REPEAT_GRACE_S）：继续等
+                event.ignore()
+                return
+            # 停顿片刻后再次请求关闭（再点一次 X 等）：放弃等待、照常关闭，
+            # 仍在运行的线程交由入口层收尾。
+            super().closeEvent(event)
+            return
+        if self.shutdown_workers():
+            super().closeEvent(event)
+            return
+        if not self._watch_running_workers():
+            super().closeEvent(event)
+            return
+        self._close_pending = True
+        self._close_deferred_at = time.monotonic()
+        self._status_label.setText("正在结束后台任务，完成后自动关闭（再次关闭将立即退出）")
+        event.ignore()
+
+    def _watch_running_workers(self) -> bool:
+        """登记仍在运行的 Qt 线程以便结束后重新关闭；返回是否有可等待的线程。"""
+        pending: list[QtCore.QThread] = []
+        for worker in self._owned_workers():
+            if not isinstance(worker, QtCore.QThread) or not _worker_is_running(worker):
+                continue
+            try:
+                _connect_once(worker, self._on_pending_worker_finished)
+            except RuntimeError:  # 底层 C++ 对象已销毁
+                continue
+            if not _worker_is_running(worker):
+                # 挂接前一刻刚好结束：finished 已发出（Qt 先清运行标志再发信号），
+                # 这条连接等不到它，不能挂进待等列表，否则窗口永远不会自动关闭
+                continue
+            pending.append(worker)
+        self._pending_workers = pending
+        return bool(pending)
+
+    def _on_pending_worker_finished(self, worker: QtCore.QThread) -> None:
+        if worker in self._pending_workers:
+            self._pending_workers.remove(worker)
+        if self._pending_workers or not self._close_pending:
+            return
+        # 线程结束后由窗口自己发起的关闭，不属于用户的重复请求：不受上面的忽略窗口影响
+        self._close_deferred_at = None
+        try:
+            self.close()
+        except RuntimeError:  # 宿主已销毁窗口（deleteLater），无需再关
+            pass
 
     def _set_busy(self, busy: bool) -> None:
         self._ui.pushButton_3.setEnabled(not busy)
@@ -2202,6 +2307,9 @@ class MainWindow(QMainWindow):
         self._status_label.setText("渲染中…" if busy else "就绪")
 
     def _on_preview_ready(self, pages) -> None:
+        # 暂缓关闭期间不再刷新预览（窗口即将关闭）
+        if self._close_pending:
+            return
         # 预览全部页已生成，在主线程将 PIL.Image 安全转换为 QPixmap
         if self._editing_row is not None:
             self._cancel_region_edit()
@@ -2260,6 +2368,9 @@ class MainWindow(QMainWindow):
         self._ui.btn_next.setEnabled(self._preview_index < total - 1)
 
     def _on_success(self, files: list[str]) -> None:
+        # 暂缓关闭期间不弹"完成"提示：取消恰好落在最后一页时仍会走到这里
+        if self._close_pending:
+            return
         self._set_busy(False)
         if files:
             if Path(files[0]).suffix.lower() == ".pdf":
@@ -2269,6 +2380,8 @@ class MainWindow(QMainWindow):
         # 预览场景无需额外提示
 
     def _on_failure(self, message: str) -> None:
+        if self._close_pending:
+            return
         self._set_busy(False)
         if not getattr(self, "_worker_quiet", False):
             QMessageBox.warning(self, "失败", message)
@@ -2284,6 +2397,8 @@ class MainWindow(QMainWindow):
 
     def _check_update_on_startup(self) -> None:
         """启动时静默检查更新。"""
+        if self._close_pending:
+            return  # 窗口正在关闭：不再启动新的后台任务
         self._update_check_worker = CheckUpdateWorker(__version__)
         self._update_check_worker.finished.connect(self._on_startup_update_checked)
         self._update_check_worker.start()

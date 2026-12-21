@@ -15,6 +15,7 @@ import img2pdf
 from PIL import Image
 
 from .engine_fast import FastEngine
+from .export import save_pages
 from .models import HandwritingParams
 
 
@@ -49,18 +50,7 @@ class HandwritingEngine:
 
         cancel_check: 可选的协作取消回调；返回 True 时在页间抛出 InterruptedError。
         """
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        files: list[Path] = []
-        for index, image in enumerate(self.generate(params)):
-            if cancel_check is not None and cancel_check():
-                raise InterruptedError("导出已取消")
-            path = out_dir / f"{index}.png"
-            image.save(path)
-            files.append(path)
-        if not files:
-            raise RuntimeError("未生成任何图片")
-        return files
+        return save_pages(self.generate(params), out_dir, cancel_check)
 
     def save_pdf(
         self,

@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from PIL import Image, ImageFont
 
 from handright import Template, handwrite
 
+from .export import save_pages
 from .models import HandwritingParams
 
 
@@ -63,15 +64,14 @@ class HandrightEngine:
             return image.convert("RGBA")
         raise RuntimeError("未生成任何图片")
 
-    def save_all(self, params: HandwritingParams, out_dir: str | Path) -> list[Path]:
-        """将全部手写图导出到 out_dir，返回文件路径列表。"""
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        files: list[Path] = []
-        for index, image in enumerate(self.generate(params)):
-            path = out_dir / f"{index}.png"
-            image.save(path)
-            files.append(path)
-        if not files:
-            raise RuntimeError("未生成任何图片")
-        return files
+    def save_all(
+        self,
+        params: HandwritingParams,
+        out_dir: str | Path,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[Path]:
+        """将全部手写图导出到 out_dir，返回文件路径列表。
+
+        cancel_check: 可选的协作取消回调；返回 True 时在页间抛出 InterruptedError。
+        """
+        return save_pages(self.generate(params), out_dir, cancel_check)

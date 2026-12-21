@@ -19,12 +19,13 @@ import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import Callable, Iterator, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 
+from .export import save_pages
 from .grid import GridLayout, grid_metrics, is_closing_punct
 from .ink import apply_and_blend as _ink_apply_and_blend, effect_seed as _ink_effect_seed
 from .models import HandwritingParams, Paragraph, TextRegion, TextRun, HandwritingRole, parse_color
@@ -2781,15 +2782,14 @@ class FastEngine:
             yield Image.fromarray(canvas, mode="RGB")
             page_index += 1
 
-    def save_all(self, params: HandwritingParams, out_dir: str | Path) -> list[Path]:
-        """将全部手写页导出到 out_dir，返回文件路径列表。"""
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        files: list[Path] = []
-        for index, image in enumerate(self.generate_pages(params)):
-            path = out_dir / f"{index}.png"
-            image.save(path)
-            files.append(path)
-        if not files:
-            raise RuntimeError("未生成任何图片")
-        return files
+    def save_all(
+        self,
+        params: HandwritingParams,
+        out_dir: str | Path,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[Path]:
+        """将全部手写页导出到 out_dir，返回文件路径列表。
+
+        cancel_check: 可选的协作取消回调；返回 True 时在页间抛出 InterruptedError。
+        """
+        return save_pages(self.generate_pages(params), out_dir, cancel_check)
