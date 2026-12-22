@@ -854,6 +854,13 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
         items = dlg.items
+
+        def _as_int(value: object, default: int) -> int:
+            try:
+                return int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return default
+
         used_colors = [str(item.get("color") or "") for item in items]
         new_regions: list[TextRegion] = []
         for item in items:
@@ -866,10 +873,10 @@ class MainWindow(QMainWindow):
             except ValueError:
                 color = next_color(used_colors)
                 used_colors.append(color)
-            x = max(0, min(int(item.get("x") or 0), max(0, bw - 8)))
-            y = max(0, min(int(item.get("y") or 0), max(0, bh - 8)))
-            w = max(8, min(int(item.get("w") or 8), bw - x))
-            h = max(8, min(int(item.get("h") or 8), bh - y))
+            x = max(0, min(_as_int(item.get("x"), 0), max(0, bw - 8)))
+            y = max(0, min(_as_int(item.get("y"), 0), max(0, bh - 8)))
+            w = max(8, min(_as_int(item.get("w"), 8), bw - x))
+            h = max(8, min(_as_int(item.get("h"), 8), bh - y))
             new_regions.append(
                 TextRegion(
                     x=x, y=y, w=w, h=h,

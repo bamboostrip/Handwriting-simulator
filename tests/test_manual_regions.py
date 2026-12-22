@@ -9,13 +9,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QContextMenuEvent, QMouseEvent
+from PySide6 import QtWidgets
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QScrollArea
 
 from handwritesim.core.engine import HandwritingEngine
 from handwritesim.core.engine_fast import _bottom_align_shift, _shift_mask_down
-from handwritesim.core.models import HandwritingParams, TextRegion
+from handwritesim.core.models import (
+    HandwritingParams,
+    HandwritingRole,
+    InkParams,
+    Paragraph,
+    TextRegion,
+    TextRun,
+)
 from handwritesim.gui import manual_region_dialog as mrd
 from handwritesim.gui.main_window import MainWindow
 
@@ -332,9 +340,10 @@ class _FakeDialog:
     last_instance: "_FakeDialog | None" = None
     next_items: list[dict] = []
 
+    result = QDialog.DialogCode.Accepted
+
     def __init__(self, parent=None, **kwargs) -> None:
         self.kwargs = kwargs
-        self.result = QDialog.DialogCode.Accepted
         _FakeDialog.last_instance = self
 
     def exec(self):
@@ -348,6 +357,7 @@ class _FakeDialog:
 @pytest.fixture()
 def fake_dialog(monkeypatch):
     _FakeDialog.next_items = []
+    _FakeDialog.result = QDialog.DialogCode.Accepted
     _FakeDialog.last_instance = None
     monkeypatch.setattr(mrd, "ManualRegionDialog", _FakeDialog)
     return _FakeDialog
@@ -490,3 +500,220 @@ def test_empty_text_items_do_not_replace_existing(window, fake_dialog, monkeypat
     window._ui.btn_manual_regions.click()
     assert [r.text for r in window._regions] == ["已有"]
     assert info_calls
+
+
+# ----------------------------------------------------------------------
+# 独立复核补测：混排分层、墨迹后处理、状态一致性与 Qt 边界
+# ----------------------------------------------------------------------
+def test_baseline_mixed_layers_stay_aligned(tmp_path) -> None:
+    """混排多 Run 分层时，所有层共用同一贴底偏移，不会发生层间错位。"""
+    bg = _page(tmp_path / "bg.png", (400, 300))
+    params = HandwritingParams(
+        font_path=_font(),
+        background_path=bg,
+        font_size=28,
+        line_spacing=40,
+        word_spacing=4,
+        roles=[
+            HandwritingRole(id=0),
+            HandwritingRole(id=1, name="打印体", printed=True, color="#1f6feb"),
+            HandwritingRole(id=2, name="手写角色1", color="#c62828"),
+        ],
+        regions=[
+            TextRegion(
+                x=40, y=40, w=280, h=90, valign="bottom",
+                paragraphs=[Paragraph(runs=[
+                    TextRun(text="打印", role_id=1),
+                    TextRun(text="手写", role_id=2),
+                ])],
+            )
+        ],
+    )
+    params.validate(require_text=False)
+    img = HandwritingEngine(backend="fast", seed=13).render_preview(params)
+    arr = np.asarray(img.convert("RGB")).astype(int)
+    blue_ink = (arr[:, :, 2] - arr[:, :, 0] > 60) & (arr[:, :, 2] < 250)
+    red_ink = (arr[:, :, 0] - arr[:, :, 2] > 60) & (arr[:, :, 0] < 230)
+    assert blue_ink.any() and red_ink.any()
+    y_blue = np.nonzero(blue_ink)[0].max()
+    y_red = np.nonzero(red_ink)[0].max()
+    baseline = 40 + 90 - 1
+    assert abs(y_blue - baseline) <= 6
+    assert abs(y_red - baseline) <= 6
+    assert abs(y_blue - y_red) <= 6
+
+
+def test_baseline_with_ink_effects(tmp_path) -> None:
+    """开启墨迹后处理时基线区域仍贴底，alpha 窗口不越界。"""
+    bg = _page(tmp_path / "bg.png", (400, 300))
+    params = HandwritingParams(
+        font_path=_font(),
+        background_path=bg,
+        font_size=30,
+        line_spacing=40,
+        ink=InkParams(enabled=True, elasticity=0.5, density_jitter=0.2,
+                      dry_brush_probability=0.4, dry_brush_min_opacity=0.6),
+        regions=[TextRegion(x=40, y=40, w=220, h=90, text="飞白基线",
+                            printed=True, valign="bottom")],
+    )
+    params.validate(require_text=False)
+    img = HandwritingEngine(backend="fast", seed=17).render_preview(params)
+    ink = np.asarray(img.convert("L")) < 170
+    assert ink.any()
+    ys = np.nonzero(ink[40:130, 40:260])[0]
+    assert ys.size
+    assert abs((ys.max() + 40) - (40 + 90 - 1)) <= 8
+
+
+def test_dialog_cancel_does_not_change_regions(window, fake_dialog) -> None:
+    """取消手动框选窗口不应留下任何区域或跟踪状态。"""
+    fake_dialog.result = QDialog.DialogCode.Rejected
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 20, "y": 30, "w": 200, "h": 80,
+         "text": "取消", "color": "#1f6feb"},
+    ]
+    window._ui.btn_manual_regions.click()
+    assert window._regions == []
+    assert len(window._manual_regions) == 0
+
+
+def test_delete_and_edit_single_manual_region_reflects_on_reopen(
+    window, fake_dialog, monkeypatch
+) -> None:
+    """列表里单独删除 / 双击编辑手动区域后，再次打开对话框的状态同步。"""
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 20, "y": 30, "w": 200, "h": 80,
+         "text": "甲", "color": "#1f6feb"},
+        {"kind": "box", "x": 20, "y": 130, "w": 200, "h": 80,
+         "text": "乙", "color": "#c62828"},
+    ]
+    window._ui.btn_manual_regions.click()
+    assert [r.text for r in window._regions] == ["甲", "乙"]
+
+    # 单独删除第一个区域（弱引用应随之失效，不会在重开时复活）
+    window._ui.region_list.setCurrentRow(0)
+    window._delete_selected_region()
+    assert [r.text for r in window._regions] == ["乙"]
+    assert len(window._manual_regions) == 1
+    fake_dialog.next_items = []
+    window._ui.btn_manual_regions.click()
+    assert fake_dialog.last_instance.kwargs["items"] == [
+        {"kind": "box", "x": 20, "y": 130, "w": 200, "h": 80,
+         "text": "乙", "color": "#c62828"},
+    ]
+
+    # 双击编辑保留颜色与文字，并重开同步
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 20, "y": 130, "w": 200, "h": 80,
+         "text": "乙改", "color": "#c62828"},
+    ]
+    window._ui.btn_manual_regions.click()
+    captured: dict = {}
+
+    class _EditDialog:
+        def __init__(self, parent=None, **kwargs) -> None:
+            captured.update(kwargs)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        region_text = "乙编辑后"
+        region_role_id = 0
+        region_printed = False
+        region_font_path = ""
+        region_font_size = 0
+        region_page = 1
+        region_align = "left"
+        region_indent_em = 0.0
+        region_paragraphs = None
+        region_word_spacing = None
+        region_line_spacing = None
+        region_font_size_sigma = None
+        region_word_spacing_sigma = None
+        region_line_spacing_sigma = None
+        region_perturb_x_sigma = None
+        region_perturb_y_sigma = None
+        region_perturb_theta_sigma = None
+        region_miswrite_rate = None
+        region_miswrite_strikeout_style = None
+        region_color = "#2e7d32"
+        region_margin_top = None
+        region_margin_bottom = None
+        region_margin_left = None
+        region_margin_right = None
+
+    monkeypatch.setattr("handwritesim.gui.main_window.RegionDialog", _EditDialog)
+    window._edit_region(window._ui.region_list.item(0))
+    assert captured["color"] == "#c62828"
+    assert window._regions[0].text == "乙编辑后"
+    assert window._regions[0].color == "#2e7d32"
+    fake_dialog.next_items = []
+    window._ui.btn_manual_regions.click()
+    assert fake_dialog.last_instance.kwargs["items"][0]["text"] == "乙编辑后"
+    assert fake_dialog.last_instance.kwargs["items"][0]["color"] == "#2e7d32"
+
+
+def test_context_menu_delete_uses_qt6_coords(canvas: mrd.PageCanvas, monkeypatch) -> None:
+    """右键删除走 Qt6 坐标接口，不抛异常且只删命中的标注。"""
+    view = canvas._view_rect()
+    _drag(canvas, (view.x() + 40, view.y() + 50), (view.x() + 240, view.y() + 200))
+    _drag(canvas, (view.x() + 260, view.y() + 50), (view.x() + 400, view.y() + 200))
+    class _FakeMenu:
+        def __init__(self, parent=None) -> None:
+            self._actions: list[object] = []
+
+        def addAction(self, text: str) -> object:
+            action = object()
+            self._actions.append(action)
+            return action
+
+        def exec(self, pos) -> object:
+            assert isinstance(pos, QPoint)
+            return self._actions[0]
+
+    monkeypatch.setattr(QtWidgets, "QMenu", _FakeMenu)
+    event = QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse,
+        QPoint(round(view.x() + 100), round(view.y() + 100)),
+        QPoint(round(view.x() + 100), round(view.y() + 100)),
+    )
+    canvas.contextMenuEvent(event)
+    assert len(canvas.items()) == 1
+    assert canvas.items()[0]["x"] > 200
+
+
+def test_scroll_viewport_does_not_shift_canvas_mapping(qapp, tmp_path) -> None:
+    """画布放进 QScrollArea 滚动后，局部鼠标坐标到原图像素的映射保持不变。"""
+    canvas = mrd.PageCanvas()
+    canvas.resize(500, 700)
+    assert canvas.load_page(_page(tmp_path / "page.png"))
+    scroll = QScrollArea()
+    scroll.setWidget(canvas)
+    scroll.resize(300, 400)
+    scroll.show()
+    qapp.processEvents()
+    before = canvas.to_page(QPointF(100, 100))
+    scroll.horizontalScrollBar().setValue(80)
+    scroll.verticalScrollBar().setValue(60)
+    qapp.processEvents()
+    after = canvas.to_page(QPointF(100, 100))
+    assert after == before
+    scroll.close()
+
+
+def test_malformed_items_are_clamped_safely(window, fake_dialog) -> None:
+    """外部传入的越界坐标 / 非法颜色不会导致崩溃或非法参数。"""
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 9999, "y": -50, "w": 9999, "h": 0,
+         "text": "越界", "color": "not-a-color"},
+        {"kind": "line", "x": "oops", "y": None, "w": "bad", "h": [],
+         "text": "畸形", "color": None},
+    ]
+    window._ui.btn_manual_regions.click()
+    assert len(window._regions) == 2
+    region = window._regions[0]
+    assert 0 <= region.x <= 600 and 0 <= region.y <= 400
+    assert region.w >= 8 and region.h >= 8
+    assert region.x + region.w <= 600 and region.y + region.h <= 400
+    params = window.collect_params()
+    params.validate(require_text=False)

@@ -528,7 +528,9 @@ class PageCanvas(QtWidgets.QWidget):
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:  # noqa: N802
-        index = self._hit_test(QtCore.QPointF(event.position()))
+        # PySide6 的 QContextMenuEvent 只有 pos()/globalPos()（QPoint），
+        # 没有 QMouseEvent 的 position()/globalPosition()；切勿混用。
+        index = self._hit_test(QtCore.QPointF(event.pos()))
         if index < 0:
             return
         self._selected = index
@@ -537,7 +539,7 @@ class PageCanvas(QtWidgets.QWidget):
         menu = QtWidgets.QMenu(self)
         kind = "文本框" if self._items[index].get("kind") == "box" else "横线"
         action = menu.addAction(f"删除这个{kind}")
-        if menu.exec(event.globalPosition().toPoint()) is action:
+        if menu.exec(event.globalPos()) is action:
             self.remove_selected()
 
 
