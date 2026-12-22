@@ -1278,6 +1278,9 @@ class Ui_Form(object):
         self.region_list.setMaximumHeight(120)
         gr.addWidget(self.region_list)
         row_region_btns = QtWidgets.QHBoxLayout()
+        self.btn_manual_regions = QtWidgets.QPushButton(self.group_regions)
+        self.btn_manual_regions.setObjectName("btn_manual_regions")
+        row_region_btns.addWidget(self.btn_manual_regions)
         self.btn_region_delete = QtWidgets.QPushButton(self.group_regions)
         self.btn_region_delete.setObjectName("btn_region_delete")
         row_region_btns.addWidget(self.btn_region_delete)
@@ -1814,7 +1817,13 @@ class Ui_Form(object):
         )
         self.group_regions.setTitle("手写 / 打印混排")
         self.label_regions_hint.setText(
-            "「框选文字」后在预览图拖出矩形生成区域；单击列表项可调整边框，双击可编辑文字。"
+            "「框选文字」后在预览图拖出矩形；或点「手动框选…」在整页一次画多个文本框 / 横线并逐框填字。"
+            "单击列表项可调整边框，双击可编辑文字。"
+        )
+        self.btn_manual_regions.setText("手动框选…")
+        self.btn_manual_regions.setToolTip(
+            "打开整页手动框选窗口：画多个文本框或横线基线，逐框填写文字并自动分色；"
+            "只替换本页手动标注，不影响文档自动识别出的填空区域"
         )
         self.btn_region_delete.setText("删除选中")
         self.btn_region_clear.setText("清空")

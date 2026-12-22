@@ -289,6 +289,35 @@ def _draw_miswrite(draw: ImageDraw.ImageDraw, rng: random.Random, x: float, y_to
                               correct_ch, small_font, font)
 
 
+def _bottom_align_shift(mask: np.ndarray, height: int) -> int:
+    """计算把区域框内墨迹贴到框底所需的下移量（``valign="bottom"``）。
+
+    基线框的语义是「框底 = 书写基线」。引擎默认从框顶起笔，直接合成会让字
+    浮在基线上方小半行。只依据前景 ``mask[:height]`` 计算，且只向下平移，
+    不裁掉用户溢出的开头内容；空框返回 0。
+    """
+    if height <= 0 or mask.size == 0:
+        return 0
+    band = mask[:height]
+    rows = np.flatnonzero(np.any(band, axis=1))
+    if rows.size == 0:
+        return 0
+    return max(0, (height - 1) - int(rows[-1]))
+
+
+def _shift_mask_down(mask: np.ndarray, shift: int, height: int) -> np.ndarray:
+    """将前景掩码向下平移 ``shift`` 并裁成 ``(height, width)``；混排层共用同一偏移量。"""
+    width = mask.shape[1] if mask.ndim == 2 else 0
+    out = np.zeros((max(0, height), width), dtype=mask.dtype)
+    if shift <= 0 or height <= 0:
+        src = mask[:height]
+        out[: src.shape[0]] = src
+        return out
+    src = mask[: max(0, height - shift)]
+    out[shift : shift + src.shape[0]] = src
+    return out
+
+
 def _layout_text(
     params: HandwritingParams,
     rand: random.Random,
@@ -2287,6 +2316,19 @@ class FastEngine:
                 mask, _ = _layout_text(
                     rp, rand, region.text, 0, rw, layout_h, force_first_line=True, sdt=region_sdt
                 )
+            # 基线框（valign=bottom）：把整个区域（含混排各层）统一下移，
+            # 使最后一行墨迹贴住框底；其余区域保持原有从框顶起笔的行为。
+            shift = (
+                _bottom_align_shift(mask, rh)
+                if getattr(region, "valign", "top") == "bottom"
+                else 0
+            )
+            mask = _shift_mask_down(mask, shift, rh)
+            if region_layers is not None:
+                region_layers = {
+                    key: _shift_mask_down(layer, shift, rh)
+                    for key, layer in region_layers.items()
+                }
             target_page = max(1, int(region.page)) - 1
             entries.append((rp, ox, oy, rw, rh, mask, target_page, printed, region_layers))
 

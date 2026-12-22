@@ -153,6 +153,10 @@ class TextRegion:
     # （HandwritingParams.from_dict 用 TextRegion(**r_dict)，缺字段走默认值即可）
     table_index: int | None = None
 
+    # ---- vertical alignment（手动基线框用；"top" 保持既有行为）----
+    # "top" = 从框顶起笔；"bottom" = 墨迹底边贴住框底（框底即手写基线）
+    valign: str = "top"
+
     def has_overrides(self) -> bool:
         """是否设置了任意一项逐区域覆盖（排版、扰动、错字、颜色、内边距）。"""
         return (
@@ -585,6 +589,10 @@ class HandwritingParams:
             if region.align not in ("left", "center", "right"):
                 raise self.ValidationError(
                     f"文字区域 {i} 的未知对齐方式：{region.align!r}，可选 left/center/right"
+                )
+            if region.valign not in ("top", "bottom"):
+                raise self.ValidationError(
+                    f"文字区域 {i} 的未知纵向对齐方式：{region.valign!r}，可选 top/bottom"
                 )
             if region.indent_em < 0:
                 raise self.ValidationError(f"文字区域 {i} 的首行缩进不能为负")

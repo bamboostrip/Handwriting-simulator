@@ -11,6 +11,7 @@ import copy
 import math
 import random
 import time
+import weakref
 from pathlib import Path
 from typing import Callable
 
@@ -195,6 +196,12 @@ class MainWindow(QMainWindow):
         self._preview_index = 0
         # 框选文字区域（原始背景像素坐标）与最近一次预览的降采样比例
         self._regions: list[TextRegion] = []
+        # 由「手动框选…」窗口生成的区域（WeakValueDictionary 以 id 为键、
+        # 弱引用为值：TextRegion 是未设 eq=False 的 dataclass，不可哈希；
+        # 判断时再以 `is` 校验对象身份，彻底避免 id 复用误判）
+        self._manual_regions: weakref.WeakValueDictionary[int, TextRegion] = (
+            weakref.WeakValueDictionary()
+        )
         self._preview_scale = 1.0
         # 上一次的区域数量：用于「首次生成区域时自动展开文字区域组」
         self._region_count_last = 0
@@ -324,6 +331,7 @@ class MainWindow(QMainWindow):
         # 框选文字区域
         ui.btn_select_region.toggled.connect(self._on_region_mode_toggled)
         ui.label_11.region_selected.connect(self._on_region_selected)
+        ui.btn_manual_regions.clicked.connect(self._on_manual_regions)
         ui.btn_region_delete.clicked.connect(self._delete_selected_region)
         ui.btn_region_clear.clicked.connect(self._clear_regions)
         ui.region_list.itemDoubleClicked.connect(self._edit_region)
@@ -787,6 +795,105 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 框选文字区域（手写 / 打印混排）
     # ------------------------------------------------------------------
+    def _manual_items_for_page(self, page: int) -> list[dict]:
+        """提取当前页由「手动框选…」生成的标注，供再次打开对话框恢复编辑。"""
+        items: list[dict] = []
+        for region in self._regions:
+            if self._manual_regions.get(id(region)) is not region or region.page != page:
+                continue
+            items.append({
+                "kind": "line" if region.valign == "bottom" else "box",
+                "x": region.x,
+                "y": region.y,
+                "w": region.w,
+                "h": region.h,
+                "text": region.text,
+                "color": region.color or "",
+            })
+        return items
+
+    def _on_manual_regions(self) -> None:
+        """整页手动框选：一次画出多个文本框 / 横线基线并逐框填写内容。
+
+        只替换当前页由本窗口生成的手动标注；文档底图导入时自动识别出的
+        高亮 / 表格填空区域原样保留（规避 PR #4 中手动区域非空时吞掉自动
+        区域、导致底图已擦字却无手写内容的问题）。
+        """
+        from ..core.models import parse_color
+        from .manual_region_dialog import ManualRegionDialog, next_color
+
+        page = self._preview_index + 1
+        bg_path = self._ui.lineEdit_2.text().strip()
+        # 多页文档底图：lineEdit_2 始终是首页路径，必须按预览页取对应底图，
+        # 否则会在第 2 页上对着第 1 页画框，坐标与页面内容全错位。
+        if self._doc_pages and 0 <= self._preview_index < len(self._doc_pages):
+            bg_path = self._doc_pages[self._preview_index]
+        if not (bg_path and Path(bg_path).is_file()):
+            QMessageBox.information(self, "手动框选", "请先选择有效的背景图片。")
+            return
+        try:
+            with Image.open(bg_path) as bg:
+                bw, bh = bg.size
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "手动框选", f"读取背景图片失败：{exc}")
+            return
+        line_height = max(
+            24, self._int_of(self._ui.lineEdit_9, 36)
+            + self._int_of(self._ui.lineEdit_8, 48)
+        )
+        grid = self._grid_from_ui() if self._ui.checkBox_grid.isChecked() else None
+        existing = self._manual_items_for_page(page)
+        dlg = ManualRegionDialog(
+            self,
+            page_path=bg_path,
+            page_label=f"第 {page} 页",
+            items=existing,
+            line_height=line_height,
+            grid=grid,
+        )
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        items = dlg.items
+        used_colors = [str(item.get("color") or "") for item in items]
+        new_regions: list[TextRegion] = []
+        for item in items:
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            color = str(item.get("color") or "")
+            try:
+                parse_color(color)
+            except ValueError:
+                color = next_color(used_colors)
+                used_colors.append(color)
+            x = max(0, min(int(item.get("x") or 0), max(0, bw - 8)))
+            y = max(0, min(int(item.get("y") or 0), max(0, bh - 8)))
+            w = max(8, min(int(item.get("w") or 8), bw - x))
+            h = max(8, min(int(item.get("h") or 8), bh - y))
+            new_regions.append(
+                TextRegion(
+                    x=x, y=y, w=w, h=h,
+                    text=text,
+                    role_id=0,
+                    page=page,
+                    color=color,
+                    valign="bottom" if item.get("kind") == "line" else "top",
+                )
+            )
+        if items and not new_regions:
+            QMessageBox.information(self, "手动框选", "请至少在其中一个框内填写文字。")
+            return
+        kept = [
+            r for r in self._regions
+            if not (self._manual_regions.get(id(r)) is r and r.page == page)
+        ]
+        self._regions = kept + new_regions
+        for region in new_regions:
+            self._manual_regions[id(region)] = region
+        self._cancel_region_edit()
+        self._refresh_region_list()
+        self._preview_timer.start()
+
     def _on_region_mode_toggled(self, checked: bool) -> None:
         """预览区进入 / 退出框选模式。"""
         self._ui.label_11.set_region_mode(checked)
@@ -877,6 +984,22 @@ class MainWindow(QMainWindow):
             return f"{base}（{hl_name}）" if hl_name else base
         return "打印" if region.printed else "手写"
 
+    @staticmethod
+    def _region_color_icon(color: str) -> QtGui.QIcon | None:
+        """区域列表里的墨色小色块（与手动框选画布色块、手写墨色一致）。"""
+        from ..core.models import parse_color
+        from PySide6.QtWidgets import QApplication
+
+        if QApplication.instance() is None:
+            return None
+        try:
+            r, g, b = parse_color(color)
+        except ValueError:
+            return None
+        pix = QtGui.QPixmap(12, 12)
+        pix.fill(QtGui.QColor(r, g, b))
+        return QtGui.QIcon(pix)
+
     def _refresh_region_list(self) -> None:
         """刷新区域列表（红框不再常驻，仅悬浮列表项时临时高亮）。"""
         from PySide6.QtWidgets import QListWidgetItem
@@ -894,8 +1017,18 @@ class MainWindow(QMainWindow):
                 f"{table}{i}. {style}{page} {len(region.text)}字 "
                 f"({region.x},{region.y} {region.w}×{region.h}){tag}"
             )
+            tips: list[str] = []
             if region.has_overrides():
-                item.setToolTip("包含独立自定义排版/扰动/颜色/边距覆盖项")
+                tips.append("包含独立自定义排版/扰动/颜色/边距覆盖项")
+            if region.color:
+                icon = self._region_color_icon(region.color)
+                if icon is not None:
+                    item.setIcon(icon)
+                tips.append(f"墨色：{region.color}")
+            if region.valign == "bottom":
+                tips.append("文字贴住框底基线（横线区域）")
+            if tips:
+                item.setToolTip("\n".join(tips))
             lst.addItem(item)
         lst.blockSignals(False)
         # 组头计数：文字区域（N）；首次生成区域时自动展开该组（对齐 Rust 默认策略）。
@@ -1052,6 +1185,7 @@ class MainWindow(QMainWindow):
         if not self._regions:
             return
         self._regions.clear()
+        self._manual_regions.clear()
         self._editing_row = None
         self._ui.label_11.end_region_edit()
         self._show_region_highlight(None)
@@ -1156,6 +1290,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "选择背景", start_dir, "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
         if path:
             self._doc_pages = None
+            self._manual_regions.clear()
             self._ui.lineEdit_14.clear()
             self._ui.lineEdit_2.setText(path)
             self._background_dpi = 300.0
@@ -1173,6 +1308,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "生成空白纸张失败", str(exc))
             return
         self._doc_pages = None
+        self._manual_regions.clear()
         self._ui.lineEdit_14.clear()
         self._ui.lineEdit_2.setText(str(path))
         # setText 触发 _sync_doc_state 重置为 300，随后写入纸张自身 DPI
@@ -1256,6 +1392,7 @@ class MainWindow(QMainWindow):
                 )
                 self._ui.lineEdit_2.setText(final_pages[0])
                 self._regions = []
+                self._manual_regions.clear()
                 self._editing_row = None
                 self._ui.label_11.end_region_edit()
                 self._show_region_highlight(None)
@@ -1269,6 +1406,7 @@ class MainWindow(QMainWindow):
                 self._ui.lineEdit_2.setText(str(pages[0]))
                 self._sync_detected_roles(regions)
                 self._regions = regions
+                self._manual_regions.clear()
                 self._editing_row = None
                 self._ui.label_11.end_region_edit()
                 self._show_region_highlight(None)
@@ -1295,6 +1433,7 @@ class MainWindow(QMainWindow):
             self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
             self._ui.lineEdit_2.setText(str(pages[0]))
             self._regions = []
+            self._manual_regions.clear()
             self._editing_row = None
             self._ui.label_11.end_region_edit()
             self._show_region_highlight(None)
@@ -2202,6 +2341,7 @@ class MainWindow(QMainWindow):
                     margin_left=round(r.margin_left * scale) if r.margin_left is not None else None,
                     margin_right=round(r.margin_right * scale) if r.margin_right is not None else None,
                     table_index=r.table_index,
+                    valign=r.valign,
                 )
             )
         return preview
