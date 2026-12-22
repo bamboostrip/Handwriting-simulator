@@ -84,7 +84,7 @@ def is_highlight_pixel(r: int, g: int, b: int) -> bool:
     diff = mx - mn
     if diff < 30:  # 灰度差不足，排除黑白灰背景与文字抗锯齿
         return False
-    if mx < 90:  # 亮度不足，排除深色文字
+    if mx < 120:  # 亮度不足，排除深色文字与深色插画描边
         return False
     if diff / mx < 0.20:  # 饱和度不足
         return False
@@ -98,7 +98,7 @@ def _highlight_mask(arr: np.ndarray) -> np.ndarray:
     diff = mx - mn
     with np.errstate(divide="ignore", invalid="ignore"):
         sat = np.where(mx > 0, diff / np.maximum(mx, 1), 0.0)
-    return (diff >= 30) & (mx >= 90) & (sat >= 0.20)
+    return (diff >= 30) & (mx >= 120) & (sat >= 0.20)
 
 
 # ---------------------------------------------------------------------------
@@ -139,8 +139,45 @@ class BoundingBox:
         )
 
 
-def detect_highlight_boxes(img: Image.Image | np.ndarray) -> list[BoundingBox]:
-    """检测图像中的高亮区域包围盒（8 邻域连通 + 噪声过滤 + 相邻合并）。"""
+def detect_highlight_boxes(
+    img: Image.Image | np.ndarray,
+    text_boxes: Sequence[tuple[float, float, float, float]] | None = None,
+) -> list[BoundingBox]:
+    """检测图像中的高亮区域包围盒（8 邻域连通 + 噪声过滤 + 相邻合并）。
+
+    ``text_boxes`` 给出页面上文字字符的矩形 ``(x0, y0, x1, y1)`` 时，只保留
+    **盖住了至少一个字符**或**呈行带形状**的高亮块：荧光笔的作用是标记文字，
+    而版面里的金色 logo、彩色校徽/印章同样是高饱和浅色块，仅靠颜色无法区分，
+    否则会被当成高亮整块擦白，导致导出的 PDF 底图里图案凭空消失。
+    """
+    boxes = _detect_highlight_boxes_raw(img)
+    if text_boxes is None:
+        return boxes
+    arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+    page_height = arr.shape[0]
+    padded = [
+        (x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0) for x0, y0, x1, y1 in (text_boxes or [])
+    ]
+    kept: list[BoundingBox] = []
+    for box in boxes:
+        # 1) 盖住了文字：荧光笔的本职用法（短词/单字高亮也靠此保留）
+        if any(
+            box.min_x <= x1 and box.max_x >= x0 and box.min_y <= y1 and box.max_y >= y0
+            for x0, y0, x1, y1 in padded
+        ):
+            kept.append(box)
+            continue
+        # 2) 没盖住文字，但形状是行带（空白处的高亮标记）：
+        #    logo / 徽标 / 插图是紧凑色块，用宽高比与页高占比排除。
+        width = box.width()
+        height = box.height()
+        if height > 0 and width / height >= 2.8 and height <= page_height * 0.15:
+            kept.append(box)
+    return kept
+
+
+def _detect_highlight_boxes_raw(img: Image.Image | np.ndarray) -> list[BoundingBox]:
+    """纯颜色/形状检测（不做文字覆盖判定），供内部与测试使用。"""
     arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     height, width = arr.shape[:2]
     if width == 0 or height == 0:
@@ -320,14 +357,26 @@ def _is_wrap_pair(a: BoundingBox, b: BoundingBox, chars: list[ExtractedChar]) ->
     return not any(in_band(c, lower) and c.max_x < lower_left for c in chars)
 
 
-def erase_highlight_boxes(img: Image.Image | np.ndarray, boxes: list[BoundingBox]) -> None:
+def erase_highlight_boxes(
+    img: Image.Image | np.ndarray,
+    boxes: list[BoundingBox],
+    *,
+    scope_boxes: list[BoundingBox] | None = None,
+) -> None:
     """在图像上将高亮矩形区域及残留高亮像素抹白为纯白 #FFFFFF（就地修改）。
+
+    ``boxes`` 整框抹白；``scope_boxes`` 只限定「残留高亮像素」的清理范围
+    （默认同 ``boxes``）。表内高亮不整框擦白（保表格线），但仍需清理残留，
+    故调用方会把它单独传进 ``scope_boxes``。
+
+    残留清理必须限定在检测框附近：全页扫描同色像素会把版面里同色系的正常图形
+    （金色 logo、彩色插图、校徽）一并抹白。
 
     接受 PIL Image（就地 putpixel 等价修改）或 numpy 数组（就地切片赋值）。
     """
     if isinstance(img, Image.Image):
         arr = np.asarray(img.convert("RGB")).copy()
-        erase_highlight_boxes(arr, boxes)
+        erase_highlight_boxes(arr, boxes, scope_boxes=scope_boxes)
         img.paste(Image.fromarray(arr), (0, 0))
         return
 
@@ -339,8 +388,20 @@ def erase_highlight_boxes(img: Image.Image | np.ndarray, boxes: list[BoundingBox
         y0 = min(b.min_y, height - 1)
         y1 = min(b.max_y, height - 1)
         arr[y0:y1 + 1, x0:x1 + 1] = 255
-    # 整页残留高亮像素也抹白（消除边缘溢色）
-    residual = _highlight_mask(arr)
+
+    scope = boxes if scope_boxes is None else scope_boxes
+    if not scope:
+        return
+    # 只在检测框外扩几像素的范围内清理残留高亮（消除边缘溢色）
+    near = np.zeros((height, width), dtype=bool)
+    pad = 4
+    for b in scope:
+        y0 = max(0, b.min_y - pad)
+        y1 = min(height - 1, b.max_y + pad)
+        x0 = max(0, b.min_x - pad)
+        x1 = min(width - 1, b.max_x + pad)
+        near[y0:y1 + 1, x0:x1 + 1] = True
+    residual = _highlight_mask(arr) & near
     arr[residual] = 255
 
 
@@ -391,7 +452,7 @@ def _partition_highlight_boxes(
     """按表格外包围矩形把高亮框分流为 (表内, 表外)。
 
     表内框不整框擦白（保表格线）、不生成区域；其残留高亮像素由
-    erase_highlight_boxes 内的整页像素过滤步骤一并清除。
+    erase_highlight_boxes 内的检测框邻域清理步骤一并清除。
     判定用「框完整落在表内」（2px 容差）而非相交：表格线就在高亮框边界上，
     相交判定会把紧贴表格的高亮整框擦白，连带抹掉那一条表格线。
     """
@@ -1227,20 +1288,24 @@ def pdf_to_images_with_regions(
                 exclude_rects=table_result.cell_rects,
             )
 
-            # 4. 高亮色块分区：表内框不整框擦白（保表格线）、不生成区域，
-            #    其残留高亮像素由 erase_highlight_boxes 内的整页像素过滤步骤一并清除。
+            # 4. 高亮色块分区：按文字覆盖/行带形状排除彩色 logo、校徽等紧凑图形；
+            #    表内框不整框擦白（保表格线）、不生成区域，其残留高亮由
+            #    erase_highlight_boxes 按检测框邻域一并清除。
             #    先按表格分流再换行合并：表内对角相邻的单元格高亮天然满足
             #    行尾/行首签名，若先合并会逃逸表格分流、整框擦白时抹掉表格线；
             #    而两个都不被表格包含的框其并集必不被包含，故对纯表外合并而言
             #    两种顺序等价。
-            highlight_boxes = detect_highlight_boxes(arr)
+            highlight_boxes = detect_highlight_boxes(
+                arr,
+                [(c.min_x, c.min_y, c.max_x, c.max_y) for c in page_chars],
+            )
             _in_table, normal_boxes = _partition_highlight_boxes(
                 highlight_boxes, table_result.outer_rects
             )
             # 换行签名合并：规则 3 要求水平重叠 ≥40%，「句子从行中开始、下一行
             # 行首结束」的两行条纹零重叠会被切成上下两块，这里按行尾/行首签名补合
             normal_boxes = merge_wrap_line_boxes(normal_boxes, page_chars)
-            erase_highlight_boxes(arr, normal_boxes)
+            erase_highlight_boxes(arr, normal_boxes, scope_boxes=highlight_boxes)
 
             # 5. 表外高亮框 → 区域（原逻辑不变），表格区域按行主序排在前面
             page_regions = combine_page_regions_with_role_map(
