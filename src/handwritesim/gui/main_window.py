@@ -36,6 +36,7 @@ from ..core.models import (
 )
 from ..core.grid import GridLayout, detect_grid
 from ..core import doc_render
+from ..core import paper
 from ..core import presets
 from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragraphs, _is_chinese_heading, has_docx_highlights
 from .role_manager import RoleManagerDialog, role_background
@@ -49,6 +50,7 @@ from ..core.updater import (
 )
 from .about_dialog import AboutDialog, CheckUpdateWorker
 from .region_dialog import RegionDialog
+from .paper_dialog import BlankPaperDialog
 from .update_dialog import UpdateDialog
 from .workers import RenderWorker
 from .ui import (
@@ -202,6 +204,8 @@ class MainWindow(QMainWindow):
         self._editing_row: int | None = None
         # 文档底图：导入的 PDF/DOCX 打印预览逐页 PNG（None = 未使用）
         self._doc_pages: list[str] | None = None
+        # 当前背景对应的 DPI（PDF 导出按此换算物理页面尺寸；普通图片沿用 300）
+        self._background_dpi: float = 300.0
         # 预览分辨率上限：fast 引擎全分辨率渲染已足够快（约 0.15s/页），
         # 上限设高使常见信纸（如 2480 宽）预览与原始程序一样全分辨率渲染，
         # 避免降采样导致笔画变细碎裂、扰动后发丑；仅对超大背景兜底降采样。
@@ -279,6 +283,7 @@ class MainWindow(QMainWindow):
         ui.pushButton_2.clicked.connect(self._choose_background)
         ui.pushButton_8.clicked.connect(self._import_document)
         ui.btn_import_markdown.clicked.connect(self._import_markdown)
+        ui.btn_blank_paper.clicked.connect(self._generate_blank_paper)
         # 手动改背景路径时自动失效文档底图状态
         ui.lineEdit_2.textChanged.connect(self._sync_doc_state)
         ui.lineEdit_2.textChanged.connect(self._on_background_changed)
@@ -1153,6 +1158,29 @@ class MainWindow(QMainWindow):
             self._doc_pages = None
             self._ui.lineEdit_14.clear()
             self._ui.lineEdit_2.setText(path)
+            self._background_dpi = 300.0
+
+    def _generate_blank_paper(self) -> None:
+        """生成自定义空白纸张并设为当前背景（同时记录纸张 DPI 供导出）。"""
+        dialog = BlankPaperDialog(self)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        style = dialog.get_style()
+        out_dir = Path(self._out_dir) / ".preview_cache" / "papers"
+        try:
+            path = paper.write_paper(style, out_dir)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "生成空白纸张失败", str(exc))
+            return
+        self._doc_pages = None
+        self._ui.lineEdit_14.clear()
+        self._ui.lineEdit_2.setText(str(path))
+        # setText 触发 _sync_doc_state 重置为 300，随后写入纸张自身 DPI
+        self._background_dpi = style.dpi
+        self._ui.label_11.end_region_edit()
+        self._show_region_highlight(None)
+        self._refresh_region_list()
+        self._preview_timer.start()
 
     # ------------------------------------------------------------------
     # 文档底图（PDF / Word 打印预览）
@@ -1222,6 +1250,7 @@ class MainWindow(QMainWindow):
                     for rp, p in zip(raw_pages, pages)
                 ]
                 self._doc_pages = final_pages
+                self._background_dpi = 200.0
                 self._ui.lineEdit_14.setText(
                     f"{Path(path).name}（{len(final_pages)} 页，完整底图）"
                 )
@@ -1235,6 +1264,7 @@ class MainWindow(QMainWindow):
                 return
             elif clicked == btn_extract:
                 self._doc_pages = [str(p) for p in pages]
+                self._background_dpi = 200.0
                 self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
                 self._ui.lineEdit_2.setText(str(pages[0]))
                 self._sync_detected_roles(regions)
@@ -1261,6 +1291,7 @@ class MainWindow(QMainWindow):
                 return
         else:
             self._doc_pages = [str(p) for p in pages]
+            self._background_dpi = 200.0
             self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
             self._ui.lineEdit_2.setText(str(pages[0]))
             self._regions = []
@@ -1305,6 +1336,9 @@ class MainWindow(QMainWindow):
         if self._doc_pages and self._ui.lineEdit_2.text().strip() != self._doc_pages[0]:
             self._doc_pages = None
             self._ui.lineEdit_14.clear()
+        if not self._doc_pages:
+            # 手动改选普通背景图片：DPI 回到模型默认 300（空白纸张/文档底图在设置路径后覆盖）
+            self._background_dpi = 300.0
 
     # ------------------------------------------------------------------
     # 参数收集（界面 -> 模型）
@@ -1321,6 +1355,7 @@ class MainWindow(QMainWindow):
         # 文档多页底图：仅当背景仍指向文档首页时生效（手动改背景即失效）
         if self._doc_pages and p.background_path == self._doc_pages[0]:
             p.background_pages = list(self._doc_pages)
+        p.background_dpi = self._background_dpi
         p.red, p.green, p.blue = self._color_of(ui.lineEdit_10, (0, 0, 0))
         p.word_spacing = self._int_of(ui.lineEdit_7, p.word_spacing)
         p.word_spacing_sigma = self._float_of(ui.spinBox, p.word_spacing_sigma)
@@ -1760,6 +1795,8 @@ class MainWindow(QMainWindow):
             ui.textEdit.setPlainText(p.text)
         ui.lineEdit.setText(p.font_path)
         ui.lineEdit_2.setText(p.background_path)
+        # setText 可能触发 _sync_doc_state 重置为 300，故在其后回填预设的 DPI
+        self._background_dpi = float(p.background_dpi)
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
         ui.spinBox.setValue(float(p.word_spacing_sigma))

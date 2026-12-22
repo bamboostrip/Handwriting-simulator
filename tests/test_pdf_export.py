@@ -98,6 +98,33 @@ def test_save_pdf_page_size_at_300dpi(tmp_path: Path) -> None:
     assert h == pytest.approx(300 * 72.0 / 300.0)
 
 
+def test_save_pdf_uses_background_dpi(tmp_path: Path) -> None:
+    """A4 200 DPI 底图按 200 DPI 导出，物理尺寸保持 A4（约 595.28×841.92 pt）。"""
+    bg = tmp_path / "a4_200.png"
+    Image.new("RGB", (1654, 2339), "white").save(bg)
+    params = _params(tmp_path, "DPI 传递测试")
+    params.background_path = str(bg)
+    params.background_dpi = 200.0
+    out = tmp_path / "out_200.pdf"
+    HandwritingEngine(seed=1).save_pdf(params, out)
+    (images, media_box), = _open_pdf(out)
+    assert images[0].size == (1654, 2339)
+    w, h = float(media_box[2]), float(media_box[3])
+    assert w == pytest.approx(595.28, abs=0.5)
+    assert h == pytest.approx(841.92, abs=0.5)
+
+
+def test_save_pdf_explicit_dpi_overrides_background_dpi(tmp_path: Path) -> None:
+    """显式传入 dpi 时覆盖 params.background_dpi（向后兼容）。"""
+    params = _params(tmp_path, "显式 DPI 覆盖")
+    params.background_dpi = 200.0
+    out = tmp_path / "out_150.pdf"
+    HandwritingEngine(seed=1).save_pdf(params, out, dpi=150.0)
+    (_, media_box), = _open_pdf(out)
+    assert float(media_box[2]) == pytest.approx(400 * 72.0 / 150.0)
+    assert float(media_box[3]) == pytest.approx(300 * 72.0 / 150.0)
+
+
 def test_save_pdf_paragraphs_multipage(tmp_path: Path) -> None:
     """段落路径的多页文本也能导出 PDF。"""
     params = _params(tmp_path, "占位")

@@ -7,6 +7,7 @@ GUI 与 CLI 均复用本模块。
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 from typing import Callable, Iterator
@@ -56,17 +57,22 @@ class HandwritingEngine:
         self,
         params: HandwritingParams,
         out_path: str | Path,
-        dpi: float = 300.0,
+        dpi: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> Path:
         """将全部手写页导出为 PDF（位图层方案）。
 
-        与 Rust 版 printpdf 导出一致：页物理尺寸 = 像素 @ dpi（默认 300 DPI）；
+        与 Rust 版 printpdf 导出一致：页物理尺寸 = 像素 @ dpi；
+        dpi 缺省时取 ``params.background_dpi``（默认 300 DPI），
+        使 200/150 DPI 空白纸张与文档底图按真实物理尺寸导出；
         每页 PNG 以 pHYs DPI 元数据嵌入，img2pdf 无损直嵌（Flate），
         视觉与 PNG 导出逐像素一致。返回输出文件路径。
 
         cancel_check: 可选的协作取消回调；返回 True 时在页间抛出 InterruptedError。
         """
+        dpi = float(params.background_dpi if dpi is None else dpi)
+        if not math.isfinite(dpi) or dpi <= 0:
+            raise ValueError(f"PDF 导出 DPI 必须是正数：{dpi!r}")
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as tmp:

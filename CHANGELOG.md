@@ -11,6 +11,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- **空白纸张生成**：新增无 Qt 依赖的 `core/paper.py`（A4/B5 与横竖版尺寸预设、自定义宽高、底色、横线/方格/竖线/点阵纹路、线色线距与页边距、内容指纹复用，并把 DPI 写入 PNG pHYs 元数据）；GUI「导入素材」组新增「生成空白纸张…」与轻量对话框 `gui/paper_dialog.py`，生成后直接作为当前背景并随预设保存其 DPI。
+- **背景 DPI 字段**：`HandwritingParams.background_dpi`（默认 300，30~1200 范围校验，纳入 JSON 预设；旧预设缺省 300 行为不变），用于把纸张与文档底图的 DPI 传递到 PDF 导出。
+
 ### Changed
 
 - **Qt 绑定由 PyQt6 迁移至 PySide6**：全部 `PyQt6` 导入改为 `PySide6`，信号声明 `pyqtSignal` 改为 `Signal`；运行时依赖由 `PyQt6>=6.6` 改为 `PySide6-Essentials>=6.11,<6.12`（锁定 6.11.3：支持 Python 3.14、保留 macOS 13+ 与 Windows/Linux 平台矩阵，不引入 WebEngine 等 Addons；6.12+ 的 macOS 下限为 14+）；`HandWriteSim.spec` 适配 PySide6 的包布局与模块名，保持原有插件裁剪与行为不变。
@@ -19,6 +24,8 @@
 
 ### Fixed
 
+- **PDF 导出 DPI 传递**：`HandwritingEngine.save_pdf` 的 `dpi` 缺省取 `params.background_dpi`（显式传入仍可覆盖）；GUI 在生成空白纸张、导入文档底图（200 DPI）与回填预设时同步记录背景 DPI，修复 A4 200/150 DPI 底图按默认 300 DPI 导出导致物理页面缩小为约 2/3 / 1/2 的问题。
+- **高亮误擦彩色 logo / 校徽**：亮度下限 90→120，`detect_highlight_boxes` 支持页面字符框，仅保留盖住文字或呈行带形状的高亮并排除紧凑色块；`erase_highlight_boxes` 的残留清理限定在检测框外扩 4px 邻域（不再全页扫描同色像素），表内高亮残留通过 `scope_boxes` 保留清理能力。新增单元测试与带文本层 PDF 端到端回归。
 - **关闭窗口/退出时后台线程崩溃**：PySide6 下解释器退出时析构仍在运行的 `QThread` 会触发 Qt `qFatal`。更新检查与更新下载 worker 改为守护线程（保留原 `start`/`cancel`/`isRunning`/`wait` 与 Qt 信号接口，可置位取消事件跳过后续备用源），渲染/导出 `RenderWorker` 支持页间协作取消；关闭窗口时取消并有界等待（2s），当前页渲染超过宽限期则**暂缓关闭**（不再硬退出），线程结束后自动关闭；停顿片刻后再次关闭视为放弃等待，紧随暂缓的重复点击（如界面卡住期间的补点）则被忽略；暂缓期间迟到的更新检查结果也不再弹提示，放弃等待后入口层不再重复整段宽限期。硬退出只保留在入口层 `app.main`（库代码不再调用 `os._exit`，避免嵌入 pytest 等宿主时把整个会话静默截断），并以可区分的退出码（3）和 stderr 告警标明「被迫终止」；宽限期内未结束的线程被登记保活（挂接前已结束的立即解除并断开一次性槽），窗口随后被回收也不会在运行中被析构。新增子进程级退出回归（更新检查阻塞中关窗、慢页暂缓关闭、渲染线程不响应取消、宿主 pytest 会话不被截断）与协作取消单测；`tests/conftest.py` 隔离测试期启动更新检查、把测试进程内的 `os._exit` 换成显式失败、只释放用例期间新建的顶层窗口（消除 PySide6 下隐藏窗口残留导致的套件变慢，且不误清理夹具共享的窗口）；`tests/test_preview_label.py` 改用 6 参 `QMouseEvent` 构造，消除 Qt 6.12 弃用告警。
 
 ## [0.6.3] - 2026-12-18
