@@ -1336,8 +1336,9 @@ class MainWindow(QMainWindow):
         if self._doc_pages and self._ui.lineEdit_2.text().strip() != self._doc_pages[0]:
             self._doc_pages = None
             self._ui.lineEdit_14.clear()
-        if not self._doc_pages:
-            # 手动改选普通背景图片：DPI 回到模型默认 300（空白纸张/文档底图在设置路径后覆盖）
+        if not self._doc_pages and not self._applying_params:
+            # 手动改选普通背景图片：DPI 回到模型默认 300
+            #（空白纸张/文档底图在设置路径后覆盖；预设回填由 _apply_params_impl 统一写入）
             self._background_dpi = 300.0
 
     # ------------------------------------------------------------------
@@ -1794,9 +1795,8 @@ class MainWindow(QMainWindow):
         elif p.text:
             ui.textEdit.setPlainText(p.text)
         ui.lineEdit.setText(p.font_path)
-        ui.lineEdit_2.setText(p.background_path)
-        # setText 可能触发 _sync_doc_state 重置为 300，故在其后回填预设的 DPI
         self._background_dpi = float(p.background_dpi)
+        ui.lineEdit_2.setText(p.background_path)
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
         ui.spinBox.setValue(float(p.word_spacing_sigma))

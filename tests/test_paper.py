@@ -166,11 +166,16 @@ def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path, monkeypatch) -> None:
     win._choose_background()
     assert win.collect_params().background_dpi == 300.0
 
-    # 从预设回填 150 DPI
+    # 从预设回填 150 DPI；回填期间的 textChanged 不得把 DPI 覆盖回 300
     p = win.collect_params()
     p.background_dpi = 150.0
     win.apply_params(p)
     assert win.collect_params().background_dpi == 150.0
+    win._applying_params = True
+    win._background_dpi = 150.0
+    win._sync_doc_state()
+    assert win._background_dpi == 150.0
+    win._applying_params = False
 
 
 def test_gui_document_import_sets_200_dpi(qapp, tmp_path, monkeypatch) -> None:
