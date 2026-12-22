@@ -94,6 +94,77 @@ def test_detect_highlight_boxes_and_erase() -> None:
     assert (out[150:170, 200:280] == 255).all()
 
 
+def test_highlight_pixel_excludes_dark_saturated_color() -> None:
+    """深色高饱和插画/描边（如深红印章）不应被当作高亮底色。"""
+    assert not is_highlight_pixel(110, 20, 20)
+    assert not is_highlight_pixel(30, 90, 110)
+    assert is_highlight_pixel(255, 255, 0)
+    assert is_highlight_pixel(100, 180, 255)
+
+
+def test_detect_highlight_boxes_rejects_compact_logos_with_text_boxes() -> None:
+    """金色 logo / 彩色校徽是紧凑色块，不是高亮；只保留盖住文字或呈行带的框。"""
+    arr = np.full((600, 400, 3), 255, dtype=np.uint8)
+    # 金色镂空徽标（87x47，紧凑图案）
+    arr[80:127, 100:187] = (218, 165, 32)
+    arr[85:122, 105:182] = 255
+    arr[95:112, 115:175] = (218, 165, 32)
+    # 蓝色校徽（65x65，紧凑图案）
+    arr[80:145, 250:315] = (30, 100, 200)
+    arr[85:140, 255:310] = 255
+    arr[105:120, 270:295] = (30, 100, 200)
+    # 真实高亮行带（100x30）与带内文字
+    arr[400:430, 50:150] = (255, 255, 0)
+    arr[408:422, 60:70] = 0
+    arr[408:422, 80:90] = 0
+    img = Image.fromarray(arr)
+    text_boxes = [
+        (60.0, 408.0, 70.0, 422.0),
+        (80.0, 408.0, 90.0, 422.0),
+        (320.0, 90.0, 360.0, 110.0),  # 页眉正文，与徽标不重叠
+    ]
+
+    boxes = detect_highlight_boxes(img, text_boxes)
+    assert len(boxes) == 1, f"只应检出真实高亮框，实际 {boxes}"
+    assert (boxes[0].min_x, boxes[0].min_y, boxes[0].max_x, boxes[0].max_y) == (50, 400, 149, 429)
+    assert boxes[0].highlight == "yellow"
+
+    # 不传 text_boxes 时保持旧 API 行为不变
+    assert len(detect_highlight_boxes(img)) >= 2
+
+
+def test_dense_text_highlight_survives_detection() -> None:
+    """高亮上覆盖密集文字时连通域填充率会下降，不应被图案填充率过滤误杀。"""
+    arr = np.full((300, 400, 3), 255, dtype=np.uint8)
+    arr[60:90, 50:150] = (255, 255, 0)
+    text_boxes = []
+    for y in range(63, 88, 7):
+        for x in range(53, 148, 9):
+            arr[y:y + 5, x:x + 7] = 0
+            text_boxes.append((float(x), float(y), float(x + 7), float(y + 5)))
+    boxes = detect_highlight_boxes(Image.fromarray(arr), text_boxes)
+    assert len(boxes) == 1
+    assert (boxes[0].min_x, boxes[0].min_y, boxes[0].max_x, boxes[0].max_y) == (50, 60, 149, 89)
+
+
+def test_erase_highlight_boxes_scopes_residual_cleanup() -> None:
+    """残留清理只在高亮框附近进行，不能抹掉页面别处的同色 logo。"""
+    arr = np.full((300, 400, 3), 255, dtype=np.uint8)
+    # 高亮框 + 框外 2px 溢色
+    arr[60:90, 50:150] = (255, 255, 0)
+    arr[58:60, 60:140] = (255, 255, 0)
+    # 页面另一处的金色 logo（同色系高饱和图案）
+    arr[10:50, 250:320] = (218, 165, 32)
+    arr[15:45, 255:315] = 255
+    arr[25:35, 270:300] = (218, 165, 32)
+
+    box = BoundingBox(50, 60, 149, 89, "yellow")
+    erase_highlight_boxes(arr, [box])
+
+    assert (arr[58:90, 50:150] == 255).all(), "高亮框及近处溢色应被清白"
+    assert (arr[25:35, 270:300] == (218, 165, 32)).all(), "远处同色 logo 必须保留"
+
+
 def test_merge_four_consecutive_line_highlight_boxes() -> None:
     """4 行间距 25px 的连续同色高亮框应合并为 1 个段落包围盒。"""
     boxes = [BoundingBox(100, 50 + i * 45, 400, 70 + i * 45, "yellow") for i in range(4)]
@@ -411,6 +482,74 @@ def test_pdf_to_images_with_regions_end_to_end(tmp_path) -> None:
     assert (out0[150:170, 200:320] == 255).all()
     out1 = np.asarray(Image.open(paths[1]).convert("RGB"))
     assert (out1[100:140, 80:300] == 255).all()
+
+
+def _make_logo_and_highlight_pdf(path) -> str:
+    """构造带文本层、彩色徽标和真实高亮的 PDF（72 dpi，页面 612x792）。"""
+    content = (
+        b"q\n"
+        # 金色镂空 logo：图像坐标 x 72..150, y 52..92（78x40，紧凑色块）
+        b"0.855 0.647 0.125 rg 72 700 78 40 re f\n"
+        b"1 1 1 rg 76 704 70 32 re f\n"
+        b"0.855 0.647 0.125 rg 90 712 40 16 re f\n"
+        # 蓝色校徽：图像坐标 x 200..256, y 36..92（56x56，紧凑色块）
+        b"0.118 0.392 0.784 rg 200 700 56 56 re f\n"
+        b"1 1 1 rg 204 704 48 48 re f\n"
+        b"0.118 0.392 0.784 rg 215 718 26 20 re f\n"
+        # 黄色高亮行带：图像坐标 x 72..372, y 164..192
+        b"1 1 0 rg 72 600 300 28 re f\n"
+        b"Q\n"
+        b"BT /F1 10 Tf 330 715 Td (Header) Tj ET\n"
+        b"BT /F1 12 Tf 80 608 Td (Please write here) Tj ET\n"
+    )
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R"
+        b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs)+1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(bytes(out))
+    doc.save(str(path))
+    doc.close()
+    return str(path)
+
+
+def test_pdf_to_images_with_regions_preserves_colored_logo(tmp_path) -> None:
+    """真实 PDF 导入：金色 logo / 蓝色校徽必须保留，不被误当高亮擦白或生成区域。"""
+    pdf = _make_logo_and_highlight_pdf(tmp_path / "logo_and_highlight.pdf")
+    paths, regions = pdf_to_images_with_regions(pdf, tmp_path / "out", dpi=72)
+
+    assert len(paths) == 1
+    assert len(regions) == 1, f"只应为真实高亮生成 1 个区域，实际 {regions}"
+    assert regions[0].highlight == "yellow"
+
+    out = np.asarray(Image.open(paths[0]).convert("RGB"))
+    # 徽标内部实心块仍为原色
+    gold = np.array([218, 165, 32])
+    blue = np.array([30, 100, 200])
+    assert np.any((np.abs(out[64:78, 92:128].astype(int) - gold) < 20).all(axis=-1)), (
+        "金色 logo 不应被擦白"
+    )
+    assert np.any((np.abs(out[56:74, 217:239].astype(int) - blue) < 20).all(axis=-1)), (
+        "蓝色校徽不应被擦白"
+    )
+    # 真实高亮（含文字）被完整擦白
+    assert (out[164:192, 72:372] == 255).all(), "真实高亮区域必须被擦白"
 
 
 def test_doc_render_preserves_raw_page_images(tmp_path) -> None:
