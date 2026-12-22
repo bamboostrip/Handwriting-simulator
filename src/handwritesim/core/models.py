@@ -268,6 +268,7 @@ class HandwritingParams:
     # 多页文档背景（如导入的 PDF/DOCX 打印预览，每页一张）；
     # 为空时所有页使用 background_path 单张背景
     background_pages: list[str] | None = None
+    background_dpi: float = 300.0  # 背景对应的 DPI；PDF 导出按此换算物理页面尺寸
     text: str = ""
     paragraphs: list[Paragraph] | None = None  # 非空时启用段落渲染
     regions: list[TextRegion] | None = None    # 非空时在框选矩形内渲染（可与主文字并存）
@@ -645,6 +646,9 @@ class HandwritingParams:
                 self.ink.validate()
             except ValueError as exc:
                 raise self.ValidationError(str(exc)) from exc
+        _check_number(self.background_dpi, "background_dpi")
+        if not 30.0 <= float(self.background_dpi) <= 1200.0:
+            raise self.ValidationError("background_dpi 必须在 30~1200 之间")
         if not isinstance(self.sdt_enabled, bool):
             raise self.ValidationError("sdt_enabled 必须是布尔值")
         if not isinstance(self.sdt_pack_path, str):
@@ -718,7 +722,7 @@ class HandwritingParams:
 
     # 预设仅保存排版参数，不含文本内容（text/paragraphs/regions 不属于预设范围）
     _PRESET_FIELDS: tuple[str, ...] = (
-        "font_path", "background_path",
+        "font_path", "background_path", "background_dpi",
         "font_size", "word_spacing", "line_spacing",
         "left_margin", "right_margin", "top_margin", "bottom_margin",
         "word_spacing_sigma", "line_spacing_sigma", "font_size_sigma",

@@ -1386,6 +1386,12 @@ class Ui_Form(object):
             5, 1, 1, 2,
         )
         body_import.addLayout(grid_file)
+        self.btn_blank_paper = QtWidgets.QPushButton("生成空白纸张…", panel)
+        self.btn_blank_paper.setObjectName("btn_blank_paper")
+        body_import.addWidget(self.btn_blank_paper)
+        body_import.addWidget(
+            _hint_label(panel, "自定义尺寸 / DPI / 底色 / 纹路；导出 PDF 按纸张 DPI 保持物理尺寸")
+        )
 
         # ⑥ 笔迹仿真与版式（默认折叠）：文字颜色 + 排版参数 + 笔画扰动 + 写错字 + 边距
         body_sim = add_section("sim", "笔迹仿真与版式", True).content_layout
