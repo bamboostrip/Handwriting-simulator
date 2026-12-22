@@ -155,15 +155,19 @@ def detect_highlight_boxes(
         return boxes
     arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     page_height = arr.shape[0]
-    padded = [
-        (x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0) for x0, y0, x1, y1 in (text_boxes or [])
-    ]
+    if text_boxes:
+        tx = np.asarray(text_boxes, dtype=np.float64)
+        tx0, ty0, tx1, ty1 = (
+            tx[:, 0] - 2.0, tx[:, 1] - 2.0, tx[:, 2] + 2.0, tx[:, 3] + 2.0
+        )
+    else:
+        tx0 = ty0 = tx1 = ty1 = None
     kept: list[BoundingBox] = []
     for box in boxes:
         # 1) 盖住了文字：荧光笔的本职用法（短词/单字高亮也靠此保留）
-        if any(
-            box.min_x <= x1 and box.max_x >= x0 and box.min_y <= y1 and box.max_y >= y0
-            for x0, y0, x1, y1 in padded
+        if tx0 is not None and np.any(
+            (box.min_x <= tx1) & (box.max_x >= tx0)
+            & (box.min_y <= ty1) & (box.max_y >= ty0)
         ):
             kept.append(box)
             continue
