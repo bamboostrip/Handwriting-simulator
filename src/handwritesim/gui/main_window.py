@@ -796,7 +796,12 @@ class MainWindow(QMainWindow):
     # 框选文字区域（手写 / 打印混排）
     # ------------------------------------------------------------------
     def _manual_items_for_page(self, page: int) -> list[dict]:
-        """提取当前页由「手动框选…」生成的标注，供再次打开对话框恢复编辑。"""
+        """提取当前页由「手动框选…」生成的标注，供再次打开对话框恢复编辑。
+
+        每个 item 附带 ``_source``（原 TextRegion 对象）：对话框内移动标注时
+        该引用随 item 一起保留，重建区域时据此继承逐区域参数；新建标注没有
+        该键，使用默认值。不按序号/几何匹配，避免删框或移框后错配字段。
+        """
         items: list[dict] = []
         for region in self._regions:
             if self._manual_regions.get(id(region)) is not region or region.page != page:
@@ -809,8 +814,25 @@ class MainWindow(QMainWindow):
                 "h": region.h,
                 "text": region.text,
                 "color": region.color or "",
+                "_source": region,
             })
         return items
+
+    def _drop_manual_regions(self) -> bool:
+        """移除手动框选生成的区域并清空跟踪状态（自动识别区域保留）。"""
+        if not self._manual_regions:
+            return False
+        kept = [
+            r for r in self._regions
+            if self._manual_regions.get(id(r)) is not r
+        ]
+        removed = len(kept) != len(self._regions)
+        self._regions = kept
+        self._manual_regions.clear()
+        if removed:
+            self._cancel_region_edit()
+            self._refresh_region_list()
+        return removed
 
     def _on_manual_regions(self) -> None:
         """整页手动框选：一次画出多个文本框 / 横线基线并逐框填写内容。
@@ -861,7 +883,15 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 return default
 
+        from dataclasses import fields as dataclass_fields
+
         used_colors = [str(item.get("color") or "") for item in items]
+        # 逐区域参数（字体/字号/角色/边距/扰动覆盖等）随 item 继承，仅坐标、文字、
+        # 颜色、纵向对齐与页码以本次对话框结果为准；新建标注无 _source 走默认值。
+        inherit_excluded = {"x", "y", "w", "h", "text", "color", "valign", "page"}
+        inherit_fields = [
+            f.name for f in dataclass_fields(TextRegion) if f.name not in inherit_excluded
+        ]
         new_regions: list[TextRegion] = []
         for item in items:
             text = str(item.get("text") or "").strip()
@@ -877,14 +907,19 @@ class MainWindow(QMainWindow):
             y = max(0, min(_as_int(item.get("y"), 0), max(0, bh - 8)))
             w = max(8, min(_as_int(item.get("w"), 8), bw - x))
             h = max(8, min(_as_int(item.get("h"), 8), bh - y))
+            inherited: dict[str, object] = {}
+            source = item.get("_source")
+            if isinstance(source, TextRegion):
+                for name in inherit_fields:
+                    inherited[name] = copy.deepcopy(getattr(source, name))
             new_regions.append(
                 TextRegion(
                     x=x, y=y, w=w, h=h,
                     text=text,
-                    role_id=0,
                     page=page,
                     color=color,
                     valign="bottom" if item.get("kind") == "line" else "top",
+                    **inherited,
                 )
             )
         if items and not new_regions:
@@ -1297,7 +1332,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "选择背景", start_dir, "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
         if path:
             self._doc_pages = None
-            self._manual_regions.clear()
+            self._drop_manual_regions()
             self._ui.lineEdit_14.clear()
             self._ui.lineEdit_2.setText(path)
             self._background_dpi = 300.0
@@ -1315,7 +1350,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "生成空白纸张失败", str(exc))
             return
         self._doc_pages = None
-        self._manual_regions.clear()
+        self._drop_manual_regions()
         self._ui.lineEdit_14.clear()
         self._ui.lineEdit_2.setText(str(path))
         # setText 触发 _sync_doc_state 重置为 300，随后写入纸张自身 DPI
@@ -1940,9 +1975,14 @@ class MainWindow(QMainWindow):
             self._set_paragraphs(p.paragraphs)
         elif p.text:
             ui.textEdit.setPlainText(p.text)
+        old_background = ui.lineEdit_2.text().strip()
         ui.lineEdit.setText(p.font_path)
         self._background_dpi = float(p.background_dpi)
         ui.lineEdit_2.setText(p.background_path)
+        # 预设换背景：_applying_params=True 时 _on_background_changed 会直接返回，
+        # 这里必须显式让旧背景上的手动标注失效，否则旧坐标会被带入新背景。
+        if p.background_path.strip() != old_background:
+            self._drop_manual_regions()
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
         ui.spinBox.setValue(float(p.word_spacing_sigma))

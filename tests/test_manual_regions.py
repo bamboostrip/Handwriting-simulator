@@ -338,7 +338,7 @@ class _FakeDialog:
     """替换对话框但不绕过主窗口的落地逻辑。"""
 
     last_instance: "_FakeDialog | None" = None
-    next_items: list[dict] = []
+    next_items: list[dict] | None = []
 
     result = QDialog.DialogCode.Accepted
 
@@ -351,7 +351,15 @@ class _FakeDialog:
 
     @property
     def items(self) -> list[dict]:
+        # next_items=None 表示「不改动直接确定」：回传打开时收到的 items
+        if _FakeDialog.next_items is None:
+            return list(self.kwargs.get("items") or [])
         return list(_FakeDialog.next_items)
+
+
+def _plain_items(items: list[dict]) -> list[dict]:
+    """去掉仅供主窗口继承字段的 _source 引用，便于断言对话框可见字段。"""
+    return [{k: v for k, v in item.items() if k != "_source"} for item in items]
 
 
 @pytest.fixture()
@@ -399,7 +407,7 @@ def test_manual_edit_replaces_only_manual_regions(window, fake_dialog) -> None:
     ]
     window._ui.btn_manual_regions.click()
     restored = fake_dialog.last_instance.kwargs["items"]
-    assert restored == [{
+    assert _plain_items(restored) == [{
         "kind": "box", "x": 20, "y": 30, "w": 200, "h": 80,
         "text": "旧手动", "color": "#1f6feb",
     }]
@@ -597,7 +605,7 @@ def test_delete_and_edit_single_manual_region_reflects_on_reopen(
     assert len(window._manual_regions) == 1
     fake_dialog.next_items = []
     window._ui.btn_manual_regions.click()
-    assert fake_dialog.last_instance.kwargs["items"] == [
+    assert _plain_items(fake_dialog.last_instance.kwargs["items"]) == [
         {"kind": "box", "x": 20, "y": 130, "w": 200, "h": 80,
          "text": "乙", "color": "#c62828"},
     ]
@@ -651,6 +659,163 @@ def test_delete_and_edit_single_manual_region_reflects_on_reopen(
     window._ui.btn_manual_regions.click()
     assert fake_dialog.last_instance.kwargs["items"][0]["text"] == "乙编辑后"
     assert fake_dialog.last_instance.kwargs["items"][0]["color"] == "#2e7d32"
+
+
+def test_manual_reopen_inherits_per_region_overrides(window, fake_dialog) -> None:
+    """重开手动框选直接确定 / 移动 / 删除后，逐区域参数不得丢失或错配。"""
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 20, "y": 30, "w": 200, "h": 80,
+         "text": "甲", "color": "#1f6feb"},
+        {"kind": "line", "x": 20, "y": 130, "w": 200, "h": 60,
+         "text": "乙", "color": "#c62828"},
+    ]
+    window._ui.btn_manual_regions.click()
+    first, second = window._regions
+    first.font_size = 48
+    first.margin_top = 12
+    first.margin_bottom = 8
+    first.margin_left = 6
+    first.margin_right = 7
+    first.role_id = 1
+    first.printed = True
+    first.font_path = r"C:\Windows\Fonts\simsun.ttc"
+    first.word_spacing = 9
+    first.line_spacing = 52
+    first.font_size_sigma = 3
+    first.word_spacing_sigma = 1
+    first.line_spacing_sigma = 2
+    first.perturb_x_sigma = 4
+    first.perturb_y_sigma = 5
+    first.perturb_theta_sigma = 1.5
+    first.miswrite_rate = 0.2
+    first.miswrite_strikeout_style = "slash"
+    first.align = "center"
+    first.indent_em = 2.0
+    first.paragraphs = [Paragraph(text="甲", align="center", first_line_indent=10)]
+    second.font_size = 20
+    second.role_id = 2
+    second.margin_left = 4
+
+    # 重开对话框不改动直接确定：字段必须原样继承
+    fake_dialog.next_items = None
+    window._ui.btn_manual_regions.click()
+    assert [r.text for r in window._regions] == ["甲", "乙"]
+    reopened, reopened_line = window._regions
+    assert (reopened.font_size, reopened.margin_top, reopened.margin_bottom) == (48, 12, 8)
+    assert (reopened.margin_left, reopened.margin_right, reopened.role_id) == (6, 7, 1)
+    assert reopened.printed is True
+    assert reopened.font_path == r"C:\Windows\Fonts\simsun.ttc"
+    assert (reopened.word_spacing, reopened.line_spacing) == (9, 52)
+    assert (reopened.font_size_sigma, reopened.word_spacing_sigma, reopened.line_spacing_sigma) == (3, 1, 2)
+    assert (reopened.perturb_x_sigma, reopened.perturb_y_sigma, reopened.perturb_theta_sigma) == (4, 5, 1.5)
+    assert (reopened.miswrite_rate, reopened.miswrite_strikeout_style) == (0.2, "slash")
+    assert (reopened.align, reopened.indent_em) == ("center", 2.0)
+    assert reopened.paragraphs == first.paragraphs
+    assert reopened.paragraphs is not first.paragraphs
+    assert reopened_line.valign == "bottom"
+    assert (reopened_line.font_size, reopened_line.role_id, reopened_line.margin_left) == (20, 2, 4)
+
+    # 移动第一个框并改字：坐标/文字更新，逐区域参数仍随该框继承
+    restored = fake_dialog.last_instance.kwargs["items"]
+    moved = []
+    for item in restored:
+        item = dict(item)
+        if item["text"] == "甲":
+            item.update({"x": 80, "y": 60, "text": "甲改"})
+        moved.append(item)
+    fake_dialog.next_items = moved
+    window._ui.btn_manual_regions.click()
+    moved_region = window._regions[0]
+    assert (moved_region.x, moved_region.y, moved_region.text) == (80, 60, "甲改")
+    assert (moved_region.font_size, moved_region.margin_top, moved_region.role_id) == (48, 12, 1)
+
+    # 删除第一个框：剩下的框继承自己的字段，不能按序号错拿到被删框的 48/1
+    restored = fake_dialog.last_instance.kwargs["items"]
+    fake_dialog.next_items = [dict(item) for item in restored if item["text"] == "乙"]
+    window._ui.btn_manual_regions.click()
+    assert [r.text for r in window._regions] == ["乙"]
+    kept = window._regions[0]
+    assert (kept.font_size, kept.role_id, kept.margin_left) == (20, 2, 4)
+    assert kept.valign == "bottom"
+
+    # 新增框（无 _source）：走默认值，不继承任何旧框参数
+    restored = fake_dialog.last_instance.kwargs["items"]
+    fake_dialog.next_items = [dict(item) for item in restored] + [
+        {"kind": "box", "x": 10, "y": 10, "w": 60, "h": 40,
+         "text": "新", "color": "#ef6c00"},
+    ]
+    window._ui.btn_manual_regions.click()
+    fresh = window._regions[-1]
+    assert fresh.text == "新"
+    assert (fresh.font_size, fresh.margin_top, fresh.role_id) == (0, None, 0)
+    assert fresh.printed is False
+    assert fresh.paragraphs is None
+
+
+def test_real_dialog_preserves_source_on_move(qapp, tmp_path) -> None:
+    """真实对话框移动已有标注后 _source 仍在，主窗口可据此继承逐区域参数。"""
+    source = TextRegion(
+        x=100, y=100, w=200, h=80, text="甲", color="#1f6feb",
+        font_size=48, margin_top=12, role_id=1,
+    )
+    dlg = mrd.ManualRegionDialog(
+        page_path=_page(tmp_path / "page.png"),
+        items=[{
+            "kind": "box", "x": 100, "y": 100, "w": 200, "h": 80,
+            "text": "甲", "color": "#1f6feb", "_source": source,
+        }],
+    )
+    dlg.resize(980, 780)
+    dlg.show()
+    qapp.processEvents()
+    rect = dlg.canvas._map_rect(100, 100, 200, 80)
+    cx, cy = rect.center().x(), rect.center().y()
+    _drag(dlg.canvas, (cx, cy), (cx + 40, cy + 30))
+    qapp.processEvents()
+    items = dlg.items
+    assert len(items) == 1
+    assert items[0]["_source"] is source
+    assert (items[0]["x"], items[0]["y"]) != (100, 100)
+    assert items[0]["text"] == "甲"
+    dlg.close()
+
+
+def test_preset_background_switch_drops_manual_regions(window, fake_dialog, tmp_path) -> None:
+    """预设回填换背景时旧手动标注必须失效，自动识别区域保留；同背景不清。"""
+    auto = TextRegion(x=300, y=20, w=100, h=60, text="自动识别", role_id=2, highlight="yellow")
+    window._regions.append(auto)
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 20, "y": 30, "w": 200, "h": 80,
+         "text": "旧手动", "color": "#1f6feb"},
+    ]
+    window._ui.btn_manual_regions.click()
+    assert len(window._manual_regions) == 1
+    assert [r.text for r in window._regions] == ["自动识别", "旧手动"]
+
+    # 预设回填到新背景：旧手动标注移除并清空跟踪，自动区域原样保留
+    bg2 = tmp_path / "bg2.png"
+    Image.new("RGB", (800, 500), "white").save(bg2)
+    window.apply_params(HandwritingParams(background_path=str(bg2), background_dpi=200))
+    assert window._ui.lineEdit_2.text() == str(bg2)
+    assert len(window._manual_regions) == 0
+    assert window._regions == [auto]
+    assert window._ui.region_list.count() == 1
+
+    # 重开手动框选不会带回旧背景坐标
+    fake_dialog.next_items = None
+    window._ui.btn_manual_regions.click()
+    assert fake_dialog.last_instance.kwargs["items"] == []
+    assert window._regions == [auto]
+
+    # 预设背景与当前相同：不得误清手动标注
+    fake_dialog.next_items = [
+        {"kind": "box", "x": 30, "y": 40, "w": 150, "h": 70,
+         "text": "保留", "color": "#2e7d32"},
+    ]
+    window._ui.btn_manual_regions.click()
+    window.apply_params(HandwritingParams(background_path=str(bg2), background_dpi=200))
+    assert len(window._manual_regions) == 1
+    assert [r.text for r in window._regions] == ["自动识别", "保留"]
 
 
 def test_context_menu_delete_uses_qt6_coords(canvas: mrd.PageCanvas, monkeypatch) -> None:
