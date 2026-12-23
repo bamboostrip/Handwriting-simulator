@@ -435,10 +435,11 @@ def test_manual_state_reset_on_clear_and_background_change(window, fake_dialog, 
     assert len(window._manual_regions) == 1
     other = window._win_tmp / "other.png"
     Image.new("RGB", (300, 200), "white").save(other)
-    # 直接触发背景切换的清理路径（文件对话框由测试替换）
-    from PySide6.QtWidgets import QFileDialog
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(other), ""))
-    window._choose_background()
+    # 通过统一背景请求切换背景：旧手动标注应失效
+    from handwritesim.gui.background_dialog import BackgroundRequest
+    window._apply_background_request(
+        BackgroundRequest(kind="image", path=str(other), label="other.png")
+    )
     assert len(window._manual_regions) == 0
 
 

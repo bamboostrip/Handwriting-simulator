@@ -13,21 +13,24 @@
 
 ### Added
 
+- **背景与底图统一窗口 + 页面模板**：新增 `gui/background_dialog.py`（`BackgroundDialog` / `BackgroundRequest` / `DocTemplate`），并把 `gui/paper_dialog.py` 拆出可复用 `PaperEditor`。「导入素材」组原来的「背景图片 / 文档底图 / 生成空白纸张」三个入口合并为单一「选择背景…」按钮 + 只读「当前模板」摘要；窗口按来源分五页：**本地图片**、**多页图片**（有序列表，超出页数复用最后一张）、**文档底图**（逐页缩略图 + 勾选 / 上移 / 下移 / 复制 / 删除 / 重置，列表顺序即页序；提取填空框 / 保留完整底图在窗口内选择；自动区域按「源页 → 模板页」重映射、复制页各得一份）、**内置素材**（`backgrounds/` 递归缩略图墙，分批填充 + mtime 缓存，双击即用）、**空白纸张**（嵌入 `PaperEditor`，按纸张 DPI 导出）。「从文件导入…」与拖拽按扩展名自动分流（单图 / 多图 / 单文档；混合与不支持类型只提示不改状态）。文档渲染在后台 `QThread` 执行，带递增代际 token（过期结果丢弃）、按源路径独立缓存目录、源文件 mtime/大小变化自动失效；关闭窗口只断连信号不阻塞等待，存活线程由模块级集合持有并在 `app.main` 退出前有界等待。主窗口记录 `_doc_template`（源文档全部页面 + 当前勾选页序），再次打开窗口恢复上次勾选与页序，无需重新渲染；换背景 / 手动改路径 / 载入其它预设时模板状态与摘要一起失效。新增 `tests/test_background_dialog.py` 覆盖模板映射、分流、勾选/排序/复制/删除/恢复、异步竞态与关闭安全、主窗口落地。
 - **逐页上边距**：`HandwritingParams.page_top_margins`（`list[float] | None`，默认 `None`，旧预设/默认行为不变；与 `background_pages` 一样属于模板状态、不进预设）——多页模板首页常带标题 / 姓名栏、格线起点比后续页低时按页覆盖上边距：纯文本、段落 plain/mixed 路径按页取 `top_margin`，格子模式按页取首行起点 Y 并按每页实际可用行数分页；框选区域不继承。`HandwritingParams.validate` 拒绝非列表、负数、非有限值、布尔值与超过 2000 页的输入；预览降采样按比例缩放；GUI 上边距输入框显示首页值并在 tooltip 列出各页，手动改上边距或格子起点 Y、换背景/重新识别时退回单值。
 - **格子「校准排版」**：`core/grid.py` 新增 `recommended_grid_font_size`（按格宽/格高约 0.75 倍推荐字号，上限 4096）与 `calibrate_grid`（逐页识别结果校验几何一致后，首页为基准，逐页 y0 不同则写 `page_top_margins` 并把行数设为自动；部分页失败/不一致时退回首页校准并给出说明）。GUI「格子对齐」组新增「校准排版」按钮：识别当前背景（多页逐页识别）→ 写入格子参数并启用 → 推荐字号 → 逐页上边距 → 更新状态行；失败给出手动填写提示。
 - **格子「生成文字区域」**：`core/grid.py` 新增 `regions_from_grid` / `grid_region_count`（每格一个：格内居中、文本框；每行一个：整行宽、贴底基线 `valign="bottom"`；支持逐页 y0、`limit` 截断、坐标钳制到画布内）。GUI 新增「生成文字区域」按钮与粒度下拉（每格一个 / 每行一个），按全部背景页批量生成 `TextRegion`，默认上限 600 个并提示截断；只替换上次由该功能生成的区域（弱引用跟踪），手动框选与文档自动识别区域保留；改格距 / 重新校准 / 重新识别时仅清理尚未填字的占位区域，已填内容的区域保留（重新生成前若存在已填区域会先确认），换背景 / 清空区域 / 回填预设时同步清理；仅含空占位区域时不进入区域合成路径，格子预览保持逐页惰性栅格化。
 - **整页手动框选**：新增 `gui/manual_region_dialog.py`（整页底图画布，缩放 / 滚动平移、可叠加 `GridLayout` 格线；拖出文本框或沿基线拖横线，一框一段逐框填字，自动分色同步画布 / 区域列表色块 / 该框墨色；点选、拖动移动、Shift 强制新建、撤销 / 清空 / 右键删除）。`TextRegion` 追加 `valign`（默认 `"top"`，旧预设行为不变），横线区域为 `"bottom"`，引擎按区域盒高把墨迹贴住框底基线；主窗口只替换当前页由本窗口生成的手动标注，保留文档识别出的自动填空区域，多页底图按当前预览页取底图；新增 `tests/test_manual_regions.py` 覆盖画布坐标、交互、分色、基线像素与自动区域共存。
-- **空白纸张生成**：新增无 Qt 依赖的 `core/paper.py`（A4/B5 与横竖版尺寸预设、自定义宽高、底色、横线/方格/竖线/点阵纹路、线色线距与页边距、内容指纹复用，并把 DPI 写入 PNG pHYs 元数据）；GUI「导入素材」组新增「生成空白纸张…」与轻量对话框 `gui/paper_dialog.py`，生成后直接作为当前背景并随预设保存其 DPI。
+- **空白纸张生成**：新增无 Qt 依赖的 `core/paper.py`（A4/B5 与横竖版尺寸预设、自定义宽高、底色、横线/方格/竖线/点阵纹路、线色线距与页边距、内容指纹复用，并把 DPI 写入 PNG pHYs 元数据）；GUI 在「背景与底图」窗口的「空白纸张」页嵌入 `PaperEditor`（`gui/paper_dialog.py`，另保留薄包装 `BlankPaperDialog`），生成后直接作为当前背景并随预设保存其 DPI。
 - **背景 DPI 字段**：`HandwritingParams.background_dpi`（默认 300，30~1200 范围校验，纳入 JSON 预设；旧预设缺省 300 行为不变），用于把纸张与文档底图的 DPI 传递到 PDF 导出。
 
 ### Changed
 
+- **导入素材组入口收敛**：`gui/ui.py` 的「文档底图 / 背景图片」两行合并为「背景 / 底图」一行（路径框 + 「选择背景…」按钮 + 只读「当前模板」摘要），移除独立「生成空白纸张…」按钮（入口收进「背景与底图」窗口的空白纸张页）；主窗口新增 `_choose_background_dialog` / `_apply_background_request` / `_apply_document_request` / `_apply_simple_background`，旧 `_choose_background` / `_generate_blank_paper` 移除，`_import_document(path=None, mode=None)` 保留为直接调用路径并复用页面模板落地；`BlankPaperDialog` 保留为 `PaperEditor` 的薄包装。
 - **Qt 绑定由 PyQt6 迁移至 PySide6**：全部 `PyQt6` 导入改为 `PySide6`，信号声明 `pyqtSignal` 改为 `Signal`；运行时依赖由 `PyQt6>=6.6` 改为 `PySide6-Essentials>=6.11,<6.12`（锁定 6.11.3：支持 Python 3.14、保留 macOS 13+ 与 Windows/Linux 平台矩阵，不引入 WebEngine 等 Addons；6.12+ 的 macOS 下限为 14+）；`HandWriteSim.spec` 适配 PySide6 的包布局与模块名，保持原有插件裁剪与行为不变。
 - **启动导入顺序**：`gui/main_window.py` 将 PySide6 导入移到 `PIL.ImageQt` 之前，避免残留 PyQt6 的混合环境里 Pillow 先绑定 PyQt6 导致 Qt DLL 加载失败。
 - **导出循环收敛**：`HandwritingEngine` 与 `FastEngine` / `HandrightEngine` 的 `save_all` 共用 `core/export.py::save_pages` 一处实现（不再三份各抄一遍），三个入口都支持可选的 `cancel_check` 页间取消。
 
 ### Fixed
 
+- **背景与底图窗口 / 页面模板复核修复**：删除复制出来的页面时只移除该行，不再把同源页其它已勾选副本改成未勾选，「复制」真正可重复使用；主窗口记住最近应用的空白纸张参数并在重开「背景与底图」窗口时恢复「空白纸张」页与样式，同一路径原样重应用保留当前 DPI，避免 200 DPI 纸张重开后被当成普通图片按 300 DPI 导出；模板页序列变化（即使首图路径不变，如取消勾选后续页 / 调序 / 复制）时显式让逐页上边距与格子基准失效；文档重新渲染失败或缓存对应源文件 mtime/大小已变时丢弃过期模板并清空列表、禁用「应用」，路径框改回旧文档也不再恢复过期缓存，`docx_to_pdf` 转换前清理上次输出避免把旧 PDF 误判为成功；后台文档渲染线程支持协作取消（PDF 页间检查 `cancel_check`，DOCX 转换子进程轮询并在取消时终止进程树），对话框关闭 / 重新加载与 `shutdown_active_workers` 均先请求取消，避免取消文档渲染后正常退出被误判为强制退出；另修复图片路径框回车误触「浏览…」（显式默认按钮为「应用」）、无自动区域时 `_import_document(..., "keep")` 退化为 extract、多页图片添加后未选中条目导致上下移/移除按钮不可用。新增对应回归测试。
 - **手动框选逐区域参数丢失与换背景残留**：重开「手动框选…」时通过 item 携带原 `TextRegion` 引用（`_source`）继承除坐标、文字、颜色、纵向对齐与页码外的全部逐区域字段（角色、字体字号、边距、扰动/错字覆盖、段落等），删框或移框不再错配；预设回填换背景、手动选背景与生成空白纸张统一调用 `_drop_manual_regions`，移除旧手动标注并清空跟踪状态（自动识别区域保留），避免旧坐标被带入或画到新背景。补充重开继承、真实对话框移动保留引用与预设换背景回归测试。
 - **PDF 导出 DPI 传递**：`HandwritingEngine.save_pdf` 的 `dpi` 缺省取 `params.background_dpi`（显式传入仍可覆盖）；GUI 在生成空白纸张、导入文档底图（200 DPI）与回填预设时同步记录背景 DPI，修复 A4 200/150 DPI 底图按默认 300 DPI 导出导致物理页面缩小为约 2/3 / 1/2 的问题。
 - **高亮误擦彩色 logo / 校徽**：亮度下限 90→120，`detect_highlight_boxes` 支持页面字符框，仅保留盖住文字或呈行带形状的高亮并排除紧凑色块；`erase_highlight_boxes` 的残留清理限定在检测框外扩 4px 邻域（不再全页扫描同色像素），表内高亮残留通过 `scope_boxes` 保留清理能力。新增单元测试与带文本层 PDF 端到端回归。

@@ -850,25 +850,26 @@ def test_section_header_counts_track_regions_and_roles(panel_window: MainWindow)
 def test_import_group_controls_reachable_and_connected(
     panel_window: MainWindow, monkeypatch
 ) -> None:
-    """④ 导入素材四项控件可达（默认展开）且信号已连到既有导入逻辑。"""
+    """④ 导入素材控件可达（默认展开）：统一背景入口 + 字体 + 正文导入。"""
     ui = panel_window._ui
     body = ui.sections["import"].body
     for control in (
-        ui.lineEdit_14,   # 文档底图路径
-        ui.pushButton_8,  # 导入打印底图
-        ui.lineEdit_2,    # 背景图片路径
-        ui.pushButton_2,  # 选择背景
-        ui.lineEdit,      # 字体路径
-        ui.pushButton,    # 选择字体
+        ui.lineEdit_2,            # 背景 / 底图路径
+        ui.btn_choose_background, # 打开「背景与底图」窗口
+        ui.lineEdit_14,           # 当前背景摘要（只读）
+        ui.lineEdit,              # 字体路径
+        ui.pushButton,            # 选择字体
         ui.btn_import_docx,
+        ui.btn_import_markdown,
     ):
         assert body.isAncestorOf(control)
         assert control.isVisibleTo(body)
     # 「导入 docx」已从 ① 对齐按钮行移入 ④，属性名保持不变
     assert not ui.sections["text"].body.isAncestorOf(ui.btn_import_docx)
     assert ui.btn_import_docx.text() == "导入 Word 正文文本 (.docx)"
+    assert ui.btn_choose_background.text() == "选择背景…"
 
-    # 四个入口均触发既有文件选择 / 导入逻辑
+    # 正文导入 / 字体入口仍走文件选择
     titles: list[str] = []
 
     def fake_get_open(*args, **kwargs):
@@ -876,9 +877,29 @@ def test_import_group_controls_reachable_and_connected(
         return ("", "")
 
     monkeypatch.setattr(QFileDialog, "getOpenFileName", fake_get_open)
-    for control in (ui.btn_import_docx, ui.pushButton_8, ui.pushButton_2, ui.pushButton):
+    for control in (ui.btn_import_docx, ui.btn_import_markdown, ui.pushButton):
         control.click()
-    assert titles == ["导入 docx", "导入 PDF / Word 文档", "选择背景", "选择字体"]
+    assert titles == ["导入 docx", "导入 Markdown", "选择字体"]
+
+    # 统一背景入口打开「背景与底图」二级窗口（不依赖文件对话框）
+    opened: list[dict] = []
+
+    class _FakeBackgroundDialog:
+        def __init__(self, parent=None, **kwargs):
+            opened.append(kwargs)
+
+        def exec(self):
+            return 0  # Rejected
+
+        def request(self):
+            return None
+
+    monkeypatch.setattr(
+        "handwritesim.gui.main_window.BackgroundDialog", _FakeBackgroundDialog
+    )
+    ui.btn_choose_background.click()
+    assert len(opened) == 1
+    assert {"out_dir", "initial_path", "initial_pages", "initial_template"} <= set(opened[0])
 
 
 def test_selection_mark_bar_visibility(panel_window: MainWindow) -> None:

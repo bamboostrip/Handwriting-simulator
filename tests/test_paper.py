@@ -124,9 +124,8 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path, monkeypatch) -> None:
-    from PySide6 import QtWidgets
-
+def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path) -> None:
+    from handwritesim.gui.background_dialog import BackgroundDialog, BackgroundRequest
     from handwritesim.gui.main_window import MainWindow
     from handwritesim.gui.paper_dialog import BlankPaperDialog
 
@@ -137,34 +136,36 @@ def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path, monkeypatch) -> None:
 
     win = MainWindow(out_dir=tmp_path / "out")
 
-    def _accept_a4_200(dialog: BlankPaperDialog) -> QtWidgets.QDialog.DialogCode:
-        dialog.combo_size.setCurrentIndex(1)  # 用户选 A4 · 200 DPI
-        return QtWidgets.QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(BlankPaperDialog, "exec", _accept_a4_200)
-    win._ui.btn_blank_paper.click()
+    # 统一背景窗口的「空白纸张」页：选 A4 · 200 DPI 后应用
+    picker = BackgroundDialog(out_dir=tmp_path / "out")
+    picker.source_list.setCurrentRow(4)  # 空白纸张
+    picker.paper_editor.combo_size.setCurrentIndex(1)
+    request = picker.current_request()
+    assert request is not None and request.kind == "paper"
+    assert request.dpi == 200.0
+    win._apply_background_request(request)
 
     bg_path = win._ui.lineEdit_2.text().strip()
     assert win.collect_params().background_dpi == 200.0
     assert bg_path.startswith(str(tmp_path / "out" / ".preview_cache" / "papers"))
+    assert "空白纸张" in win._ui.lineEdit_14.text()
     with Image.open(bg_path) as img:
         assert img.size == (1654, 2339)
         assert math.isclose(img.info["dpi"][0], 200.0, rel_tol=1e-3)
 
     # 同参数重复生成复用同一文件
-    win._ui.btn_blank_paper.click()
+    win._apply_background_request(request)
     assert win._ui.lineEdit_2.text().strip() == bg_path
     assert win.collect_params().background_dpi == 200.0
 
     # 手动改选普通背景图片后 DPI 回到 300
     plain_png = tmp_path / "plain.png"
     Image.new("RGB", (400, 500), "white").save(plain_png)
-    monkeypatch.setattr(
-        "handwritesim.gui.main_window.QFileDialog.getOpenFileName",
-        staticmethod(lambda *a, **k: (str(plain_png), "")),
+    win._apply_background_request(
+        BackgroundRequest(kind="image", path=str(plain_png), label="plain.png")
     )
-    win._choose_background()
     assert win.collect_params().background_dpi == 300.0
+    assert win._ui.lineEdit_14.text() == "plain.png"
 
     # 从预设回填 150 DPI；回填期间的 textChanged 不得把 DPI 覆盖回 300
     p = win.collect_params()

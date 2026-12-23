@@ -833,10 +833,14 @@ def test_docx_entry_degrades_when_body_stream_parse_fails(tmp_path, monkeypatch)
         raise ValueError("解析失败")
 
     monkeypatch.setattr(docx_io, "load_body_stream", boom)
-    monkeypatch.setattr(doc_render, "docx_to_pdf", lambda p, o: Path(p).with_suffix(".pdf"))
+    monkeypatch.setattr(
+        doc_render, "docx_to_pdf", lambda p, o, **_kw: Path(p).with_suffix(".pdf")
+    )
     captured: dict[str, object] = {}
 
-    def fake_pdf(pdf_path, out_dir, dpi=200, prefix=None, body_stream=None):
+    def fake_pdf(
+        pdf_path, out_dir, dpi=200, prefix=None, body_stream=None, **_kw
+    ):
         captured["body_stream"] = body_stream
         return [Path("page.png")], []
 
@@ -849,4 +853,3 @@ def test_docx_entry_degrades_when_body_stream_parse_fails(tmp_path, monkeypatch)
 
     assert captured["body_stream"] == [], "解析失败应退化为空流"
     assert paths == [Path("page.png")] and regions == []
-

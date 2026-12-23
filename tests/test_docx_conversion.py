@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -152,3 +154,49 @@ def test_docx_to_pdf_reports_converter_failure_distinctly(monkeypatch, tmp_path:
     assert str(exe) in message
     assert "未找到可用的" not in message, "已找到转换器时不得再报「未安装」"
     assert "另存为 PDF" in message
+
+
+def test_pdf_cancel_check_short_circuits_before_touching_files(tmp_path: Path) -> None:
+    """取消标志已置位时，PDF 渲染在创建目录 / 清理旧页之前就退出。"""
+    out_dir = tmp_path / "out"
+    with pytest.raises(doc_render.RenderCancelled):
+        doc_render.pdf_to_images_with_regions(
+            tmp_path / "missing.pdf", out_dir, cancel_check=lambda: True
+        )
+    assert not out_dir.exists()
+
+
+def test_run_command_cancel_terminates_subprocess(tmp_path: Path) -> None:
+    """取消轮询命中后会终止外部进程并抛 RenderCancelled，不留下长睡子进程。"""
+    flag = threading.Event()
+    timer = threading.Timer(0.15, flag.set)
+    timer.start()
+    before = time.monotonic()
+    try:
+        with pytest.raises(doc_render.RenderCancelled):
+            doc_render._run_command(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=20.0,
+                cancel_check=flag.is_set,
+            )
+    finally:
+        timer.cancel()
+    assert time.monotonic() - before < 10.0, "取消应尽快终止子进程"
+
+
+def test_docx_to_pdf_discards_stale_pdf_when_conversion_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """上一次转换留下的 PDF 不能被当成本次成功产物：本次失败必须报错且删除旧文件。"""
+    monkeypatch.setattr(doc_render.sys, "platform", "linux")
+    exe = _fake_soffice(tmp_path)
+    monkeypatch.setattr(doc_render, "find_soffice", lambda: exe)
+    monkeypatch.setattr(doc_render.subprocess, "run", lambda cmd, **kw: None)
+    docx = tmp_path / "a.docx"
+    docx.write_bytes(b"stub")
+    stale = tmp_path / "a.pdf"
+    stale.write_bytes(b"%PDF-stale")
+
+    with pytest.raises(RuntimeError, match="已找到 LibreOffice，但 DOCX 转 PDF 失败"):
+        doc_render.docx_to_pdf(docx, tmp_path)
+    assert not stale.exists()

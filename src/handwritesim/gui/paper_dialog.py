@@ -1,4 +1,8 @@
-"""空白纸张生成对话框（轻量，独立于背景与底图二级窗口）。"""
+"""空白纸张编辑器与对话框。
+
+``PaperEditor`` 是可复用的表单控件：既嵌在「背景与底图」窗口的「空白纸张」
+来源页里，也被独立的 ``BlankPaperDialog`` 包裹（保留给旧调用与测试直接使用）。
+"""
 
 from __future__ import annotations
 
@@ -15,14 +19,16 @@ from ..core.paper import (
 )
 
 
-class BlankPaperDialog(QtWidgets.QDialog):
+class PaperEditor(QtWidgets.QWidget):
     """按尺寸、DPI、底色与纹路生成一张空白纸张底图。"""
+
+    # 任一参数变化时发出（供宿主对话框刷新摘要与「应用」按钮状态）
+    changed = QtCore.Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("生成空白纸张")
-        self.setMinimumWidth(420)
         form = QtWidgets.QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
 
         self.combo_size = QtWidgets.QComboBox(self)
         for label, _w, _h, _dpi in PAPER_SIZES:
@@ -89,16 +95,6 @@ class BlankPaperDialog(QtWidgets.QDialog):
         self.label_summary.setWordWrap(True)
         form.addRow("说明", self.label_summary)
 
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.StandardButton.Ok
-            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
-            QtCore.Qt.Orientation.Horizontal,
-            self,
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-
         self.combo_size.currentIndexChanged.connect(self._on_preset_changed)
         for widget in (
             self.spin_width, self.spin_height, self.spin_dpi, self.combo_color,
@@ -120,7 +116,7 @@ class BlankPaperDialog(QtWidgets.QDialog):
             self.spin_dpi.setValue(dpi)
         self._refresh_summary()
 
-    def _refresh_summary(self) -> None:
+    def _refresh_summary(self, *_args) -> None:
         style = self.get_style()
         self.label_summary.setText(
             f"{style.describe()}；导出 PDF 将按该 DPI 保持真实纸张尺寸。"
@@ -130,9 +126,10 @@ class BlankPaperDialog(QtWidgets.QDialog):
             self.combo_rule_color, self.spin_gap, self.spin_line_width, self.spin_margin
         ):
             widget.setEnabled(has_rule)
+        self.changed.emit()
 
     def get_style(self) -> PaperStyle:
-        """读取当前对话框参数为 PaperStyle。"""
+        """读取当前表单参数为 PaperStyle。"""
         return PaperStyle(
             width=self.spin_width.value(),
             height=self.spin_height.value(),
@@ -144,3 +141,80 @@ class BlankPaperDialog(QtWidgets.QDialog):
             rule_width=self.spin_line_width.value(),
             margin=self.spin_margin.value(),
         ).normalized()
+
+    def set_style(self, style: PaperStyle) -> None:
+        """回填一组纸张参数（重开「背景与底图」窗口时恢复上次空白纸张）。
+
+        中途不逐个触发摘要，全部写完后再统一刷新一次 disabled 状态与说明。
+        """
+        s = style.normalized()
+        widgets = (
+            self.combo_size, self.spin_width, self.spin_height, self.spin_dpi,
+            self.combo_color, self.combo_rule, self.combo_rule_color,
+            self.spin_gap, self.spin_line_width, self.spin_margin,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            size_index = next(
+                (
+                    i
+                    for i, (_label, width, height, dpi) in enumerate(PAPER_SIZES)
+                    if (width, height) == (s.width, s.height)
+                    and abs(float(dpi) - float(s.dpi)) < 1e-6
+                ),
+                len(PAPER_SIZES),  # 自定义
+            )
+            self.combo_size.setCurrentIndex(size_index)
+            self.spin_width.setValue(int(s.width))
+            self.spin_height.setValue(int(s.height))
+            self.spin_dpi.setValue(float(s.dpi))
+            for combo, value in (
+                (self.combo_color, s.color),
+                (self.combo_rule, s.rule),
+                (self.combo_rule_color, s.rule_color),
+            ):
+                index = combo.findData(value)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+            self.spin_gap.setValue(int(s.rule_gap))
+            self.spin_line_width.setValue(int(s.rule_width))
+            self.spin_margin.setValue(int(s.margin))
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+        self._refresh_summary()
+
+
+class BlankPaperDialog(QtWidgets.QDialog):
+    """独立空白纸张对话框（薄包装，保留原有属性与 get_style API）。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("生成空白纸张")
+        self.setMinimumWidth(420)
+        layout = QtWidgets.QVBoxLayout(self)
+        self.editor = PaperEditor(self)
+        layout.addWidget(self.editor)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        # 兼容旧访问方式：dlg.combo_size / dlg.spin_width / dlg.label_summary …
+        for name in (
+            "combo_size", "spin_width", "spin_height", "spin_dpi",
+            "combo_color", "combo_rule", "combo_rule_color",
+            "spin_gap", "spin_line_width", "spin_margin", "label_summary",
+        ):
+            setattr(self, name, getattr(self.editor, name))
+
+    def get_style(self) -> PaperStyle:
+        """读取当前对话框参数为 PaperStyle。"""
+        return self.editor.get_style()

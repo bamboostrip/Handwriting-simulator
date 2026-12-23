@@ -77,7 +77,12 @@ def main() -> int:
     # 暂缓关闭的那次 closeEvent 已经等过一轮宽限期，入口层不再重复整段等待：
     # 再次关闭/程序化退出时仍在运行的线程直接按失败走硬退出。
     timeout_ms = 0 if window.close_deferred else None
-    if not window.shutdown_workers(timeout_ms):
+    from .gui.background_dialog import shutdown_active_workers
+
+    doc_timeout_ms = 0 if window.close_deferred else 2000
+    if not window.shutdown_workers(timeout_ms) or not shutdown_active_workers(
+        doc_timeout_ms
+    ):
         _flush_and_hard_exit(EXIT_FORCED_SHUTDOWN, "后台线程未在限定时间内结束")
     return rc
 

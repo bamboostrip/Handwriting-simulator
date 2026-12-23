@@ -46,6 +46,7 @@ from ..core.grid import (
 from ..core import doc_render
 from ..core import paper
 from ..core import presets
+from ..core.paper import PaperStyle
 from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragraphs, _is_chinese_heading, has_docx_highlights
 from .role_manager import RoleManagerDialog, role_background
 from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
@@ -57,8 +58,14 @@ from ..core.updater import (
     is_auto_check_enabled,
 )
 from .about_dialog import AboutDialog, CheckUpdateWorker
+from .background_dialog import (
+    BackgroundDialog,
+    BackgroundRequest,
+    DocTemplate,
+    document_request,
+    raw_page_path,
+)
 from .region_dialog import RegionDialog
-from .paper_dialog import BlankPaperDialog
 from .update_dialog import UpdateDialog
 from .workers import RenderWorker
 from .ui import (
@@ -223,6 +230,10 @@ class MainWindow(QMainWindow):
         self._editing_row: int | None = None
         # 文档底图：导入的 PDF/DOCX 打印预览逐页 PNG（None = 未使用）
         self._doc_pages: list[str] | None = None
+        # 文档页面模板状态（源文档全部页面 + 勾选页序），供「背景与底图」窗口恢复
+        self._doc_template: DocTemplate | None = None
+        # 当前背景来自「空白纸张」时记住其参数（重开窗口恢复纸张页与样式）
+        self._paper_style: PaperStyle | None = None
         # 当前背景对应的 DPI（PDF 导出按此换算物理页面尺寸；普通图片沿用 300）
         self._background_dpi: float = 300.0
         # 预览分辨率上限：fast 引擎全分辨率渲染已足够快（约 0.15s/页），
@@ -303,10 +314,8 @@ class MainWindow(QMainWindow):
         # 主题切换（状态栏右侧，跟随系统 / 浅色 / 深色）
         ui.btn_theme.clicked.connect(self._cycle_theme)
         ui.pushButton.clicked.connect(self._choose_font)
-        ui.pushButton_2.clicked.connect(self._choose_background)
-        ui.pushButton_8.clicked.connect(self._import_document)
+        ui.btn_choose_background.clicked.connect(self._choose_background_dialog)
         ui.btn_import_markdown.clicked.connect(self._import_markdown)
-        ui.btn_blank_paper.clicked.connect(self._generate_blank_paper)
         # 手动改背景路径时自动失效文档底图状态
         ui.lineEdit_2.textChanged.connect(self._sync_doc_state)
         ui.lineEdit_2.textChanged.connect(self._on_background_changed)
@@ -1346,63 +1355,180 @@ class MainWindow(QMainWindow):
         if path:
             self._ui.lineEdit.setText(path)
 
-    def _choose_background(self) -> None:
-        # 默认打开 exe 旁的 backgrounds/ 目录
-        start_dir = str(Path(assets_root()) / "backgrounds")
-        path, _ = QFileDialog.getOpenFileName(self, "选择背景", start_dir, "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
-        if path:
-            self._doc_pages = None
-            self._drop_manual_regions()
-            self._ui.lineEdit_14.clear()
-            self._ui.lineEdit_2.setText(path)
-            self._background_dpi = 300.0
-
-    def _generate_blank_paper(self) -> None:
-        """生成自定义空白纸张并设为当前背景（同时记录纸张 DPI 供导出）。"""
-        dialog = BlankPaperDialog(self)
+    # ------------------------------------------------------------------
+    # 背景与底图（统一入口）
+    # ------------------------------------------------------------------
+    def _choose_background_dialog(self) -> None:
+        """打开「背景与底图」窗口，应用选中的背景 / 文档模板 / 空白纸张。"""
+        dialog = BackgroundDialog(
+            self,
+            out_dir=self._out_dir,
+            initial_path=self._ui.lineEdit_2.text().strip(),
+            initial_pages=self._doc_pages,
+            initial_template=self._doc_template,
+            initial_paper=self._paper_style,
+        )
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
-        style = dialog.get_style()
-        out_dir = Path(self._out_dir) / ".preview_cache" / "papers"
-        try:
-            path = paper.write_paper(style, out_dir)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "生成空白纸张失败", str(exc))
+        request = dialog.request()
+        if request is not None:
+            self._apply_background_request(request)
+
+    def _apply_background_request(
+        self, request: BackgroundRequest, *, notify: bool = False
+    ) -> None:
+        """落地一次背景请求（对话框与旧的直接导入路径共用）。"""
+        if request.kind == "document":
+            self._paper_style = None
+            self._apply_document_request(request, notify=notify)
             return
-        self._doc_pages = None
-        self._drop_manual_regions()
-        self._ui.lineEdit_14.clear()
-        self._ui.lineEdit_2.setText(str(path))
-        # setText 触发 _sync_doc_state 重置为 300，随后写入纸张自身 DPI
-        self._background_dpi = style.dpi
-        self._ui.label_11.end_region_edit()
-        self._show_region_highlight(None)
-        self._refresh_region_list()
+        if request.kind == "paper":
+            style = request.paper_style
+            if style is None:
+                return
+            out_dir = Path(self._out_dir) / ".preview_cache" / "papers"
+            try:
+                path = paper.write_paper(style, out_dir)
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "生成空白纸张失败", str(exc))
+                return
+            self._apply_simple_background(
+                [str(path)],
+                request.label or f"空白纸张（{style.describe()}）",
+                float(style.dpi),
+            )
+            # _apply_simple_background 已清掉旧纸张状态；写入本次成功应用的样式
+            self._paper_style = style
+            return
+        if request.kind == "pages":
+            pages = [str(p) for p in (request.pages or [])]
+            if not pages:
+                return
+            self._apply_simple_background(
+                pages, request.label or f"{len(pages)} 页逐页背景", 300.0
+            )
+            return
+        path = str(request.path or "").strip()
+        if not path:
+            return
+        self._apply_simple_background(
+            [path], request.label or Path(path).name, 300.0
+        )
+
+    def _apply_simple_background(
+        self, pages: list[str], label: str, dpi: float
+    ) -> None:
+        """落地单页 / 多页图片或空白纸张背景（非文档模板）。"""
+        ui = self._ui
+        old_bg = ui.lineEdit_2.text().strip()
+        old_pages = (
+            list(self._doc_pages) if self._doc_pages else ([old_bg] if old_bg else [])
+        )
+        changed = (
+            pages != old_pages
+            or (len(pages) == 1 and pages[0] != old_bg)
+            or self._doc_template is not None
+        )
+        if changed:
+            # 背景更换：旧背景上的自动 / 手动 / 批量区域全部失效
+            self._regions.clear()
+            self._manual_regions.clear()
+            self._grid_regions.clear()
+            self._editing_row = None
+            ui.label_11.end_region_edit()
+            self._show_region_highlight(None)
+            self._refresh_region_list()
+        if pages != old_pages:
+            # 页面序列变化（含首图不变、仅增删/调序后续页）：逐页上边距与格子基准失效
+            self._invalidate_background_grid_state()
+        self._paper_style = None
+        self._doc_template = None
+        self._doc_pages = list(pages) if len(pages) > 1 else None
+        ui.lineEdit_2.setText(pages[0])
+        # setText 触发 _sync_doc_state 时可能把 DPI 重置为 300，最后再写入实际 DPI；
+        # 同一背景原样重应用（changed=False）时：空白纸张保留当前 DPI（含预设载入后
+        # 没有样式缓存、只能按图片路径重应用的情况），普通图片按约定回到 300。
+        if changed or not self._is_generated_paper_background(pages[0]):
+            self._background_dpi = float(dpi)
+        ui.lineEdit_14.setText(label)
         self._preview_timer.start()
+
+    def _is_generated_paper_background(self, path: str) -> bool:
+        """该背景路径是否由「空白纸张」生成（用于同路径重应用时保留纸张 DPI）。"""
+        try:
+            paper_dir = (self._out_dir / ".preview_cache" / "papers").resolve()
+            return Path(path).resolve().parent == paper_dir
+        except OSError:
+            return False
 
     # ------------------------------------------------------------------
     # 文档底图（PDF / Word 打印预览）
     # ------------------------------------------------------------------
-    def _import_document(self) -> None:
-        """导入 PDF/DOCX：把打印预览逐页渲染为背景（替换当前背景）。
+    def _apply_document_request(
+        self, request: BackgroundRequest, *, notify: bool = False
+    ) -> None:
+        """落地文档页面模板：模板页路径 + 自动区域 + 模板状态。"""
+        pages = [str(p) for p in (request.pages or [])]
+        if not pages:
+            return
+        ui = self._ui
+        self._paper_style = None
+        if pages != self._background_page_paths():
+            # 模板页序列变化但首图不变时 setText 不发 textChanged，
+            # 必须显式让旧格距 / 逐页上边距失效。
+            self._invalidate_background_grid_state()
+        regions = list(request.regions or [])
+        if regions:
+            self._sync_detected_roles(regions)
+        self._regions = regions
+        self._manual_regions.clear()
+        self._grid_regions.clear()
+        self._doc_pages = pages
+        self._doc_template = request.template
+        self._editing_row = None
+        ui.label_11.end_region_edit()
+        self._show_region_highlight(None)
+        self._refresh_region_list()
+        ui.lineEdit_2.setText(pages[0])
+        # setText 触发 _sync_doc_state / _on_background_changed：文档页路径已提前写入，
+        # 不会被误判为「手动改选」；DPI 最后写入，避免被重置为 300。
+        self._background_dpi = float(request.dpi or 200.0)
+        ui.lineEdit_14.setText(
+            request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
+        )
+        self._preview_timer.start()
+        if notify:
+            table_cells = sum(1 for r in regions if r.table_index is not None)
+            QMessageBox.information(
+                self,
+                "导入完成",
+                f"已导入文档底图（共 {len(pages)} 页），\n"
+                f"自动识别提取了 {len(regions)} 处手写填空区域"
+                + (f"（含表格单元格 {table_cells} 个）" if table_cells else "")
+                + "，\n已在区域列表中生成对应条目并关联笔迹角色。",
+            )
 
-        同时自动识别文档中标记的手写填空区域（高亮底色 / {{...}}、
-        【...】占位标签），生成 TextRegion 列表并按高亮颜色关联笔迹角色。
+    def _import_document(self, path: str | None = None, mode: str | None = None) -> None:
+        """导入 PDF/DOCX 文档底图（直接调用路径；界面统一走「背景与底图」窗口）。
+
+        ``path`` / ``mode`` 由调用方传入时不再弹确认框与处理方式选择框；
+        缺省时保持原有文件选择 + 确认 + 处理方式选择的交互。
         """
-        start_dir = str(Path(assets_root()) / "backgrounds")
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入 PDF / Word 文档", start_dir, "文档 (*.pdf *.docx)"
-        )
-        if not path:
-            return
-        ret = QMessageBox.question(
-            self,
-            "导入文档",
-            "导入的文档会按打印预览逐页生成为背景，\n"
-            "替换当前选择的背景图片。是否继续？",
-        )
-        if ret != QMessageBox.StandardButton.Yes:
-            return
+        if path is None:
+            start_dir = str(Path(assets_root()) / "backgrounds")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "导入 PDF / Word 文档", start_dir, "文档 (*.pdf *.docx)"
+            )
+            if not path:
+                return
+            ret = QMessageBox.question(
+                self,
+                "导入文档",
+                "导入的文档会按打印预览逐页生成为背景，\n"
+                "替换当前选择的背景图片。是否继续？",
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
         out_dir = Path(self._out_dir) / ".preview_cache" / "doc_bg"
         try:
             pages, regions = doc_render.document_to_page_images_with_regions(
@@ -1411,7 +1537,13 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "导入失败", str(exc))
             return
-        if regions:
+        page_list = [str(p) for p in pages]
+        raw_pages = [
+            str(raw) if (raw := raw_page_path(p)).is_file() else p
+            for p in page_list
+        ]
+        choice = mode
+        if regions and choice is None:
             # 表格单元格区域（table_index 非 None）单独计数：提示文案区分「高亮填空」与「表格单元格」
             table_cells = sum(1 for r in regions if r.table_index is not None)
             detail = (
@@ -1438,72 +1570,28 @@ class MainWindow(QMainWindow):
             clicked = msg_box.clickedButton()
             if clicked == btn_cancel or clicked is None:
                 return
-            if clicked == btn_keep_raw:
-                raw_pages = [
-                    Path(p).with_name(f"{Path(p).stem}_raw{Path(p).suffix}")
-                    for p in pages
-                ]
-                final_pages = [
-                    str(rp) if rp.exists() else str(p)
-                    for rp, p in zip(raw_pages, pages)
-                ]
-                self._doc_pages = final_pages
-                self._background_dpi = 200.0
-                self._ui.lineEdit_14.setText(
-                    f"{Path(path).name}（{len(final_pages)} 页，完整底图）"
-                )
-                self._ui.lineEdit_2.setText(final_pages[0])
-                self._regions = []
-                self._manual_regions.clear()
-                self._grid_regions.clear()
-                self._editing_row = None
-                self._ui.label_11.end_region_edit()
-                self._show_region_highlight(None)
-                self._refresh_region_list()
-                self._preview_timer.start()
-                return
-            elif clicked == btn_extract:
-                self._doc_pages = [str(p) for p in pages]
-                self._background_dpi = 200.0
-                self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
-                self._ui.lineEdit_2.setText(str(pages[0]))
-                self._sync_detected_roles(regions)
-                self._regions = regions
-                self._manual_regions.clear()
-                self._grid_regions.clear()
-                self._editing_row = None
-                self._ui.label_11.end_region_edit()
-                self._show_region_highlight(None)
-                self._refresh_region_list()
-                QMessageBox.information(
-                    self,
-                    "导入完成",
-                    f"已导入文档底图（共 {len(pages)} 页），\n"
-                    f"自动识别提取了 {len(regions)} 处手写填空区域"
-                    + (
-                        f"（含表格单元格 {table_cells} 个）"
-                        if table_cells
-                        else ""
-                    )
-                    + "，\n已在区域列表中生成对应条目并关联笔迹角色。",
-                )
-                self._preview_timer.start()
-                return
-            else:
-                return
-        else:
-            self._doc_pages = [str(p) for p in pages]
-            self._background_dpi = 200.0
-            self._ui.lineEdit_14.setText(f"{Path(path).name}（{len(pages)} 页）")
-            self._ui.lineEdit_2.setText(str(pages[0]))
-            self._regions = []
-            self._manual_regions.clear()
-            self._grid_regions.clear()
-            self._editing_row = None
-            self._ui.label_11.end_region_edit()
-            self._show_region_highlight(None)
-            self._refresh_region_list()
-            self._preview_timer.start()
+            choice = "keep" if clicked == btn_keep_raw else "extract"
+        chosen_mode = "keep" if choice == "keep" else "extract"
+        try:
+            source_stat = Path(path).stat()
+            source_mtime_ns, source_size = source_stat.st_mtime_ns, source_stat.st_size
+        except OSError:
+            source_mtime_ns, source_size = 0, 0
+        template = DocTemplate(
+            source=str(path),
+            pages=page_list,
+            raw_pages=raw_pages,
+            regions=list(regions),
+            selected=list(range(1, len(page_list) + 1)),
+            mode=chosen_mode,
+            dpi=200.0,
+            source_mtime_ns=source_mtime_ns,
+            source_size=source_size,
+        )
+        self._apply_background_request(
+            document_request(template),
+            notify=bool(regions and chosen_mode == "extract"),
+        )
 
     def _sync_detected_roles(self, regions: list[TextRegion]) -> None:
         """把底图识别出的区域同步到角色列表（对齐 Rust 版 store.importDocument）。
@@ -1536,10 +1624,15 @@ class MainWindow(QMainWindow):
             self._refresh_role_list()
 
     def _sync_doc_state(self) -> None:
-        """背景路径不再指向文档首页时（手动改选），清除文档底图状态。"""
-        if self._doc_pages and self._ui.lineEdit_2.text().strip() != self._doc_pages[0]:
+        """背景路径不再指向文档首页时（手动改选），清除文档底图与模板状态。"""
+        text = self._ui.lineEdit_2.text().strip()
+        self._paper_style = None
+        if self._doc_pages and text != self._doc_pages[0]:
             self._doc_pages = None
+            self._doc_template = None
             self._ui.lineEdit_14.clear()
+        elif self._doc_template is not None and not self._doc_pages:
+            self._doc_template = None
         if not self._doc_pages and not self._applying_params:
             # 手动改选普通背景图片：DPI 回到模型默认 300
             #（空白纸张/文档底图在设置路径后覆盖；预设回填由 _apply_params_impl 统一写入）
@@ -1763,6 +1856,23 @@ class MainWindow(QMainWindow):
         self._refresh_region_list()
         return True
 
+    def _invalidate_background_grid_state(self) -> bool:
+        """当前背景的格子参数 / 逐页上边距失效时复位控件；返回是否做了清理。"""
+        if self._grid_background_path is None and self._page_top_margins is None:
+            return False
+        had_grid = self._grid_background_path is not None
+        self._set_grid_controls(GridLayout())
+        if self._ui.checkBox_grid.isChecked():
+            self._ui.checkBox_grid.setChecked(False)
+        self._grid_background_path = None
+        self._set_page_top_margins(None)
+        self._drop_grid_regions()
+        if had_grid:
+            self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
+        else:
+            self._ui.label_grid_info.setText("背景已更换：旧逐页上边距已失效")
+        return True
+
     def _on_background_changed(self, *_args) -> None:
         """换背景时旧格子结果失效：无论当前是否启用都清空旧格距，避免再启用时套新纸。"""
         if self._applying_params:
@@ -1773,17 +1883,7 @@ class MainWindow(QMainWindow):
             (self._grid_background_path or "") != new_bg
         )
         if grid_stale or margins_stale:
-            had_grid = self._grid_background_path is not None
-            self._set_grid_controls(GridLayout())
-            if self._ui.checkBox_grid.isChecked():
-                self._ui.checkBox_grid.setChecked(False)
-            self._grid_background_path = None
-            self._set_page_top_margins(None)
-            self._drop_grid_regions()
-            if had_grid:
-                self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
-            else:
-                self._ui.label_grid_info.setText("背景已更换：旧逐页上边距已失效")
+            self._invalidate_background_grid_state()
 
     def _detect_grid_from_background(self) -> None:
         """点击“按背景识别格子”：识别并给出完整的交互提示。"""
@@ -2238,10 +2338,14 @@ class MainWindow(QMainWindow):
         self._background_dpi = float(p.background_dpi)
         ui.lineEdit_2.setText(p.background_path)
         # 预设换背景：_applying_params=True 时 _on_background_changed 会直接返回，
-        # 这里必须显式让旧背景上的手动标注失效，否则旧坐标会被带入新背景。
+        # 这里必须显式让旧背景上的手动标注 / 文档模板状态失效，否则旧坐标或旧模板
+        # 会被带入新背景。
         if p.background_path.strip() != old_background:
             self._drop_manual_regions()
             self._drop_grid_regions()
+            self._doc_template = None
+            self._paper_style = None
+            ui.lineEdit_14.clear()
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
         ui.spinBox.setValue(float(p.word_spacing_sigma))

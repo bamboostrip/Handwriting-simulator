@@ -23,9 +23,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 from PIL import Image
@@ -1222,12 +1223,22 @@ def process_tables_on_page(
 # 入口：PDF / DOCX -> 逐页 PNG + 自动识别的 TextRegion
 # ---------------------------------------------------------------------------
 
+class RenderCancelled(Exception):
+    """渲染被调用方协作取消（对话框关闭 / 应用退出），不是渲染失败。"""
+
+
+def _raise_if_cancelled(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise RenderCancelled("渲染已取消")
+
+
 def pdf_to_images_with_regions(
     pdf_path: str | Path,
     out_dir: str | Path,
     dpi: int = 200,
     prefix: str | None = None,
     body_stream: Sequence[BodyElement] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Path], list[TextRegion]]:
     """把 PDF 逐页栅格化为 PNG，并自动检测标记区域。
 
@@ -1236,9 +1247,12 @@ def pdf_to_images_with_regions(
 
     body_stream 为 docx body 元素流（``docx_io.load_body_stream`` 的产物）：
     非空时启用表格单元格识别；PDF 直接导入时为空，行为与旧版一致。
+    cancel_check 提供时在每个页面开始前查询；返回 True 即抛 RenderCancelled
+    停止渲染（已写出的缓存页由下一次渲染的 _clear_stale_pages 清理）。
     """
     import pypdfium2 as pdfium
 
+    _raise_if_cancelled(cancel_check)
     pdf_path = Path(pdf_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1266,6 +1280,7 @@ def pdf_to_images_with_regions(
         start_element = 0
 
         for index, page in enumerate(doc):
+            _raise_if_cancelled(cancel_check)
             image = page.render(scale=scale).to_pil().convert("RGB")
             raw_path = out_dir / f"{prefix}_{index}_raw.png"
             image.save(raw_path)
@@ -1411,7 +1426,96 @@ def find_soffice() -> Path | None:
     return _soffice_from_registry()
 
 
-def _run_soffice(soffice: Path, docx_path: Path, out_dir: Path) -> None:
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """尽力终止外部转换进程及其子进程（Windows 的 soffice/Word 会再派生进程）。"""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:  # noqa: BLE001 - 取消收尾不能让退出路径抛错
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _run_command(
+    cmd: Sequence[str],
+    *,
+    timeout: float = 300.0,
+    cancel_check: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess:
+    """运行外部转换命令；提供 cancel_check 时轮询并在取消/超时时终止进程树。
+
+    cancel_check 为 None 时保持旧实现（直接 subprocess.run），行为与既有测试一致。
+    """
+    if cancel_check is None:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    _raise_if_cancelled(cancel_check)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.05)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if cancel_check():
+                    _terminate_process_tree(proc)
+                    raise RenderCancelled("渲染已取消")
+                if time.monotonic() >= deadline:
+                    _terminate_process_tree(proc)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+    except RenderCancelled:
+        raise
+    except BaseException:
+        _terminate_process_tree(proc)
+        raise
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _run_soffice(
+    soffice: Path,
+    docx_path: Path,
+    out_dir: Path,
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
     """调用 LibreOffice 无头模式把 docx 转 PDF（失败不抛，由调用方按文件判定）。
 
     使用独立的临时用户配置目录（``-env:UserInstallation``）：用户开着
@@ -1420,7 +1524,7 @@ def _run_soffice(soffice: Path, docx_path: Path, out_dir: Path) -> None:
     """
     profile_dir = Path(tempfile.mkdtemp(prefix="handwrite_lo_profile_"))
     try:
-        subprocess.run(
+        _run_command(
             [
                 str(soffice),
                 f"-env:UserInstallation={profile_dir.as_uri()}",
@@ -1432,16 +1536,18 @@ def _run_soffice(soffice: Path, docx_path: Path, out_dir: Path) -> None:
                 str(out_dir),
                 str(docx_path),
             ],
-            capture_output=True,
-            text=True,
-            errors="replace",
             timeout=300,
+            cancel_check=cancel_check,
         )
     finally:
         shutil.rmtree(profile_dir, ignore_errors=True)
 
 
-def docx_to_pdf(docx_path: str | Path, out_dir: str | Path) -> Path:
+def docx_to_pdf(
+    docx_path: str | Path,
+    out_dir: str | Path,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
     """把 DOCX 转成 PDF（Word COM 优先，LibreOffice 兜底）。
 
     LibreOffice 查找覆盖 PATH 与各平台默认安装目录（Windows 版不写 PATH），
@@ -1451,28 +1557,35 @@ def docx_to_pdf(docx_path: str | Path, out_dir: str | Path) -> Path:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / (docx_path.stem + ".pdf")
+    _raise_if_cancelled(cancel_check)
+    # 先清掉上一次转换留下的 PDF：否则本次转换失败时会把旧 PDF 误判为成功
+    _remove_quietly(pdf_path)
 
     if sys.platform == "win32":
         script = _word_com_script(docx_path, pdf_path)
         try:
-            subprocess.run(
+            _run_command(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True,
-                text=True,
-                errors="replace",  # PowerShell 中文系统输出 GBK，避免解码崩溃
                 timeout=300,
+                cancel_check=cancel_check,
             )
             # Word 退出阶段（$word.Quit）偶发 RPC 已断开的 COM 异常使退出码非 0，
             # 但此时 PDF 已生成；以文件存在为准判断转换成功
             if pdf_path.exists():
                 return pdf_path
+        except RenderCancelled:
+            _remove_quietly(pdf_path)
+            raise
         except (OSError, subprocess.TimeoutExpired):
             pass  # Word 未安装或转换失败，继续尝试 LibreOffice
 
     soffice = find_soffice()
     if soffice is not None:
         try:
-            _run_soffice(soffice, docx_path, out_dir)
+            _run_soffice(soffice, docx_path, out_dir, cancel_check=cancel_check)
+        except RenderCancelled:
+            _remove_quietly(pdf_path)
+            raise
         except (OSError, subprocess.TimeoutExpired):
             pass
         if pdf_path.exists():
@@ -1527,13 +1640,19 @@ def _word_com_script(docx_path: Path, pdf_path: Path) -> str:
 
 
 def document_to_page_images_with_regions(
-    path: str | Path, out_dir: str | Path, dpi: int = 200
+    path: str | Path,
+    out_dir: str | Path,
+    dpi: int = 200,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Path], list[TextRegion]]:
     """入口：PDF 直接渲染；DOCX 先转 PDF。返回逐页 PNG 路径与自动识别的 TextRegion 列表。"""
+    _raise_if_cancelled(cancel_check)
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        return pdf_to_images_with_regions(path, out_dir, dpi=dpi)
+        return pdf_to_images_with_regions(
+            path, out_dir, dpi=dpi, cancel_check=cancel_check
+        )
     if suffix == ".docx":
         # 表格结构解析失败不阻塞导入：退化为纯底图（表格保持印刷）
         from .docx_io import load_body_stream
@@ -1542,9 +1661,15 @@ def document_to_page_images_with_regions(
             body_stream = load_body_stream(path)
         except Exception:  # noqa: BLE001
             body_stream = []
-        pdf_path = docx_to_pdf(path, out_dir)
+        pdf_path = docx_to_pdf(path, out_dir, cancel_check=cancel_check)
+        _raise_if_cancelled(cancel_check)
         return pdf_to_images_with_regions(
-            pdf_path, out_dir, dpi=dpi, prefix=path.stem, body_stream=body_stream
+            pdf_path,
+            out_dir,
+            dpi=dpi,
+            prefix=path.stem,
+            body_stream=body_stream,
+            cancel_check=cancel_check,
         )
     raise ValueError(f"不支持的文档类型：{path.suffix}（支持 .pdf / .docx）")
 
