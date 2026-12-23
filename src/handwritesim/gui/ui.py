@@ -1512,19 +1512,42 @@ class Ui_Form(object):
         self.btn_detect_grid.setToolTip("根据当前背景图片自动识别等距稿纸格子；失败时请手填参数")
         row_grid_actions.addWidget(self.btn_detect_grid)
         gg.addLayout(row_grid_actions, 5, 0, 1, 4)
+
+        row_grid_actions2 = QtWidgets.QHBoxLayout()
+        self.btn_calibrate_grid = QtWidgets.QPushButton("校准排版", self.group_grid)
+        self.btn_calibrate_grid.setObjectName("btn_calibrate_grid")
+        self.btn_calibrate_grid.setToolTip(
+            "按识别出的格子推荐字号并启用格子对齐；多页模板各页格线起点不同时自动写入逐页上边距"
+        )
+        row_grid_actions2.addWidget(self.btn_calibrate_grid)
+        self.btn_generate_grid_regions = QtWidgets.QPushButton("生成文字区域", self.group_grid)
+        self.btn_generate_grid_regions.setObjectName("btn_generate_grid_regions")
+        self.btn_generate_grid_regions.setToolTip(
+            "按当前格子参数批量生成文字区域：每格一个适合作文纸/表格填空，每行一个适合整行书写"
+        )
+        row_grid_actions2.addWidget(self.btn_generate_grid_regions)
+        self.combo_grid_granularity = QtWidgets.QComboBox(self.group_grid)
+        self.combo_grid_granularity.setObjectName("combo_grid_granularity")
+        self.combo_grid_granularity.addItems(["每格一个", "每行一个"])
+        self.combo_grid_granularity.setToolTip("生成文字区域的粒度：每格一个 / 每行一个")
+        row_grid_actions2.addWidget(self.combo_grid_granularity)
+        row_grid_actions2.addStretch(1)
+        gg.addLayout(row_grid_actions2, 6, 0, 1, 4)
+
         self.label_grid_info = QtWidgets.QLabel(self.group_grid)
         self.label_grid_info.setObjectName("label_grid_info")
         self.label_grid_info.setWordWrap(True)
         self.label_grid_info.setProperty("hint", True)
         self.label_grid_info.setText("未启用格子对齐")
-        gg.addWidget(self.label_grid_info, 6, 0, 1, 4)
+        gg.addWidget(self.label_grid_info, 7, 0, 1, 4)
         gg.addWidget(
             _hint_label(
                 self.group_grid,
                 "坐标、格宽、格高、行步进均为背景原图像素（预览降采样时自动等比缩放）。"
-                "启用后按行列落格，字距/行距扰动与页边距在此模式下不参与；框选区域不继承格子。",
+                "启用后按行列落格，字距/行距扰动与页边距在此模式下不参与；框选区域不继承格子。"
+                "「校准排版」按格高推荐字号并启用格子对齐；多页模板首页带页眉时可写入逐页上边距。",
             ),
-            7,
+            8,
             0,
             1,
             4,

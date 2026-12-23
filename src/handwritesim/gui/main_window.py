@@ -35,7 +35,14 @@ from ..core.models import (
     InkParams,
     default_roles,
 )
-from ..core.grid import GridLayout, detect_grid
+from ..core.grid import (
+    GRID_REGION_LIMIT,
+    GridLayout,
+    calibrate_grid,
+    detect_grid,
+    grid_region_count,
+    regions_from_grid,
+)
 from ..core import doc_render
 from ..core import paper
 from ..core import presets
@@ -202,6 +209,11 @@ class MainWindow(QMainWindow):
         self._manual_regions: weakref.WeakValueDictionary[int, TextRegion] = (
             weakref.WeakValueDictionary()
         )
+        # 由「生成文字区域」按格子批量生成的区域：重新生成/换背景/改格距时只替换这一批，
+        # 不影响手动框选与文档自动识别的区域。
+        self._grid_regions: weakref.WeakValueDictionary[int, TextRegion] = (
+            weakref.WeakValueDictionary()
+        )
         self._preview_scale = 1.0
         # 上一次的区域数量：用于「首次生成区域时自动展开文字区域组」
         self._region_count_last = 0
@@ -225,6 +237,10 @@ class MainWindow(QMainWindow):
         self._applying_grid = False
         # 当前启用中的 grid 对应的背景路径；背景变更时用于失效旧格子。
         self._grid_background_path: str | None = None
+        # 逐页上边距（多页模板首页带页眉时格线起点不同），由「校准排版」按页写入。
+        self._page_top_margins: list[float] | None = None
+        # 校准排版程序化写入上边距输入框时，避免被“手动修改”信号清掉逐页状态。
+        self._applying_page_margins = False
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(300)
@@ -308,6 +324,8 @@ class MainWindow(QMainWindow):
         ui.btn_import_docx.clicked.connect(self._import_docx)
         # 格子对齐 / 实验功能
         ui.btn_detect_grid.clicked.connect(self._detect_grid_from_background)
+        ui.btn_calibrate_grid.clicked.connect(self._calibrate_grid_layout)
+        ui.btn_generate_grid_regions.clicked.connect(self._generate_grid_regions)
         ui.checkBox_grid.toggled.connect(self._on_grid_enabled_toggled)
         for spin in (
             ui.doubleSpinBox_grid_x0,
@@ -316,10 +334,11 @@ class MainWindow(QMainWindow):
             ui.doubleSpinBox_grid_row_step,
             ui.doubleSpinBox_grid_cell_h,
         ):
-            spin.valueChanged.connect(self._on_grid_param_edited)
+            spin.valueChanged.connect(self._on_grid_geometry_edited)
         for spin in (ui.spinBox_grid_cols, ui.spinBox_grid_rows):
-            spin.valueChanged.connect(self._on_grid_param_edited)
+            spin.valueChanged.connect(self._on_grid_geometry_edited)
         ui.checkBox_grid_center.toggled.connect(self._on_grid_param_edited)
+        ui.lineEdit_3.textChanged.connect(self._on_top_margin_edited)
         ui.pushButton_sdt_pack.clicked.connect(self._choose_sdt_pack)
         ui.checkBox_ink.toggled.connect(lambda _: self._refresh_experimental_controls())
         self._refresh_grid_controls()
@@ -1228,6 +1247,7 @@ class MainWindow(QMainWindow):
             return
         self._regions.clear()
         self._manual_regions.clear()
+        self._grid_regions.clear()
         self._editing_row = None
         self._ui.label_11.end_region_edit()
         self._show_region_highlight(None)
@@ -1435,6 +1455,7 @@ class MainWindow(QMainWindow):
                 self._ui.lineEdit_2.setText(final_pages[0])
                 self._regions = []
                 self._manual_regions.clear()
+                self._grid_regions.clear()
                 self._editing_row = None
                 self._ui.label_11.end_region_edit()
                 self._show_region_highlight(None)
@@ -1449,6 +1470,7 @@ class MainWindow(QMainWindow):
                 self._sync_detected_roles(regions)
                 self._regions = regions
                 self._manual_regions.clear()
+                self._grid_regions.clear()
                 self._editing_row = None
                 self._ui.label_11.end_region_edit()
                 self._show_region_highlight(None)
@@ -1476,6 +1498,7 @@ class MainWindow(QMainWindow):
             self._ui.lineEdit_2.setText(str(pages[0]))
             self._regions = []
             self._manual_regions.clear()
+            self._grid_regions.clear()
             self._editing_row = None
             self._ui.label_11.end_region_edit()
             self._show_region_highlight(None)
@@ -1561,6 +1584,9 @@ class MainWindow(QMainWindow):
         p.regions = [copy.deepcopy(r) for r in self._regions]
         # 格子对齐：未勾选时不写入任何格子参数，旧预设/默认行为保持 None。
         p.grid = self._grid_from_ui() if ui.checkBox_grid.isChecked() else None
+        p.page_top_margins = (
+            [float(v) for v in self._page_top_margins] if self._page_top_margins else None
+        )
         p.sdt_enabled = bool(ui.checkBox_sdt.isChecked())
         p.sdt_pack_path = ui.lineEdit_sdt_pack.text().strip()
         if ui.checkBox_ink.isChecked():
@@ -1658,24 +1684,106 @@ class MainWindow(QMainWindow):
         if error:
             self._ui.label_grid_info.setText(f"格子参数待完善：{error}")
         else:
-            self._ui.label_grid_info.setText(
+            info = (
                 f"手动参数：格宽 {grid.cell_w:.2f}，格高 {grid.cell_h or grid.row_step:.2f}，"
                 f"行步进 {grid.row_step:.2f}；{grid.cols or '自动'} 列 × {grid.rows or '自动'} 行"
             )
+            if self._page_top_margins:
+                info += f"；逐页上边距 {len(self._page_top_margins)} 页"
+            self._ui.label_grid_info.setText(info)
         if self._ui.checkBox_grid.isChecked():
             self._grid_background_path = self._ui.lineEdit_2.text().strip()
+
+    def _set_page_top_margins(self, margins: list[float] | None) -> None:
+        """设置逐页上边距并同步界面提示（不改写上边距输入框的文本）。"""
+        self._page_top_margins = [float(v) for v in margins] if margins else None
+        ui = self._ui
+        if self._page_top_margins:
+            values = self._page_top_margins
+            shown = "、".join(f"{v:g}" for v in values[:8])
+            if len(values) > 8:
+                shown += f"…（共 {len(values)} 页）"
+            tip = f"逐页上边距：{shown}；手动修改上边距或格子起点 Y 将退回单值"
+            ui.lineEdit_3.setToolTip(tip)
+            ui.doubleSpinBox_grid_y0.setToolTip(tip)
+        else:
+            ui.lineEdit_3.setToolTip("")
+            ui.doubleSpinBox_grid_y0.setToolTip("第 1 行格子顶边（背景原图像素，可为小数）")
+
+    def _on_top_margin_edited(self, *_args) -> None:
+        """手动修改上边距：退回单值（不再按页覆盖），并清掉 tooltip 提示。"""
+        if self._applying_params or self._applying_page_margins:
+            return
+        if self._page_top_margins:
+            self._set_page_top_margins(None)
+            if self._ui.checkBox_grid.isChecked():
+                self._on_grid_param_edited()
+
+    def _on_grid_geometry_edited(self, *_args) -> None:
+        """手动修改格子几何：清掉未填字的批量区域占位，保留已填内容的区域。"""
+        if not self._applying_grid:
+            if self._page_top_margins:
+                self._set_page_top_margins(None)
+            self._drop_grid_regions(only_empty=True)
+        self._on_grid_param_edited()
+
+    @staticmethod
+    def _region_has_text(region: TextRegion) -> bool:
+        """区域是否包含文字（纯文本或段落/runs）；用于保护用户已填写的批量区域。"""
+        return bool(region.text.strip()) or any(
+            (p.plain_text().strip() or p.text.strip())
+            for p in (region.paragraphs or [])
+        )
+
+    def _drop_grid_regions(self, *, only_empty: bool = False) -> bool:
+        """移除由「生成文字区域」批量生成的区域（保留手动框选与自动识别区域）。
+
+        only_empty=True 时只清理尚未填写文字的占位区域，已填内容的区域保留，
+        避免改格距 / 重新识别时静默丢掉用户输入。
+        """
+        if not self._grid_regions:
+            return False
+
+        def _removable(region: TextRegion) -> bool:
+            if self._grid_regions.get(id(region)) is not region:
+                return False
+            return not only_empty or not self._region_has_text(region)
+
+        kept = [r for r in self._regions if not _removable(r)]
+        if len(kept) == len(self._regions):
+            if not only_empty:
+                self._grid_regions.clear()
+            return False
+        self._regions = kept
+        kept_ids = {id(r) for r in kept if self._grid_regions.get(id(r)) is r}
+        for key in list(self._grid_regions.keys()):
+            if key not in kept_ids:
+                self._grid_regions.pop(key, None)
+        self._cancel_region_edit()
+        self._refresh_region_list()
+        return True
 
     def _on_background_changed(self, *_args) -> None:
         """换背景时旧格子结果失效：无论当前是否启用都清空旧格距，避免再启用时套新纸。"""
         if self._applying_params:
             return
         new_bg = self._ui.lineEdit_2.text().strip()
-        if self._grid_background_path is not None and self._grid_background_path != new_bg:
+        grid_stale = self._grid_background_path is not None and self._grid_background_path != new_bg
+        margins_stale = self._page_top_margins is not None and (
+            (self._grid_background_path or "") != new_bg
+        )
+        if grid_stale or margins_stale:
+            had_grid = self._grid_background_path is not None
             self._set_grid_controls(GridLayout())
             if self._ui.checkBox_grid.isChecked():
                 self._ui.checkBox_grid.setChecked(False)
             self._grid_background_path = None
-            self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
+            self._set_page_top_margins(None)
+            self._drop_grid_regions()
+            if had_grid:
+                self._ui.label_grid_info.setText("背景已更换：旧格子参数已失效，请重新识别或手动填写")
+            else:
+                self._ui.label_grid_info.setText("背景已更换：旧逐页上边距已失效")
 
     def _detect_grid_from_background(self) -> None:
         """点击“按背景识别格子”：识别并给出完整的交互提示。"""
@@ -1720,6 +1828,10 @@ class MainWindow(QMainWindow):
             self._ui.checkBox_grid.setChecked(True)
         self._refresh_grid_controls()
         self._grid_background_path = path_text
+        # 新识别结果只对应当前页，旧的逐页上边距失效；未填字的批量区域占位清掉，
+        # 已填内容的区域保留，避免静默丢失用户输入。
+        self._set_page_top_margins(None)
+        self._drop_grid_regions(only_empty=True)
         info = (
             f"已识别：格宽 {grid.cell_w:.2f} × 格高 {grid.cell_h:.2f}，"
             f"行步进 {grid.row_step:.2f}，{grid.cols} 列 × {grid.rows} 行，"
@@ -1735,6 +1847,152 @@ class MainWindow(QMainWindow):
                 f"{info}\n建议人工核对起点与格距；如不正确请手动修改格子参数。",
             )
         return True
+
+    def _background_page_paths(self) -> list[str]:
+        """当前背景的全部页路径：多页文档底图用 _doc_pages，否则单张背景。"""
+        if self._doc_pages:
+            return list(self._doc_pages)
+        path = self._ui.lineEdit_2.text().strip()
+        return [path] if path else []
+
+    def _calibrate_grid_layout(self) -> None:
+        """按当前背景（多页逐页）校准格子排版：推荐字号 + 启用格子对齐 + 逐页上边距。"""
+        pages = self._background_page_paths()
+        if not pages or not Path(pages[0]).is_file():
+            QMessageBox.information(self, "校准排版", "请先选择有效的背景图片。")
+            return
+        detections = []
+        for path in pages:
+            try:
+                detections.append(detect_grid(path))
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "校准排版", f"读取或识别背景图片失败：{exc}")
+                return
+        calibration = calibrate_grid(detections)
+        if calibration is None:
+            QMessageBox.information(
+                self,
+                "校准排版",
+                "未能在当前背景中识别出等距稿纸格子。\n请手动填写格子参数后再试，或更换稿纸。",
+            )
+            return
+        ui = self._ui
+        grid = calibration.grid
+        self._set_grid_controls(grid)
+        if not ui.checkBox_grid.isChecked():
+            ui.checkBox_grid.setChecked(True)
+        self._refresh_grid_controls()
+        self._grid_background_path = ui.lineEdit_2.text().strip()
+        self._set_page_top_margins(calibration.page_top_margins)
+        if calibration.page_top_margins:
+            # 上边距输入框显示首页值；手动改动会退回单值（见 _on_top_margin_edited）。
+            self._applying_page_margins = True
+            try:
+                ui.lineEdit_3.setText(str(int(round(calibration.page_top_margins[0]))))
+            finally:
+                self._applying_page_margins = False
+        ui.lineEdit_9.setText(str(calibration.font_size))
+        # 重新校准只清理未填字的批量区域占位，已填内容的区域保留。
+        self._drop_grid_regions(only_empty=True)
+        info = (
+            f"已校准：字号 {calibration.font_size}，"
+            f"格宽 {grid.cell_w:.2f} × 格高 {grid.cell_h or grid.row_step:.2f}，"
+            f"{grid.cols or '自动'} 列 × {grid.rows or '自动'} 行"
+        )
+        if calibration.page_top_margins:
+            values = "、".join(f"{v:g}" for v in calibration.page_top_margins[:6])
+            info += f"；逐页上边距 {values}"
+            if len(calibration.page_top_margins) > 6:
+                info += "…"
+        if calibration.notes:
+            info += "；" + "；".join(calibration.notes)
+        ui.label_grid_info.setText(info)
+        self._preview_timer.start()
+
+    def _generate_grid_regions(self) -> None:
+        """按当前格子参数批量生成文字区域（每格 / 每行），替换上次生成的这一批。"""
+        ui = self._ui
+        grid = self._grid_from_ui()
+        error = grid.validation_error()
+        if error:
+            QMessageBox.information(
+                self,
+                "生成文字区域",
+                f"格子参数不可用：{error}\n请先识别或手动填写格子参数。",
+            )
+            return
+        pages = self._background_page_paths()
+        if not pages or not any(Path(p).is_file() for p in pages):
+            QMessageBox.information(self, "生成文字区域", "请先选择有效的背景图片。")
+            return
+        per_row = ui.combo_grid_granularity.currentIndex() == 1
+        new_regions: list[TextRegion] = []
+        expected_total = 0
+        for page_index, path in enumerate(pages):
+            if not Path(path).is_file():
+                continue
+            try:
+                with Image.open(path) as img:
+                    width, height = img.size
+            except Exception:  # noqa: BLE001
+                continue
+            y0 = None
+            if self._page_top_margins and page_index < len(self._page_top_margins):
+                y0 = float(self._page_top_margins[page_index])
+            expected_total += grid_region_count(grid, width, height, y0=y0, per_row=per_row)
+            remaining = GRID_REGION_LIMIT - len(new_regions)
+            if remaining <= 0:
+                continue
+            new_regions.extend(
+                regions_from_grid(
+                    grid, width, height, page=page_index + 1, y0=y0,
+                    per_row=per_row, limit=remaining,
+                )
+            )
+        if not new_regions:
+            QMessageBox.information(
+                self,
+                "生成文字区域",
+                "当前格子参数在背景画布内放不下任何格子行/列，\n请检查起点、格宽与行列数。",
+            )
+            return
+        # 上次生成的区域里已有用户填写的文字时先确认，避免重新生成静默覆盖内容。
+        filled = sum(
+            1
+            for r in self._regions
+            if self._grid_regions.get(id(r)) is r and self._region_has_text(r)
+        )
+        if filled:
+            ret = QMessageBox.question(
+                self,
+                "生成文字区域",
+                f"上次生成的区域中有 {filled} 个已填写文字，\n"
+                "重新生成将替换它们（手动框选与自动识别区域不受影响）。\n是否继续？",
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+        # 只替换上次由本功能生成的区域；手动框选与文档自动识别区域原样保留。
+        self._drop_grid_regions()
+        self._regions.extend(new_regions)
+        for region in new_regions:
+            self._grid_regions[id(region)] = region
+        self._cancel_region_edit()
+        self._refresh_region_list()
+        truncated = expected_total > len(new_regions)
+        tip = (
+            f"已生成 {len(new_regions)} 个文字区域（"
+            f"{'每行一个' if per_row else '每格一个'}）"
+        )
+        if truncated:
+            tip += f"；超过上限 {GRID_REGION_LIMIT}，仅生成前 {GRID_REGION_LIMIT} 个"
+        ui.label_grid_info.setText(tip)
+        if truncated:
+            QMessageBox.information(
+                self,
+                "生成文字区域",
+                tip + "。\n可改用「每行一个」减少数量，或清空部分区域后再生成。",
+            )
+        self._preview_timer.start()
 
     def _choose_sdt_pack(self) -> None:
         """为 SDT 轨迹渲染选择自定义 zip 轨迹包（目录可直接在路径框输入）。"""
@@ -1983,6 +2241,7 @@ class MainWindow(QMainWindow):
         # 这里必须显式让旧背景上的手动标注失效，否则旧坐标会被带入新背景。
         if p.background_path.strip() != old_background:
             self._drop_manual_regions()
+            self._drop_grid_regions()
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
         ui.spinBox.setValue(float(p.word_spacing_sigma))
@@ -2023,6 +2282,19 @@ class MainWindow(QMainWindow):
             self._refresh_grid_controls()
         finally:
             self._applying_grid = previous_grid
+        # 预设/完整参数回填后旧格距上的空占位区域清掉；同一背景上已填内容的
+        # 批量区域保留（换背景时上面已整批清理）。
+        self._drop_grid_regions(only_empty=True)
+        self._set_page_top_margins(
+            [float(v) for v in p.page_top_margins] if p.page_top_margins else None
+        )
+        if p.page_top_margins:
+            # 上边距输入框显示首页值；手动改动会退回单值。
+            self._applying_page_margins = True
+            try:
+                ui.lineEdit_3.setText(str(int(round(float(p.page_top_margins[0])))))
+            finally:
+                self._applying_page_margins = False
 
         ui.checkBox_sdt.setChecked(bool(p.sdt_enabled))
         # 旧预设/显式空路径启用时回填便携包随附的默认包；未携带 assets/ 的独立 exe 仍为空。
@@ -2310,6 +2582,11 @@ class MainWindow(QMainWindow):
         preview.font_size = max(1.0, preview.font_size)
         # 格子几何同样按比例缩放，保留浮点不取整（行列数/居中开关不变）。
         preview.grid = params.grid.scaled(scale) if params.grid is not None else None
+        preview.page_top_margins = (
+            [float(v) * scale for v in params.page_top_margins]
+            if params.page_top_margins
+            else None
+        )
         if params.roles is not None:
             preview.roles = []
             for r in params.roles:

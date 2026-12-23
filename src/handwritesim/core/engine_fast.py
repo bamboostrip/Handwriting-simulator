@@ -17,7 +17,7 @@ import copy
 import math
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Tuple
 
@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 
 from .export import save_pages
-from .grid import GridLayout, grid_metrics, is_closing_punct
+from .grid import GridLayout, GridMetrics, grid_metrics, is_closing_punct
 from .ink import apply_and_blend as _ink_apply_and_blend, effect_seed as _ink_effect_seed
 from .models import HandwritingParams, Paragraph, TextRegion, TextRun, HandwritingRole, parse_color
 from .paths import resolve_sdt_pack_path
@@ -318,6 +318,39 @@ def _shift_mask_down(mask: np.ndarray, shift: int, height: int) -> np.ndarray:
     return out
 
 
+def _region_has_text(region: TextRegion) -> bool:
+    """区域是否包含可渲染文字（纯文本或段落/runs）；空占位区域不进入区域渲染路径。"""
+    return bool(region.text.strip()) or bool(
+        region.paragraphs
+        and any(p.plain_text().strip() or p.text.strip() for p in region.paragraphs)
+    )
+
+
+def _page_top_margin(params: HandwritingParams, page_index: int) -> float:
+    """按页取上边距：page_top_margins 覆盖 top_margin，越界回退单值。"""
+    margins = params.page_top_margins
+    if margins and 0 <= page_index < len(margins):
+        return float(margins[page_index])
+    return float(params.top_margin)
+
+
+def _grid_page_geometry(
+    params: HandwritingParams,
+    grid: GridLayout,
+    width: int,
+    height: int,
+    page_index: int,
+) -> tuple[GridMetrics | None, float]:
+    """第 page_index 页的格子几何与首行顶边 y（逐页上边距覆盖 grid.y0）。"""
+    y0 = float(grid.y0)
+    margins = params.page_top_margins
+    if margins and 0 <= page_index < len(margins):
+        y0 = float(margins[page_index])
+    if y0 == float(grid.y0):
+        return grid_metrics(grid, width, height), y0
+    return grid_metrics(replace(grid, y0=y0), width, height), y0
+
+
 def _layout_text(
     params: HandwritingParams,
     rand: random.Random,
@@ -327,6 +360,7 @@ def _layout_text(
     height: int,
     force_first_line: bool = False,
     sdt: SdtStore | None = None,
+    page_index: int = 0,
 ) -> Tuple[np.ndarray, int]:
     """在 width×height 画布内排版文字，返回前景掩码与消费的字符数。
 
@@ -359,7 +393,7 @@ def _layout_text(
     line_spacing = float(params.line_spacing) + float(params.font_size)
     end_chars = params.end_chars
     start_chars = params.start_chars
-    top, bottom = params.top_margin, params.bottom_margin
+    top, bottom = _page_top_margin(params, page_index), params.bottom_margin
     left, right = params.left_margin, params.right_margin
     text_len = len(text)
 
@@ -1318,7 +1352,7 @@ def _plan_grid_pages(
     grid = params.grid
     if grid is None:
         return [[]]
-    metrics = grid_metrics(grid, width, height)
+    metrics, _ = _grid_page_geometry(params, grid, width, height, 0)
     if metrics is None:
         raise HandwritingParams.ValidationError(
             "格子参数没有可用的格位：请检查起点/格宽/行列数是否落在背景画布内"
@@ -1463,10 +1497,27 @@ def _plan_grid_pages(
 
     if not placements:
         return [[]]
-    page_count = max(p.row for p in placements) // metrics.rows + 1
-    pages: list[list[_GridPlacement]] = [[] for _ in range(page_count)]
+    # 逐页容量可能因 page_top_margins（首页页眉导致起点不同）而不同：
+    # 按每页实际可用行数切页，再把全局行号映射回页内行号。
+    pages: list[list[_GridPlacement]] = []
+    current: list[_GridPlacement] = []
+    row_base = 0
+    page_index = 0
+    rows_cap = metrics.rows
     for placement in placements:
-        pages[placement.row // metrics.rows].append(placement)
+        while placement.row >= row_base + rows_cap:
+            pages.append(current)
+            current = []
+            row_base += rows_cap
+            page_index += 1
+            page_metrics, _ = _grid_page_geometry(params, grid, width, height, page_index)
+            if page_metrics is None:
+                raise HandwritingParams.ValidationError(
+                    f"第 {page_index + 1} 页上边距过大，放不下任何格子行"
+                )
+            rows_cap = page_metrics.rows
+        current.append(placement)
+    pages.append(current)
     return pages
 
 
@@ -1486,7 +1537,7 @@ def _grid_rasterize_pages(
     grid = params.grid
     if grid is None:
         return
-    metrics = grid_metrics(grid, width, height)
+    metrics, _ = _grid_page_geometry(params, grid, width, height, 0)
     if metrics is None:
         raise HandwritingParams.ValidationError(
             "格子参数没有可用的格位：请检查起点/格宽/行列数是否落在背景画布内"
@@ -1509,13 +1560,19 @@ def _grid_rasterize_pages(
         return font
 
     def draw_one(
-        draw: ImageDraw.ImageDraw, p: _GridPlacement, overlay: np.ndarray | None
+        draw: ImageDraw.ImageDraw,
+        p: _GridPlacement,
+        overlay: np.ndarray | None,
+        page_metrics: GridMetrics,
+        page_y0: float,
+        row_base: int,
     ) -> None:
         font = get_font(p.font_path, p.size)
         ascent, descent = font.getmetrics()
-        cell_x = float(grid.x0) + p.col * metrics.cell_w
-        cell_y = float(grid.y0) + (p.row % metrics.rows) * metrics.row_step
-        baseline = cell_y + metrics.cell_h * 0.5 + (ascent - descent) * 0.5
+        cell_x = float(grid.x0) + p.col * page_metrics.cell_w
+        local_row = p.row - row_base
+        cell_y = page_y0 + local_row * page_metrics.row_step
+        baseline = cell_y + page_metrics.cell_h * 0.5 + (ascent - descent) * 0.5
         y_top = round(baseline - ascent)
         try:
             advance = float(font.getlength(p.ch))
@@ -1524,9 +1581,9 @@ def _grid_rasterize_pages(
             advance = float(bbox[2] - bbox[0])
         if p.squeezed:
             # 格心再右移 1/4 格，贴近本行最后一格的前一个字。
-            pen_x = cell_x + (metrics.cell_w - advance) * 0.5 + metrics.cell_w * 0.25
+            pen_x = cell_x + (page_metrics.cell_w - advance) * 0.5 + page_metrics.cell_w * 0.25
         elif grid.center:
-            pen_x = cell_x + (metrics.cell_w - advance) * 0.5
+            pen_x = cell_x + (page_metrics.cell_w - advance) * 0.5
         else:
             pen_x = cell_x
         x = round(pen_x)
@@ -1565,7 +1622,13 @@ def _grid_rasterize_pages(
                 {},
             )
 
-    for page in pages:
+    row_base = 0
+    for page_index, page in enumerate(pages):
+        page_metrics, page_y0 = _grid_page_geometry(params, grid, width, height, page_index)
+        if page_metrics is None:
+            raise HandwritingParams.ValidationError(
+                f"第 {page_index + 1} 页上边距过大，放不下任何格子行"
+            )
         if split_layers:
             layer_imgs: dict[tuple[int, str], Image.Image] = {}
             layer_draws: dict[tuple[int, str], ImageDraw.ImageDraw] = {}
@@ -1587,7 +1650,10 @@ def _grid_rasterize_pages(
                     if overlay is None:
                         overlay = np.zeros((height, width), dtype=bool)
                         layer_overlays[key] = overlay
-                draw_one(layer_draws[key], placement, overlay)
+                draw_one(
+                    layer_draws[key], placement, overlay,
+                    page_metrics, page_y0, row_base,
+                )
             yield {
                 key: (
                     np.asarray(img, dtype=bool) | layer_overlays[key]
@@ -1601,11 +1667,12 @@ def _grid_rasterize_pages(
             draw = ImageDraw.Draw(img)
             overlay = np.zeros((height, width), dtype=bool) if sdt is not None else None
             for placement in page:
-                draw_one(draw, placement, overlay)
+                draw_one(draw, placement, overlay, page_metrics, page_y0, row_base)
             mask = np.asarray(img, dtype=bool)
             if overlay is not None:
                 mask = mask | overlay
             yield mask
+        row_base += page_metrics.rows
 
 
 # ---------------------------------------------------------------------------
@@ -1967,6 +2034,8 @@ class FastEngine:
         rp.regions = None
         # 格子对齐只作用于主正文；框选区域保持自身流式排版（Rust v0.6.3 语义）。
         rp.grid = None
+        # 逐页上边距属于主文档模板，框选区域以自身矩形为界、不继承。
+        rp.page_top_margins = None
         # 区域内边距（以矩形自身为界）
         rp.left_margin = region.margin_left or 0
         rp.right_margin = region.margin_right or 0
@@ -2169,7 +2238,10 @@ class FastEngine:
         masks: list[np.ndarray] = []
         start = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height, sdt=sdt)
+            mask, start = _layout_text(
+                params, rand, params.text, start, width, height,
+                sdt=sdt, page_index=len(masks),
+            )
             masks.append(mask)
             if start >= len(params.text):
                 break
@@ -2262,11 +2334,7 @@ class FastEngine:
             ]
         ] = []
         for index, region in enumerate(params.regions or []):
-            has_text = bool(region.text.strip()) or (
-                bool(region.paragraphs)
-                and any(p.plain_text().strip() or p.text.strip() for p in region.paragraphs)
-            )
-            if not has_text:
+            if not _region_has_text(region):
                 continue
             ox = max(0, min(int(region.x), width - 1))
             oy = max(0, min(int(region.y), height - 1))
@@ -2557,7 +2625,7 @@ class FastEngine:
         line_spacing = float(params.line_spacing) + float(params.font_size)
         lead = line_spacing - float(params.font_size)
         # 预览降采样会使边距为浮点，这里取整以保证 numpy 索引为整数
-        top, bottom = int(params.top_margin), int(params.bottom_margin)
+        bottom = int(params.bottom_margin)
         # 与纯文本路径 _layout_page 的换页条件一致
         limit = height - bottom - float(params.font_size)
 
@@ -2588,7 +2656,8 @@ class FastEngine:
 
         page_canvas = np.zeros((height, width), dtype=bool)
         yielded = False
-        draw_y = float(top) + lead
+        page_index = 0
+        draw_y = _page_top_margin(params, page_index) + lead
         lines_on_page = 0
         for band, off in all_lines:
             # 与纯文本路径一致：前导空行也占行位；只要本页已排过行（即使仍是
@@ -2596,8 +2665,9 @@ class FastEngine:
             if draw_y > limit and (page_canvas.any() or lines_on_page > 0):
                 yield page_canvas
                 yielded = True
+                page_index += 1
                 page_canvas = np.zeros((height, width), dtype=bool)
-                draw_y = float(top) + lead
+                draw_y = _page_top_margin(params, page_index) + lead
                 lines_on_page = 0
             if band is not None:
                 row0 = int(round(draw_y + off))
@@ -2624,7 +2694,7 @@ class FastEngine:
             rand = self._new_rand()
         line_spacing = float(params.line_spacing) + float(params.font_size)
         lead = line_spacing - float(params.font_size)
-        top, bottom = int(params.top_margin), int(params.bottom_margin)
+        bottom = int(params.bottom_margin)
         limit = height - bottom - float(params.font_size)
 
         all_lines: list[tuple[dict[tuple[int, str], np.ndarray] | None, float]] = []
@@ -2664,14 +2734,16 @@ class FastEngine:
 
         page_dict: dict[tuple[int, str], np.ndarray] = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
         yielded = False
-        draw_y = float(top) + lead
+        page_index = 0
+        draw_y = _page_top_margin(params, page_index) + lead
         lines_on_page = 0
         for band_dict, off in all_lines:
             if draw_y > limit and (any(v.any() for v in page_dict.values()) or lines_on_page > 0):
                 yield page_dict
                 yielded = True
+                page_index += 1
                 page_dict = {k: np.zeros((height, width), dtype=bool) for k in all_keys}
-                draw_y = float(top) + lead
+                draw_y = _page_top_margin(params, page_index) + lead
                 lines_on_page = 0
             if band_dict is not None:
                 for key in list(band_dict.keys()):
@@ -2791,7 +2863,9 @@ class FastEngine:
         GUI/CLI 各自决定，纯背景预览在这里合法。
         """
         params.validate(require_text=False)
-        if params.regions:
+        # 仅含空占位区域（如按格子批量生成后尚未填字）时不走区域合成路径：
+        # 格子预览保持逐页惰性栅格化，不因空区域物化全部页面掩码。
+        if params.regions and any(_region_has_text(r) for r in params.regions):
             yield from self._pages_with_regions(params)
             return
         if params.grid is not None:
@@ -2807,7 +2881,10 @@ class FastEngine:
         start = 0
         page_index = 0
         while True:
-            mask, start = _layout_text(params, rand, params.text, start, width, height, sdt=sdt)
+            mask, start = _layout_text(
+                params, rand, params.text, start, width, height,
+                sdt=sdt, page_index=page_index,
+            )
             image = self._finalize(
                 params,
                 mask,

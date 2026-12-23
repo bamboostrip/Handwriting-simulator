@@ -312,6 +312,11 @@ class HandwritingParams:
     # ---- 格子对齐（可选；坐标单位：背景原图像素）----
     grid: GridLayout | None = None
 
+    # ---- 逐页上边距覆盖（可选；多页模板首页带页眉时格线起点不同）----
+    # 索引 = 页序号（0 基）；None / 越界时用 top_margin（格子模式用 grid.y0）。
+    # 由「校准排版」按页写入；与 background_pages 一样属于模板状态，不进预设。
+    page_top_margins: list[float] | None = None
+
     # ---- SDT 轨迹渲染（实验，默认关闭）----
     sdt_enabled: bool = False
     sdt_pack_path: str = ""  # 自定义 zip/目录；空值自动使用便携包随附的 assets/sdt_trajectories.zip
@@ -647,6 +652,18 @@ class HandwritingParams:
             error = self.grid.validation_error()
             if error:
                 raise self.ValidationError(f"格子对齐参数无效：{error}")
+        if self.page_top_margins is not None:
+            if not isinstance(self.page_top_margins, list):
+                raise self.ValidationError("page_top_margins 必须是列表或 None")
+            if len(self.page_top_margins) > 2000:
+                raise self.ValidationError("page_top_margins 页数不能超过 2000")
+            for i, value in enumerate(self.page_top_margins, start=1):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise self.ValidationError(f"page_top_margins 第 {i} 页必须是数值")
+                if not math.isfinite(float(value)):
+                    raise self.ValidationError(f"page_top_margins 第 {i} 页必须是有限数值")
+                if value < 0:
+                    raise self.ValidationError(f"page_top_margins 第 {i} 页不能为负")
         if self.ink is not None:
             if not isinstance(self.ink, InkParams):
                 raise self.ValidationError("ink 必须是 InkParams 或 None")

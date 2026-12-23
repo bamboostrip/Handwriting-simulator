@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from PIL import Image
@@ -207,6 +207,177 @@ def grid_metrics(grid: GridLayout, width: int, height: int) -> GridMetrics | Non
     if cols <= 0 or rows <= 0:
         return None
     return GridMetrics(cell_w=cell_w, cell_h=cell_h, row_step=row_step, cols=cols, rows=rows)
+
+
+# ---------------------------------------------------------------------------
+# 校准排版与格子区域生成（不依赖 Qt；供 GUI / CLI / 测试复用）
+# ---------------------------------------------------------------------------
+
+# 推荐字号占格高/格宽的比例：留出格线与笔画扰动余量，避免字形溢出格子。
+GRID_FONT_RATIO = 0.75
+# 单次批量生成文字区域的数量上限（防止整页方格一次生成数千个区域拖慢界面）。
+GRID_REGION_LIMIT = 600
+
+
+@dataclass
+class GridCalibration:
+    """「校准排版」结果：以识别出的格子为准，给出推荐字号与逐页上边距。"""
+
+    grid: GridLayout
+    font_size: int
+    page_top_margins: list[float] | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def recommended_grid_font_size(grid: GridLayout) -> int:
+    """按格宽/格高推荐能放进格子的字号（约 0.75 格）；无效格子返回 0。"""
+    cell_w = float(grid.cell_w)
+    cell_h = float(grid.cell_h) if float(grid.cell_h) > 1.0 else float(grid.row_step)
+    if not (_finite(cell_w) and _finite(cell_h)) or cell_w <= 1.0 or cell_h <= 1.0:
+        return 0
+    return min(4096, max(1, int(round(min(cell_w, cell_h) * GRID_FONT_RATIO))))
+
+
+def _grids_compatible(a: GridLayout, b: GridLayout) -> bool:
+    """两页识别结果是否属于同一版式（除起点 Y 外的几何一致，2% / 2px 容差）。"""
+
+    def close(x: float, y: float) -> bool:
+        return abs(float(x) - float(y)) <= max(2.0, 0.02 * max(abs(float(x)), abs(float(y))))
+
+    ah = float(a.cell_h) if float(a.cell_h) > 1.0 else float(a.row_step)
+    bh = float(b.cell_h) if float(b.cell_h) > 1.0 else float(b.row_step)
+    return (
+        close(a.x0, b.x0)
+        and close(a.cell_w, b.cell_w)
+        and close(a.row_step, b.row_step)
+        and close(ah, bh)
+        and int(a.cols) == int(b.cols)
+    )
+
+
+def calibrate_grid(detections: Sequence[GridDetection | None]) -> GridCalibration | None:
+    """把逐页识别结果整理成一次校准：首页为基准，逐页 y0 不同则写逐页上边距。
+
+    - 第一页必须识别成功，否则返回 None（由界面提示手填或重试）。
+    - 多页时其余页也必须识别成功且格宽/格高/行步进/起点 X 与首页一致；
+      否则退回首页单页校准并给出 notes，不写入不可靠的逐页上边距。
+    - 逐页上边距存在差异时把行数设为 0（自动），让每页按各自起点计算可用行数。
+    """
+    if not detections:
+        return None
+    first = detections[0]
+    if first is None or not first.grid.is_valid():
+        return None
+    base = first.grid
+    notes: list[str] = []
+    page_margins: list[float] | None = None
+    rows = base.rows
+
+    if len(detections) > 1:
+        valid = [d for d in detections if d is not None and d.grid.is_valid()]
+        if (
+            len(valid) == len(detections)
+            and all(d.image_size == first.image_size for d in valid)
+            and all(_grids_compatible(base, d.grid) for d in valid)
+        ):
+            y0s = [float(d.grid.y0) for d in valid]
+            if max(y0s) - min(y0s) > 0.5:
+                page_margins = y0s
+                rows = 0
+                notes.append(f"检测到 {len(detections)} 页格线起点不同，已启用逐页上边距")
+        else:
+            notes.append("部分页未识别到一致格子，仅按首页校准（未启用逐页上边距）")
+
+    grid = replace(base, rows=rows)
+    return GridCalibration(
+        grid=grid,
+        font_size=recommended_grid_font_size(grid),
+        page_top_margins=page_margins,
+        notes=notes,
+    )
+
+
+def grid_region_count(
+    grid: GridLayout,
+    width: int,
+    height: int,
+    *,
+    y0: float | None = None,
+    per_row: bool = False,
+) -> int:
+    """按格子几何估算某页会生成多少文字区域（每格一个 / 每行一个）。"""
+    if not grid.is_valid() or width <= 0 or height <= 0:
+        return 0
+    top = float(grid.y0) if y0 is None else float(y0)
+    if top < 0:
+        return 0
+    metrics = grid_metrics(replace(grid, y0=top), width, height)
+    if metrics is None:
+        return 0
+    return metrics.rows * (1 if per_row else metrics.cols)
+
+
+def regions_from_grid(
+    grid: GridLayout,
+    width: int,
+    height: int,
+    *,
+    page: int = 1,
+    y0: float | None = None,
+    per_row: bool = False,
+    limit: int | None = None,
+) -> list[Any]:
+    """按 GridLayout 批量生成文字区域（TextRegion），每格一个或每行一个。
+
+    y0 指定该页首行格子顶边（逐页上边距）；None 用 grid.y0。
+    limit 给出时最多返回这么多个区域（供跨页累计时截断）。
+    坐标为背景原图像素；区域字体/颜色留空继承主设置。
+    """
+    from .models import TextRegion
+
+    if not grid.is_valid() or width <= 0 or height <= 0:
+        return []
+    if limit is not None and limit <= 0:
+        return []
+    top = float(grid.y0) if y0 is None else float(y0)
+    if top < 0:
+        return []
+    metrics = grid_metrics(replace(grid, y0=top), width, height)
+    if metrics is None:
+        return []
+
+    def _span(start: float, end: float, bound: int) -> tuple[int, int]:
+        a = max(0, min(int(round(start)), bound - 1))
+        b = max(a + 1, min(int(round(end)), bound))
+        return a, b
+
+    regions: list[Any] = []
+    for row in range(metrics.rows):
+        row_top = top + row * metrics.row_step
+        y, y_end = _span(row_top, row_top + metrics.cell_h, height)
+        if per_row:
+            x, x_end = _span(float(grid.x0), float(grid.x0) + metrics.cols * metrics.cell_w, width)
+            regions.append(
+                TextRegion(
+                    x=x, y=y, w=x_end - x, h=y_end - y,
+                    page=page, align="left", valign="bottom",
+                )
+            )
+            if limit is not None and len(regions) >= limit:
+                return regions
+        else:
+            for col in range(metrics.cols):
+                cell_left = float(grid.x0) + col * metrics.cell_w
+                x, x_end = _span(cell_left, cell_left + metrics.cell_w, width)
+                regions.append(
+                    TextRegion(
+                        x=x, y=y, w=x_end - x, h=y_end - y,
+                        page=page, align="center", valign="top",
+                    )
+                )
+                if limit is not None and len(regions) >= limit:
+                    return regions
+    return regions
 
 
 # ---------------------------------------------------------------------------
