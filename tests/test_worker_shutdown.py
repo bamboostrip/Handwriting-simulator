@@ -618,11 +618,11 @@ def _pump_events() -> None:
 @pytest.fixture()
 def isolated_settings(tmp_path: Path, monkeypatch) -> None:
     """界面偏好（QSettings）指向临时 INI，不碰开发者真实注册表。"""
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
 
     ini = tmp_path / "panel-settings.ini"
     monkeypatch.setattr(
-        ui_module, "_panel_settings", lambda: QSettings(str(ini), QSettings.Format.IniFormat)
+        theme_module, "_panel_settings", lambda: QSettings(str(ini), QSettings.Format.IniFormat)
     )
 
 

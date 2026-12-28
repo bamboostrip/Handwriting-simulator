@@ -25,6 +25,7 @@
 
 ### Changed
 
+- **主题 / QSS 语义 token 重构**：新增 `gui/theme/`（`TOKENS` + 单份 `base.qss.tmpl` + `QPalette`），替换 `gui/ui.py` 中两份各约 240 行、逐行复制的 `_LIGHT_QSS` / `_DARK_QSS`：深浅主题共用一份模板，颜色、下拉箭头与字体栈全部来自 token；`apply_theme` 同时写入主题调色板，原生菜单 / 工具提示 / 文件对话框跟随主题；字体栈按平台优先使用楷体 / Kaiti SC（避免 macOS 回退宋体）。`is_dark_mode()` 的回退路径改用 `QStyle.standardPalette()`，避免被 `apply_theme` 写入的主题调色板反向污染；`ui.py` 按原路径重新导出全部主题 API，`main_window` 的预览边框与选区覆盖色改用 token；`HandWriteSim.spec` 打包 `base.qss.tmpl`。新增 `tests/test_theme_tokens.py`（token 键对称、模板占位符/无硬编码颜色、字体栈、两主题 QSS 仅颜色不同、调色板与系统判定不被污染），原有 `tests/test_theme_dark.py` 等测试保持通过。
 - **关于对话框高分屏图标**：`gui/about_dialog.py` 头部图标按屏幕 `devicePixelRatio` 缩放并标记 DPR，Retina / 高 DPI 屏幕不再放大模糊。
 - **macOS 系统日志屏蔽**：`app.py` 在导入 PySide6 / 初始化 AppKit 之前调用 `_silence_macos_panel_log()`，默认设置 `OS_ACTIVITY_MODE=disable` 屏蔽原生文件面板的 `NSOpenPanel overrides the method identifier` 无害日志；显式设置 `OS_ACTIVITY_MODE` 或 `HANDWRITESIM_KEEP_OS_LOG=1` 时保留系统日志。非 macOS 不做任何修改。
 - **导入素材组入口收敛**：`gui/ui.py` 的「文档底图 / 背景图片」两行合并为「背景 / 底图」一行（路径框 + 「选择背景…」按钮 + 只读「当前模板」摘要），移除独立「生成空白纸张…」按钮（入口收进「背景与底图」窗口的空白纸张页）；主窗口新增 `_choose_background_dialog` / `_apply_background_request` / `_apply_document_request` / `_apply_simple_background`，旧 `_choose_background` / `_generate_blank_paper` 移除，`_import_document(path=None, mode=None)` 保留为直接调用路径并复用页面模板落地；`BlankPaperDialog` 保留为 `PaperEditor` 的薄包装。

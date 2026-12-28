@@ -41,11 +41,11 @@ def panel_settings(tmp_path: Path, monkeypatch) -> Path:
     右栏折叠状态与主题偏好都写 QSettings（组织/应用名与 updater.py 一致），
     测试必须隔离到临时文件：既不污染开发者真实注册表，默认折叠态也可预期。
     """
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
 
     ini = tmp_path / "panel-settings.ini"
     monkeypatch.setattr(
-        ui_module,
+        theme_module,
         "_panel_settings",
         lambda: QSettings(str(ini), QSettings.Format.IniFormat),
     )
