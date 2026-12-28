@@ -56,6 +56,7 @@ class RenderWorker(QThread):
         parent=None,
         bounds: tuple[int, int, int] | None = None,
         seed: object | None = None,
+        pdf_template: tuple[str, list[int]] | None = None,
     ) -> None:
         super().__init__(parent)
         self._params = params
@@ -64,6 +65,7 @@ class RenderWorker(QThread):
         self._out_pdf = out_pdf
         self._bounds = bounds
         self._seed = seed
+        self._pdf_template = pdf_template
 
     def cancel(self) -> None:
         """请求取消：在下一页开始前生效，避免退出时析构仍在运行的线程。"""
@@ -91,7 +93,12 @@ class RenderWorker(QThread):
                 self.preview_ready.emit(images)
                 self.succeeded.emit([])
             elif self._mode == "pdf":
-                path = engine.save_pdf(self._params, self._out_pdf, cancel_check=cancelled)
+                path = engine.save_pdf(
+                    self._params,
+                    self._out_pdf,
+                    cancel_check=cancelled,
+                    template=self._pdf_template,
+                )
                 self.succeeded.emit([str(path)])
             else:
                 files = engine.save_all(self._params, self._out_dir, cancel_check=cancelled)

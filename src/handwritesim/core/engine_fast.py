@@ -1977,6 +1977,24 @@ class FastEngine:
             path = params.background_path
         return self._decoded_background(path)
 
+    def page_background(
+        self,
+        params: HandwritingParams,
+        index: int = 0,
+        size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
+        """第 ``index`` 页（0 基）的底图数组，供叠加导出计算墨迹层。
+
+        ``size`` 为期望的 (宽, 高)；缺省取首页背景尺寸。与渲染时使用同一份
+        背景缓存与缩放规则，保证逐像素一致。
+        """
+        if size is None:
+            first = self._first_background(params)
+            size = (int(first.shape[1]), int(first.shape[0]))
+        return self._page_background(
+            params, int(index), (int(size[0]), int(size[1]))
+        )
+
     def _page_background(
         self, params: HandwritingParams, index: int, size: tuple[int, int]
     ) -> np.ndarray:

@@ -42,7 +42,7 @@
 | 界面 | PySide6（PySide6-Essentials，纯 Qt 控件 + 自动布局，无背景图片依赖） |
 | 渲染引擎 | numpy + scipy（FastEngine，默认）；handright 8.2.0（可选经典后端） |
 | 图像处理 | Pillow |
-| PDF 导出 | img2pdf（300 DPI 位图层，PNG 无损嵌入） |
+| PDF 导出 | img2pdf（300 DPI 位图层，PNG 无损嵌入）；PDF 文档模板为 pikepdf 矢量叠加（只加盖墨迹层） |
 | PDF 栅格化 | pypdfium2（PDF 文档底图逐页渲染） |
 | docx 解析 | python-docx |
 | 测试 | pytest |
@@ -82,7 +82,8 @@
 - **墨迹级后处理（实验，默认关闭）**：弹性形变、逐行墨色浓淡与干笔飞白；打印体角色/区域不参与后处理，固定 seed 可复现；关闭时与旧路径逐像素一致。
 - **右栏六组折叠布局**：参数面板分为「预设 / 文本内容 / 文字区域 / 笔迹角色 / 导入素材 / 笔迹仿真与版式」六组；高频的「预设」置顶并默认展开（旧版底部折叠记录迁移一次，之后仍按用户选择记忆），组头带箭头、计数徽标与折叠记忆（`QSettings`）；导入入口（Word / Markdown 正文、背景与底图、字体）统一收进「导入素材」组并配语义说明；「选区角色」标记条仅在编辑器选中文字时出现
 - **深色模式与状态栏**：底部状态栏左侧为「v{版本} · 关于与更新」，右侧一键轮转「跟随系统 / 浅色 / 深色」主题并即时生效、重启后保持（语义色 token 单一来源，深浅主题共用一份 QSS 模板，并通过 `QPalette` 让原生菜单 / 工具提示 / 文件对话框同步跟随；字体栈按平台优先使用楷体 / Kaiti SC）
-- **一键导出**：全部页面导出为 `0.png`、`1.png`……到所选目录（默认 `output/`），或一键导出 **300 DPI 位图层 PDF**（img2pdf，PNG 无损嵌入）
+- **文档模板 PDF 矢量叠加导出**：使用 PDF 文档模板导出 PDF 时，不再把整页重新栅格化，而是只把透明墨迹层盖到原始 PDF 页面上——模板的矢量 logo、文字、表格线与页面尺寸原样保留（按模板选页顺序输出，支持重复页、CropBox 与 0/90/180/270° 旋转）。`extract` 模式擦除了高亮 / 表格印刷字、源文件不是 PDF，或文字溢出模板页数时自动退回位图导出，避免被擦内容“复活”或页序错乱
+- **一键导出**：全部页面导出为 `0.png`、`1.png`……到所选目录（默认 `output/`），或一键导出 PDF——PDF 文档模板走矢量叠加，其余情况为 **300 DPI 位图层 PDF**（img2pdf，PNG 无损嵌入）
 
 ### CLI（命令行）
 
@@ -134,6 +135,7 @@ uv sync --extra dev
 | PySide6-Essentials | >=6.11,<6.12 | 图形界面（Qt6 绑定；6.11 系列支持 macOS 13+ 与 Python 3.14，6.12+ 需 macOS 14+） |
 | python-docx | >=1.2.0 | docx 解析 |
 | img2pdf | >=0.6.3 | PDF 位图层导出 |
+| pikepdf | >=10.0 | PDF 文档模板矢量叠加导出 |
 | pypdfium2 | >=4.30 | PDF 文档底图栅格化 |
 | certifi | >=2026.11.20 | HTTPS 公共根证书兜底（检查更新 / 下载） |
 | pytest | >=8.0（dev） | 测试 |
@@ -331,6 +333,7 @@ Handwriting-simulator/
 │   │   ├── docx_io.py           # docx 解析：段落对齐 + 首行缩进（含样式链继承）、表格 body 元素流
 │   │   ├── docx_tables.py       # docx 表格视图与单元格定位（跨页匹配 / 行列带矩形推断）
 │   │   ├── doc_render.py        # PDF/DOCX 文档底图栅格化（pypdfium2 / Word COM / LibreOffice）+ 表格/高亮区域识别
+│   │   ├── pdf_overlay.py       # PDF 文档模板矢量叠加：墨迹层 + 原页面保留（CropBox / Rotate / 资源名避让）
 │   │   └── presets.py           # 预设读写：JSON v2 + 旧版文本兼容 + 相对路径双向转换
 │   └── gui/                     # 图形界面层
 │       ├── ui.py                # Qt 界面构建（纯控件 + 自动布局 + 六组折叠面板；按原路径重新导出主题 API）
@@ -361,6 +364,7 @@ Handwriting-simulator/
     ├── test_gui_consistency.py  # GUI 预览/导出一致性回归
     ├── test_miswrite.py         # 错字划掉重写（错字率驱动）
     ├── test_pdf_export.py       # PDF 导出（img2pdf 位图层，300 DPI 页尺寸）
+    ├── test_pdf_fidelity.py     # PDF 保真：墨迹层 / 矢量叠加 / 旋转与 CropBox / 回退
     ├── test_presets.py          # 预设读写、hex 颜色、相对路径往返、新旧格式兼容
     ├── test_preview_label.py    # 预览坐标换算（系统 DPI 缩放下框选不错位）
     └── test_regions.py          # 框选文字区域（手写/打印混排）引擎

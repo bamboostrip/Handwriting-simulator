@@ -233,6 +233,9 @@ class MainWindow(QMainWindow):
         self._doc_pages: list[str] | None = None
         # 文档页面模板状态（源文档全部页面 + 勾选页序），供「背景与底图」窗口恢复
         self._doc_template: DocTemplate | None = None
+        # 文档模板的 PDF 矢量叠加导出参数：(源 PDF 路径, [0 基源页序号...])。
+        # 仅当底图未被改写（保留完整底图，或提取模式但没有擦除任何内容）时为非 None。
+        self._pdf_template: tuple[str, list[int]] | None = None
         # 当前背景来自「空白纸张」时记住其参数（重开窗口恢复纸张页与样式）
         self._paper_style: PaperStyle | None = None
         # 当前背景对应的 DPI（PDF 导出按此换算物理页面尺寸；普通图片沿用 300）
@@ -1445,6 +1448,7 @@ class MainWindow(QMainWindow):
             self._invalidate_background_grid_state()
         self._paper_style = None
         self._doc_template = None
+        self._pdf_template = None
         self._doc_pages = list(pages) if len(pages) > 1 else None
         ui.lineEdit_2.setText(pages[0])
         # setText 触发 _sync_doc_state 时可能把 DPI 重置为 300，最后再写入实际 DPI；
@@ -1453,6 +1457,9 @@ class MainWindow(QMainWindow):
         if changed or not self._is_generated_paper_background(pages[0]):
             self._background_dpi = float(dpi)
         ui.lineEdit_14.setText(label)
+        # 背景已换：旧预览快照对应旧底图，不能再被导出复用（否则与叠加模板错配）
+        self._preview_params = None
+        self._preview_seed = None
         self._preview_timer.start()
 
     def _is_generated_paper_background(self, path: str) -> bool:
@@ -1466,6 +1473,29 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 文档底图（PDF / Word 打印预览）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _overlay_template_for(
+        request: BackgroundRequest, regions: list[TextRegion]
+    ) -> tuple[str, list[int]] | None:
+        """构造 PDF 矢量叠加导出参数；不满足条件时返回 None（走位图导出）。
+
+        - 只支持源文件为 ``.pdf`` 的文档模板（DOCX 先转 PDF，原始页不可用）；
+        - 只有底图未被改写时才安全：``extract`` 模式会擦掉高亮 / 表格印刷字，
+          若直接叠到原 PDF，被擦掉的内容会“复活”，因此有自动区域时退回位图；
+        - 模板页可重复、可乱序：按 ``page_sources`` 转成 0 基源页序号列表。
+        """
+        source = str(request.path or "").strip()
+        if Path(source).suffix.lower() != ".pdf" or not Path(source).is_file():
+            return None
+        if request.doc_mode != "keep" and regions:
+            return None
+        sources = list(request.page_sources or [])
+        if not sources and request.template is not None:
+            sources = list(request.template.selected)
+        if not sources:
+            return None
+        return (source, [int(source_page) - 1 for source_page in sources])
+
     def _apply_document_request(
         self, request: BackgroundRequest, *, notify: bool = False
     ) -> None:
@@ -1487,6 +1517,7 @@ class MainWindow(QMainWindow):
         self._grid_regions.clear()
         self._doc_pages = pages
         self._doc_template = request.template
+        self._pdf_template = self._overlay_template_for(request, regions)
         self._editing_row = None
         ui.label_11.end_region_edit()
         self._show_region_highlight(None)
@@ -1498,6 +1529,9 @@ class MainWindow(QMainWindow):
         ui.lineEdit_14.setText(
             request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
         )
+        # 模板已换：旧预览快照对应旧底图 / 旧页序，不能与新的叠加参数混用
+        self._preview_params = None
+        self._preview_seed = None
         self._preview_timer.start()
         if notify:
             table_cells = sum(1 for r in regions if r.table_index is not None)
@@ -1632,9 +1666,15 @@ class MainWindow(QMainWindow):
         if self._doc_pages and text != self._doc_pages[0]:
             self._doc_pages = None
             self._doc_template = None
+            self._pdf_template = None
+            self._preview_params = None
+            self._preview_seed = None
             self._ui.lineEdit_14.clear()
-        elif self._doc_template is not None and not self._doc_pages:
+        elif (self._doc_template is not None and not self._doc_pages) or (
+            self._pdf_template is not None and not self._doc_pages
+        ):
             self._doc_template = None
+            self._pdf_template = None
         if not self._doc_pages and not self._applying_params:
             # 手动改选普通背景图片：DPI 回到模型默认 300
             #（空白纸张/文档底图在设置路径后覆盖；预设回填由 _apply_params_impl 统一写入）
@@ -2346,7 +2386,10 @@ class MainWindow(QMainWindow):
             self._drop_manual_regions()
             self._drop_grid_regions()
             self._doc_template = None
+            self._pdf_template = None
             self._paper_style = None
+            self._preview_params = None
+            self._preview_seed = None
             ui.lineEdit_14.clear()
         ui.lineEdit_10.setText(p.color)
         ui.lineEdit_7.setText(str(p.word_spacing))
@@ -2515,7 +2558,13 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self._start_worker(params, "pdf", seed=self._preview_seed, out_pdf=path)
+        self._start_worker(
+            params,
+            "pdf",
+            seed=self._preview_seed,
+            out_pdf=path,
+            pdf_template=self._pdf_template,
+        )
 
     def _on_save_preset(self) -> None:
         # 默认保存到 exe 旁的 presets/ 目录，文件名可自行编辑
@@ -2786,6 +2835,7 @@ class MainWindow(QMainWindow):
         quiet: bool = False,
         seed: object | None = None,
         out_pdf: str | Path = "",
+        pdf_template: tuple[str, list[int]] | None = None,
     ) -> bool:
         """启动后台任务；worker 忙时跳过并返回 False（调用方据此决定是否记录状态）。"""
         if self._close_pending:
@@ -2802,7 +2852,13 @@ class MainWindow(QMainWindow):
         if mode == "preview" and ui.checkBox_bounds.isChecked():
             bounds = self._color_of(ui.lineEdit_13, (76, 166, 166))
         worker = RenderWorker(
-            params, mode, self._out_dir, out_pdf=out_pdf, bounds=bounds, seed=seed
+            params,
+            mode,
+            self._out_dir,
+            out_pdf=out_pdf,
+            bounds=bounds,
+            seed=seed,
+            pdf_template=pdf_template,
         )
         worker.succeeded.connect(self._on_success)
         worker.preview_ready.connect(self._on_preview_ready)
