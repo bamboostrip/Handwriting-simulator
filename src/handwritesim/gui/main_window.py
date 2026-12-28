@@ -75,6 +75,7 @@ from .ui import (
     effective_dark,
     get_theme_preference,
     theme_preference_label,
+    token,
 )
 
 
@@ -2976,7 +2977,7 @@ class MainWindow(QMainWindow):
         idx = (getattr(self, "_preview_bg_idx", 0) + 1) % len(self._PREVIEW_BG_COLORS)
         self._preview_bg_idx = idx
         color = self._PREVIEW_BG_COLORS[idx]
-        border_color = "#303d34" if effective_dark() else "#d3ded6"
+        border_color = token("border_soft", effective_dark())
         self._ui.label_11.setStyleSheet(
             f"PreviewLabel {{ background: {color};"
             f" border: 1px solid {border_color}; border-radius: 6px; }}"

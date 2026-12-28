@@ -33,10 +33,10 @@ def qapp():
 
 @pytest.fixture(autouse=True)
 def panel_settings(tmp_path: Path, monkeypatch):
-    import handwritesim.gui.ui as ui_module
+    import handwritesim.gui.theme as theme_module
 
     monkeypatch.setattr(
-        ui_module,
+        theme_module,
         "_panel_settings",
         lambda: QSettings(str(tmp_path / "panel.ini"), QSettings.Format.IniFormat),
     )
