@@ -134,6 +134,26 @@ def test_apply_theme_writes_palette_without_polluting_system_detection(qapp) -> 
         qapp.setStyleSheet(original_qss)
 
 
+def test_apply_theme_with_widget_argument_is_app_level(qapp) -> None:
+    """apply_theme(窗口) 也只在 QApplication 层生效，并清掉旧调用留下的组件级主题副本。"""
+    original_palette = QtGui.QPalette(qapp.palette())
+    original_qss = qapp.styleSheet()
+    widget = QtWidgets.QWidget()
+    try:
+        theme.apply_theme(widget, dark=True)
+        assert widget.styleSheet() == ""
+        assert qapp.styleSheet() == theme._DARK_QSS
+
+        # 模拟旧调用留下的组件级主题 QSS：再次 apply_theme 时应清除，恢复继承 app 样式表
+        widget.setStyleSheet(theme._DARK_QSS)
+        theme.apply_theme(widget, dark=True)
+        assert widget.styleSheet() == ""
+    finally:
+        widget.close()
+        qapp.setPalette(original_palette)
+        qapp.setStyleSheet(original_qss)
+
+
 def test_set_dynamic_property_repolishes_only_on_change(qapp) -> None:
     """动态属性值变化才触发 repolish；相同值重复设置应跳过。"""
     widget = QtWidgets.QWidget()

@@ -397,17 +397,35 @@ def apply_theme(
     app_or_widget: QtWidgets.QWidget | QtWidgets.QApplication | None = None,
     dark: bool | None = None,
 ) -> None:
-    """应用深色或浅色主题（调色板 + QSS）；未显式指定时优先用户偏好，其次系统。"""
+    """应用深色或浅色主题（调色板 + QSS）；未显式指定时优先用户偏好，其次系统。
+
+    主题统一落在 ``QApplication`` 上（调色板 + 样式表），**不再给单个窗口写整份
+    QSS 副本**：组件级样式表会遮蔽之后 app 级的主题更新，导致系统深浅色切换时
+    已打开的主窗口不刷新。``app_or_widget`` 参数保留兼容旧调用点——若传入的
+    窗口恰好持有旧的主题 QSS 副本，会清掉它使其重新继承 app 级主题。
+    """
     if dark is None:
         dark = effective_dark()
     dark = bool(dark)
     qss = build_qss(dark)
     app = QtWidgets.QApplication.instance()
+    if app is None and isinstance(app_or_widget, QtWidgets.QApplication):
+        app = app_or_widget
     if app is not None:
         app.setPalette(build_palette(dark))
         app.setStyleSheet(qss)
-    if app_or_widget is not None and app_or_widget is not app:
+    elif isinstance(app_or_widget, QtWidgets.QWidget):
+        # 无 QApplication 的极端场景兜底（正常 GUI 不会走到）
         app_or_widget.setStyleSheet(qss)
+        return
+    if (
+        app is not None
+        and isinstance(app_or_widget, QtWidgets.QWidget)
+        and app_or_widget is not app
+        and app_or_widget.styleSheet() in (_LIGHT_QSS, _DARK_QSS)
+    ):
+        # 迁移旧调用留下的组件级主题副本，恢复"继承 app 样式表"
+        app_or_widget.setStyleSheet("")
 
 
 __all__ = [

@@ -1171,8 +1171,12 @@ class Ui_Form(object):
         self.btn_theme.setToolTip("切换界面主题：跟随系统 → 浅色 → 深色")
 
 
-        if not Form.styleSheet() and (QtWidgets.QApplication.instance() is None or not QtWidgets.QApplication.instance().styleSheet()):
-            apply_theme(Form)
+        # 主题统一在 QApplication 层应用（调色板 + QSS），不在主窗口上留组件级样式表
+        # 副本：否则组件级样式表会遮蔽 app 级主题更新，系统深浅色切换时已打开的
+        # 主窗口不会刷新。app 尚未套用主题（如直接构造窗口）时在这里补一次 app 级应用。
+        app = QtWidgets.QApplication.instance()
+        if app is not None and not app.styleSheet() and not Form.styleSheet():
+            apply_theme(app)
         self.retranslateUi(Form)
         QtCore.QMetaObject.connectSlotsByName(Form)
 

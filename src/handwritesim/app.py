@@ -91,7 +91,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     from .gui.ui import apply_theme
     apply_theme(app)
-    # 动态监听系统深色/浅色模式切换
+    # 动态监听系统深色/浅色模式切换：主题统一在 QApplication 层，主窗口不持有
+    # 组件级 QSS 副本，因此 app 级更新会同步刷新已打开的主窗口与弹窗。
     try:
         app.styleHints().colorSchemeChanged.connect(lambda _: apply_theme(app))
     except Exception:

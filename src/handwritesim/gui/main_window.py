@@ -305,7 +305,8 @@ class MainWindow(QMainWindow):
     def _cycle_theme(self) -> None:
         """状态栏主题按钮：三态循环并立即应用、持久化。"""
         cycle_theme_preference()
-        apply_theme(self)
+        # 应用在 QApplication 层，避免给主窗口留下会遮蔽后续系统主题切换的组件级样式表
+        apply_theme()
         self._update_theme_button()
 
     def _connect_signals(self) -> None:

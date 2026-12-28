@@ -147,3 +147,105 @@ def test_theme_preference_overrides_system(app, tmp_path, monkeypatch) -> None:
     # 还原：跟随系统 + 浅色 QSS，避免影响后续用例
     set_theme_preference("auto")
     apply_theme(app, dark=False)
+
+
+def _isolate_theme_settings(tmp_path, monkeypatch, name: str):
+    """把主题/折叠偏好 QSettings 指向临时 INI，返回 theme 模块。"""
+    from PySide6.QtCore import QSettings
+
+    import handwritesim.gui.theme as theme_module
+
+    ini = tmp_path / name
+    monkeypatch.setattr(
+        theme_module,
+        "_panel_settings",
+        lambda: QSettings(str(ini), QSettings.Format.IniFormat),
+    )
+    return theme_module
+
+
+def test_main_window_follows_app_level_theme_updates(app, tmp_path, monkeypatch) -> None:
+    """主窗口不持有组件级 QSS 副本：app 级主题更新（如系统深浅色切换）能刷新已打开窗口。"""
+    theme_module = _isolate_theme_settings(tmp_path, monkeypatch, "runtime-theme.ini")
+    from handwritesim.gui.ui import apply_theme
+
+    theme_module.set_theme_preference("light")
+    apply_theme(app)
+    win = MainWindow()
+    win.resize(600, 400)
+    win.show()
+    app.processEvents()
+    try:
+        assert win.styleSheet() == ""
+        assert app.styleSheet() == theme_module._LIGHT_QSS
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#f4f7f4"
+
+        # 与 app.py 的 colorSchemeChanged 回调同一路径：只做 app 级更新
+        apply_theme(app, dark=True)
+        app.processEvents()
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+    finally:
+        win.close()
+        apply_theme(app, dark=False)
+
+
+def test_theme_button_keeps_theme_at_app_level(app, tmp_path, monkeypatch) -> None:
+    """主题按钮切换后仍不留下组件级 QSS：切回跟随系统后系统主题变化仍能刷新主窗口。"""
+    theme_module = _isolate_theme_settings(tmp_path, monkeypatch, "runtime-theme2.ini")
+    from handwritesim.gui.ui import apply_theme
+
+    theme_module.set_theme_preference("light")
+    apply_theme(app)
+    win = MainWindow()
+    win.resize(600, 400)
+    win.show()
+    app.processEvents()
+    try:
+        ui = win._ui
+        assert ui.btn_theme.text() == "浅色"
+        ui.btn_theme.click()  # 浅色 → 深色
+        app.processEvents()
+        assert ui.btn_theme.text() == "深色"
+        assert win.styleSheet() == ""
+        assert app.styleSheet() == theme_module._DARK_QSS
+
+        ui.btn_theme.click()  # 深色 → 跟随系统
+        app.processEvents()
+        assert ui.btn_theme.text() == "跟随系统"
+        assert win.styleSheet() == ""
+        assert app.styleSheet() == theme_module.get_theme_qss(
+            theme_module.effective_dark()
+        )
+
+        # 模拟随后系统主题变为深色（app 级更新）：主窗口应跟随刷新
+        apply_theme(app, dark=True)
+        app.processEvents()
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+    finally:
+        win.close()
+        theme_module.set_theme_preference("auto")
+        apply_theme(app, dark=False)
+
+
+def test_standalone_window_applies_theme_at_app_level(app, tmp_path, monkeypatch) -> None:
+    """未预先应用主题时直接构造主窗口：主题落到 QApplication，窗口本身不留 QSS 副本。"""
+    theme_module = _isolate_theme_settings(tmp_path, monkeypatch, "standalone-theme.ini")
+    from handwritesim.gui.ui import apply_theme
+
+    theme_module.set_theme_preference("light")
+    app.setStyleSheet("")
+    win = MainWindow()
+    try:
+        assert win.styleSheet() == ""
+        assert app.styleSheet() == theme_module._LIGHT_QSS
+
+        # 之后 app 级主题更新仍能刷新该窗口
+        win.resize(600, 400)
+        win.show()
+        apply_theme(app, dark=True)
+        app.processEvents()
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+    finally:
+        win.close()
+        theme_module.set_theme_preference("auto")
+        apply_theme(app, dark=False)
