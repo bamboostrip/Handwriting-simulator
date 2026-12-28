@@ -6,7 +6,7 @@
 - 本地图片：单张图片作为所有页背景；
 - 多页图片：多张图片按列表顺序对应第 1、2… 页（超出页数复用最后一张）；
 - 文档底图：PDF / Word 逐页渲染为缩略图，**勾选**决定哪些页成为模板页，
-  列表顺序即页序，可上移 / 下移 / 复制 / 删除，关闭后再打开恢复上次的页序；
+  列表顺序即页序，可拖拽排序 / 上移 / 下移 / 复制 / 删除，关闭后再打开恢复上次的页序；
 - 内置素材：``backgrounds/`` 下的缩略图墙（递归子目录），双击即用；
 - 空白纸张：尺寸 / DPI / 底色 / 纹路（复用 ``PaperEditor``）。
 
@@ -305,6 +305,72 @@ class DocRenderWorker(QtCore.QThread):
         )
 
 
+class _DocPageList(QtWidgets.QListWidget):
+    """页面模板列表：支持拖拽调整页序（列表顺序即页序）。
+
+    只接管内部拖拽移动；外部文件拖入仍由对话框的 ``dropEvent`` 按扩展名分流。
+    拖拽落点先换算成「移动前的插入下标」（0..count），再复用 :meth:`move_row`
+    完成移动——与上移 / 下移按钮走同一条刷新路径（文案编号、模板缓存、预览）。
+    """
+
+    orderChanged = QtCore.Signal()
+
+    def move_row(self, source_row: int, insert_index: int) -> int:
+        """把 ``source_row`` 移到 ``insert_index``（移动前的插入位置），返回新行号。
+
+        插入位置等于自身原位（``source_row`` 或 ``source_row + 1``）时视为未移动。
+        """
+        count = self.count()
+        if not 0 <= source_row < count:
+            return -1
+        insert_index = max(0, min(int(insert_index), count))
+        if insert_index in (source_row, source_row + 1):
+            return source_row
+        if insert_index > source_row:
+            insert_index -= 1
+        self.blockSignals(True)
+        item = self.takeItem(source_row)
+        self.insertItem(insert_index, item)
+        self.setCurrentRow(insert_index)
+        self.blockSignals(False)
+        self.orderChanged.emit()
+        return insert_index
+
+    def _drop_insert_index(self, event: QtGui.QDropEvent) -> int:
+        """把拖拽落点换算成插入下标（0..count）。"""
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
+        indicator = self.dropIndicatorPosition()
+        drop_pos = QtWidgets.QAbstractItemView.DropIndicatorPosition
+        if index.isValid():
+            row = index.row()
+            if indicator == drop_pos.AboveItem:
+                return row
+            if indicator == drop_pos.BelowItem:
+                return row + 1
+            # OnItem（悬停在条目中间）：按落点在条目上/下半区决定插前 / 插后
+            rect = self.visualItemRect(self.item(row))
+            return row if pos.y() < rect.center().y() else row + 1
+        # 空白区域：首项上方 → 插到最前；其余（末项下方）→ 追加到末尾
+        if self.count() and pos.y() < self.visualItemRect(self.item(0)).top():
+            return 0
+        return self.count()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:  # noqa: N802
+        if event.source() is not self:
+            event.ignore()
+            return
+        source_row = self.currentRow()
+        if source_row < 0:
+            event.ignore()
+            return
+        self.move_row(source_row, self._drop_insert_index(event))
+        # 未走基类 dropEvent：自行清理自动滚动与落点指示线
+        self.stopAutoScroll()
+        self.viewport().update()
+        event.acceptProposedAction()
+
+
 class BackgroundDialog(QtWidgets.QDialog):
     """「背景与底图」二级窗口：统一五种背景来源 + 文档页面模板。"""
 
@@ -513,20 +579,26 @@ class BackgroundDialog(QtWidgets.QDialog):
         lay.addWidget(
             self._hint(
                 page,
-                "勾选决定哪些页成为模板页，列表顺序即页序；可上移 / 下移 / 复制 / 删除；"
+                "勾选决定哪些页成为模板页，列表顺序即页序；可拖拽调整顺序，或上移 / 下移 / 复制 / 删除；"
                 "关闭后再打开会恢复上次的模板页序。",
             )
         )
 
         body = QtWidgets.QHBoxLayout()
         left = QtWidgets.QVBoxLayout()
-        self.list_doc_pages = QtWidgets.QListWidget(page)
+        self.list_doc_pages = _DocPageList(page)
         self.list_doc_pages.setIconSize(QtCore.QSize(_DOC_THUMB, _DOC_THUMB))
         self.list_doc_pages.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
+        # 支持拖拽调整顺序（列表顺序即页序），拖完刷新「模板 N」文案与预览
+        self.list_doc_pages.setDragDropMode(
+            QtWidgets.QAbstractItemView.DragDropMode.InternalMove
+        )
+        self.list_doc_pages.setDefaultDropAction(QtCore.Qt.DropAction.MoveAction)
         self.list_doc_pages.currentRowChanged.connect(self._on_doc_row_changed)
         self.list_doc_pages.itemChanged.connect(self._on_doc_item_changed)
+        self.list_doc_pages.orderChanged.connect(self._on_doc_order_changed)
         left.addWidget(self.list_doc_pages, 1)
 
         row_select = QtWidgets.QHBoxLayout()
@@ -1137,6 +1209,11 @@ class BackgroundDialog(QtWidgets.QDialog):
         self._update_doc_preview()
 
     def _on_doc_item_changed(self, _item: QtWidgets.QListWidgetItem) -> None:
+        self._refresh_doc_labels()
+        self._update_doc_preview()
+
+    def _on_doc_order_changed(self) -> None:
+        """拖拽调整页序后：刷新模板编号、缓存页序、按钮状态与预览。"""
         self._refresh_doc_labels()
         self._update_doc_preview()
 

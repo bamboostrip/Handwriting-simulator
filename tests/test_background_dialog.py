@@ -1081,3 +1081,99 @@ def test_shutdown_active_workers_cancels_running_doc_worker(
     assert _wait_until(qapp, lambda: worker not in bg_mod._ACTIVE_WORKERS)
     assert dlg._templates == {}
     dlg.reject()
+
+
+def test_doc_page_list_drag_reorder_refreshes_template(qapp, tmp_path) -> None:
+    """页面模板列表支持拖拽排序：顺序、勾选、模板编号、缓存与请求同步更新。"""
+    pages = [_image(tmp_path / f"p{i}.png") for i in range(1, 4)]
+    raws = [_image(tmp_path / f"r{i}.png", "gray") for i in range(1, 4)]
+    doc = tmp_path / "doc.pdf"
+    doc.write_bytes(b"%PDF")
+    dlg = BackgroundDialog(out_dir=tmp_path / "out")
+    dlg.set_document_pages(str(doc), pages, raw_pages=raws)
+
+    lst = dlg.list_doc_pages
+    assert isinstance(lst, bg_mod._DocPageList)
+    assert lst.dragDropMode() == QtWidgets.QAbstractItemView.DragDropMode.InternalMove
+    assert lst.defaultDropAction() == QtCore.Qt.DropAction.MoveAction
+    assert lst.dragEnabled() and lst.acceptDrops()
+
+    # 把第 1 行拖到末尾（插入下标 = count）：列表顺序即模板页序
+    lst.setCurrentRow(0)
+    assert lst.move_row(0, 3) == 2
+    assert _items(dlg) == [(2, True), (3, True), (1, True)]
+    assert [lst.item(r).text() for r in range(3)] == [
+        "模板 1 · 源第 2 页",
+        "模板 2 · 源第 3 页",
+        "模板 3 · 源第 1 页",
+    ]
+    assert lst.currentRow() == 2
+    req = dlg.current_request()
+    assert req is not None and req.page_sources == [2, 3, 1]
+
+    # 取消勾选后拖动：勾选状态随条目走，未勾选页不进入模板
+    lst.item(0).setCheckState(_UNCHECKED)
+    lst.setCurrentRow(1)  # 源第 3 页
+    assert lst.move_row(1, 0) == 0
+    assert _items(dlg) == [(3, True), (2, False), (1, True)]
+    assert lst.item(0).text() == "模板 1 · 源第 3 页"
+    assert lst.item(1).text() == "源第 2 页（未勾选）"
+    assert lst.item(2).text() == "模板 2 · 源第 1 页"
+    assert lst.currentRow() == 0
+    assert dlg.current_request().page_sources == [3, 1]
+
+    # 原位移动与越界源行：不改变顺序
+    assert lst.move_row(0, 0) == 0
+    assert lst.move_row(0, 1) == 0
+    assert lst.move_row(99, 0) == -1
+    assert lst.move_row(-1, 0) == -1
+    assert _items(dlg) == [(3, True), (2, False), (1, True)]
+
+    # 拖拽后的页序写回模板缓存：切走再切回仍恢复当前页序
+    other_doc = tmp_path / "other.pdf"
+    other_doc.write_bytes(b"%PDF")
+    dlg.set_document_pages(str(other_doc), pages[:1])
+    dlg.edit_doc.setText(str(doc))
+    req = dlg.current_request()
+    assert req is not None and req.page_sources == [3, 1]
+
+
+def test_doc_page_list_drop_insert_index_mapping(qapp) -> None:
+    """拖拽落点 → 插入下标：条目上方/下方、条目上半/下半、首项上方、末项下方。"""
+    drop_pos = QtWidgets.QAbstractItemView.DropIndicatorPosition
+
+    class _ProbeList(bg_mod._DocPageList):
+        indicator = drop_pos.OnViewport
+
+        def dropIndicatorPosition(self):  # type: ignore[override]
+            return self.indicator
+
+    class _Event:
+        def __init__(self, pos: QtCore.QPoint) -> None:
+            self._pos = pos
+
+        def position(self) -> QtCore.QPointF:
+            return QtCore.QPointF(self._pos)
+
+    lst = _ProbeList()
+    lst.addItems(["p1", "p2", "p3"])
+    lst.resize(220, 400)
+    lst.show()
+    qapp.processEvents()
+    try:
+        r0 = lst.visualItemRect(lst.item(0))
+        r1 = lst.visualItemRect(lst.item(1))
+        r2 = lst.visualItemRect(lst.item(2))
+
+        lst.indicator = drop_pos.AboveItem
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, r2.top() + 2))) == 2
+        lst.indicator = drop_pos.BelowItem
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, r1.bottom() - 2))) == 2
+        lst.indicator = drop_pos.OnItem
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, r1.top() + 2))) == 1
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, r1.bottom() - 2))) == 2
+        lst.indicator = drop_pos.OnViewport
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, r2.bottom() + 5))) == 3
+        assert lst._drop_insert_index(_Event(QtCore.QPoint(10, -1))) == 0
+    finally:
+        lst.close()

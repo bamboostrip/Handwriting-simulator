@@ -5,11 +5,39 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
 
-from .core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
-from .gui.main_window import MainWindow
+def _silence_macos_panel_log() -> None:
+    """屏蔽 macOS 原生文件面板向 stderr 打的无害警告。
+
+    现象：每次弹出「浏览…」选择文件，终端会多出一行::
+
+        The class 'NSOpenPanel' overrides the method identifier.
+        This method is implemented by class 'NSWindow'.
+
+    这是 AppKit 内部的类声明冲突，与业务代码无关，也没有 API 可以关掉。
+    该日志由 os_log/NSLog 输出，``OS_ACTIVITY_MODE=disable`` 可让其不再写到
+    stderr（崩溃报告、Python 自身日志、Qt 的 qWarning 都不受影响）。
+
+    需要保留系统日志排查问题时，设置环境变量 ``HANDWRITESIM_KEEP_OS_LOG=1``
+    或自行指定 ``OS_ACTIVITY_MODE``（两者都会跳过这里的默认值）。
+    """
+    if sys.platform != "darwin":
+        return
+    if os.environ.get("OS_ACTIVITY_MODE"):
+        return  # 用户已显式配置，尊重其选择
+    if os.environ.get("HANDWRITESIM_KEEP_OS_LOG") == "1":
+        return
+    os.environ["OS_ACTIVITY_MODE"] = "disable"
+
+
+# 必须在 QApplication 初始化（AppKit 加载）之前设置，故置于导入 Qt 之前
+_silence_macos_panel_log()
+
+from PySide6.QtCore import QSettings  # noqa: E402 - 见上方说明
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from .core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION  # noqa: E402
+from .gui.main_window import MainWindow  # noqa: E402
 
 # 后台线程拒不结束、进程被迫终止时的退出码。与正常退出（0）、一般错误（1）
 # 区分开：启动脚本 / CI 据此识别"非正常结束"，而不是误判为成功。
