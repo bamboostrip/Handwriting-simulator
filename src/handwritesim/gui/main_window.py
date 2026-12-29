@@ -1391,9 +1391,14 @@ class MainWindow(QMainWindow):
             style = request.paper_style
             if style is None:
                 return
-            out_dir = Path(self._out_dir) / ".preview_cache" / "papers"
             try:
-                path = paper.write_paper(style, out_dir)
+                try:
+                    path = paper.write_paper(style, self._paper_out_dir())
+                except OSError:
+                    # 资产目录不可写（如只读安装目录）时退回输出缓存目录
+                    path = paper.write_paper(
+                        style, Path(self._out_dir) / ".preview_cache" / "papers"
+                    )
             except Exception as exc:  # noqa: BLE001
                 QMessageBox.warning(self, "生成空白纸张失败", str(exc))
                 return
@@ -1417,7 +1422,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._apply_simple_background(
-            [path], request.label or Path(path).name, 300.0
+            [path], request.label or Path(path).name, paper.paper_dpi_from_path(path)
         )
 
     def _apply_simple_background(
@@ -1462,11 +1467,19 @@ class MainWindow(QMainWindow):
         self._preview_seed = None
         self._preview_timer.start()
 
+    def _paper_out_dir(self) -> Path:
+        """空白纸张落盘目录：放进 backgrounds/自定义纸张/ 以便素材墙复用。"""
+        return Path(assets_root()) / "backgrounds" / "自定义纸张"
+
     def _is_generated_paper_background(self, path: str) -> bool:
         """该背景路径是否由「空白纸张」生成（用于同路径重应用时保留纸张 DPI）。"""
         try:
-            paper_dir = (self._out_dir / ".preview_cache" / "papers").resolve()
-            return Path(path).resolve().parent == paper_dir
+            target = Path(path).resolve().parent
+            dirs = (
+                Path(assets_root()) / "backgrounds" / "自定义纸张",
+                self._out_dir / ".preview_cache" / "papers",
+            )
+            return any(target == directory.resolve() for directory in dirs)
         except OSError:
             return False
 

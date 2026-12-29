@@ -514,9 +514,10 @@ def download_file(
             return True
         return False
 
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 下载失败不抛给界面，记录原因即可
         if "temp_dest" in locals() and temp_dest.exists():
             temp_dest.unlink(missing_ok=True)
+        logger.warning("下载更新包失败：%s", _note_failure("下载更新包失败", exc))
         return False
 
 

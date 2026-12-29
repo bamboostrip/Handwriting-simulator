@@ -91,6 +91,7 @@ class PreviewLabel(QtWidgets.QLabel):
         self._adjust: str | None = None                # move / tl / tr / bl / br / l / r / t / b
         self._press_pos: QtCore.QPoint | None = None   # 按下位置（控件坐标）
         self._press_rect: QtCore.QRect | None = None   # 按下时编辑框（控件坐标）
+        self._screen_hooked = False                    # 已挂接跨屏 DPR 变化监听
         # 无按键移动也接收 move 事件，用于边缘/四角的光标提示
         self.setMouseTracking(True)
         # 允许点击聚焦以接收 Esc 退出调整
@@ -278,6 +279,11 @@ class PreviewLabel(QtWidgets.QLabel):
             return
         super().keyPressEvent(event)
 
+    def _dpr(self) -> float:
+        """当前屏幕的设备像素比（Retina 为 2，普通屏为 1）。"""
+        dpr = self.devicePixelRatioF()
+        return dpr if dpr > 0 else 1.0
+
     def _display_geometry(self) -> tuple[float, float, float, float] | None:
         """显示位图的逻辑几何 (宽, 高, x偏移, y偏移)；尚未就绪返回 None。"""
         if self._disp is None or self._disp.isNull():
@@ -413,14 +419,39 @@ class PreviewLabel(QtWidgets.QLabel):
         super().resizeEvent(event)
         self._rescale()
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        # 窗口跨屏拖动 / 系统缩放比例变化时重新按新 DPR 渲染
+        handle = self.window().windowHandle()
+        if handle is not None and not self._screen_hooked:
+            handle.screenChanged.connect(self._rescale)
+            self._screen_hooked = True
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        dpr_change = getattr(QtCore.QEvent.Type, "DevicePixelRatioChange", None)
+        handled = super().event(event)
+        if dpr_change is not None and event.type() == dpr_change:
+            # 先让基类更新缓存 DPR，再按新值重渲染
+            self._rescale()
+        return handled
+
     def _rescale(self) -> None:
         if self._source is None or self._source.isNull():
             return
-        self._disp = self._source.scaled(
-            self.size(),
+        # 按**设备像素**缩放后再标记 DPR：Retina（DPR=2）下位图分辨率等于
+        # 实际物理像素，Qt 直接 1:1 贴图；若按逻辑尺寸缩放（DPR=1），
+        # 系统会把位图再放大一倍，预览看起来就发虚。
+        dpr = self._dpr()
+        target = QtCore.QSize(
+            max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr))
+        )
+        disp = self._source.scaled(
+            target,
             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             QtCore.Qt.TransformationMode.SmoothTransformation,
         )
+        disp.setDevicePixelRatio(dpr)
+        self._disp = disp
         pm = self._disp
         if self._rects:
             pm = self._draw_rect_overlays(pm)
@@ -440,13 +471,15 @@ class PreviewLabel(QtWidgets.QLabel):
 
         位图内部没有留白偏移，源坐标按原始像素宽高等比缩放即可；
         先对 painter 做 scale，再直接用源坐标绘制，兼容 DPR ≠ 1。
+        线宽按逻辑 2px 换算（QPainter 在带 DPR 的 QPixmap 上会再隐式乘 DPR，
+        此处不再重复计入，否则 Retina 上会粗一倍）。
         """
         if self._source is None or self._source.isNull():
             return pm
         k = pm.width() / max(1, self._source.width())
         painter = QtGui.QPainter(pm)
         overlay = QtGui.QColor(token("overlay"))
-        pen = QtGui.QPen(overlay, max(1, round(2 / k)), QtCore.Qt.PenStyle.DashLine)
+        pen = QtGui.QPen(overlay, max(1.0, 2.0 / k), QtCore.Qt.PenStyle.DashLine)
         painter.setPen(pen)
         fill = QtGui.QColor(overlay)
         fill.setAlpha(28)

@@ -175,6 +175,10 @@ PDF 为矢量叠加（模板内容原样保留，页面尺寸 = 模板页面尺�
 <li><b>Word 底图导入失败？</b> PDF 底图开箱即用；DOCX 底图需要本机装有
 Microsoft Word 或 LibreOffice 其一。</li>
 <li><b>载入预设后文字没了？</b> 预设只保存排版参数，不包含文本内容。</li>
+<li><b>检查更新提示证书校验失败？</b> 多为代理 / 公司网关的 HTTPS 解密所致：
+把代理的根证书导入系统受信任根证书（macOS 钥匙串 / Windows 受信任的根证书颁发机构）
+并设为始终信任，或设置环境变量 <b>SSL_CERT_FILE</b>（也支持
+<b>REQUESTS_CA_BUNDLE</b> / <b>CURL_CA_BUNDLE</b>）指向该证书的 .pem 文件后重启软件。</li>
 </ul>
 <p>更多细节见项目 README：
 <a href="{GITHUB_REPO_URL}">{GITHUB_REPO_URL}</a></p>

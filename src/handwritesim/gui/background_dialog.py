@@ -37,7 +37,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core import doc_render
 from ..core.models import TextRegion
-from ..core.paper import PaperStyle
+from ..core.paper import PaperStyle, paper_dpi_from_path
 from ..core.paths import assets_root
 from .paper_dialog import PaperEditor
 
@@ -309,32 +309,81 @@ class _DocPageList(QtWidgets.QListWidget):
     """页面模板列表：支持拖拽调整页序（列表顺序即页序）。
 
     只接管内部拖拽移动；外部文件拖入仍由对话框的 ``dropEvent`` 按扩展名分流。
-    拖拽落点先换算成「移动前的插入下标」（0..count），再复用 :meth:`move_row`
+    拖拽落点先换算成「移动前的插入下标」（0..count），再复用 :meth:`move_rows`
     完成移动——与上移 / 下移按钮走同一条刷新路径（文案编号、模板缓存、预览）。
     """
 
     orderChanged = QtCore.Signal()
+
+    def selected_rows(self) -> list[int]:
+        """当前选中的行号（升序去重）；无选区时回退到当前行。"""
+        rows = sorted({index.row() for index in self.selectedIndexes()})
+        if not rows:
+            row = self.currentRow()
+            return [row] if row >= 0 else []
+        return rows
+
+    def select_rows(self, rows: list[int]) -> None:
+        """按行号集合恢复多选（连续段合并），并设首个为当前行。"""
+        count = self.count()
+        rows = sorted({int(row) for row in rows if 0 <= int(row) < count})
+        self.clearSelection()
+        if not rows:
+            self.setCurrentRow(-1)
+            return
+        runs: list[tuple[int, int]] = []
+        start = prev = rows[0]
+        for row in rows[1:]:
+            if row == prev + 1:
+                prev = row
+            else:
+                runs.append((start, prev))
+                start = prev = row
+        runs.append((start, prev))
+        selection = QtCore.QItemSelection()
+        model = self.model()
+        for first, last in runs:
+            selection.select(model.index(first, 0), model.index(last, 0))
+        self.selectionModel().select(
+            selection, QtCore.QItemSelectionModel.SelectionFlag.Select
+        )
+        self.setCurrentRow(rows[0], QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def move_rows(self, rows: list[int], insert_index: int) -> list[int]:
+        """把多行按原顺序整体移到 ``insert_index``（移动前的插入下标）。"""
+        count = self.count()
+        rows = sorted({int(row) for row in rows if 0 <= int(row) < count})
+        if not rows:
+            return []
+        insert_index = max(0, min(int(insert_index), count))
+        before = sum(1 for row in rows if row < insert_index)
+        target = insert_index - before
+        # 仅当连续选区整体位置未变化时才视为未移动（单点时等价于
+        # insert_index in (row, row + 1)）；不连续选区仍可能穿插搬动
+        if rows == list(range(rows[0], rows[-1] + 1)) and target == rows[0]:
+            return rows
+        self.blockSignals(True)
+        items = []
+        for row in reversed(rows):
+            items.append(self.takeItem(row))
+        items.reverse()
+        for offset, item in enumerate(items):
+            self.insertItem(target + offset, item)
+        new_rows = list(range(target, target + len(rows)))
+        self.select_rows(new_rows)
+        self.blockSignals(False)
+        self.orderChanged.emit()
+        return new_rows
 
     def move_row(self, source_row: int, insert_index: int) -> int:
         """把 ``source_row`` 移到 ``insert_index``（移动前的插入位置），返回新行号。
 
         插入位置等于自身原位（``source_row`` 或 ``source_row + 1``）时视为未移动。
         """
-        count = self.count()
-        if not 0 <= source_row < count:
+        if not 0 <= source_row < self.count():
             return -1
-        insert_index = max(0, min(int(insert_index), count))
-        if insert_index in (source_row, source_row + 1):
-            return source_row
-        if insert_index > source_row:
-            insert_index -= 1
-        self.blockSignals(True)
-        item = self.takeItem(source_row)
-        self.insertItem(insert_index, item)
-        self.setCurrentRow(insert_index)
-        self.blockSignals(False)
-        self.orderChanged.emit()
-        return insert_index
+        new_rows = self.move_rows([source_row], insert_index)
+        return new_rows[0] if new_rows else source_row
 
     def _drop_insert_index(self, event: QtGui.QDropEvent) -> int:
         """把拖拽落点换算成插入下标（0..count）。"""
@@ -360,11 +409,11 @@ class _DocPageList(QtWidgets.QListWidget):
         if event.source() is not self:
             event.ignore()
             return
-        source_row = self.currentRow()
-        if source_row < 0:
+        rows = self.selected_rows()
+        if not rows:
             event.ignore()
             return
-        self.move_row(source_row, self._drop_insert_index(event))
+        self.move_rows(rows, self._drop_insert_index(event))
         # 未走基类 dropEvent：自行清理自动滚动与落点指示线
         self.stopAutoScroll()
         self.viewport().update()
@@ -589,7 +638,7 @@ class BackgroundDialog(QtWidgets.QDialog):
         self.list_doc_pages = _DocPageList(page)
         self.list_doc_pages.setIconSize(QtCore.QSize(_DOC_THUMB, _DOC_THUMB))
         self.list_doc_pages.setSelectionMode(
-            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
         # 支持拖拽调整顺序（列表顺序即页序），拖完刷新「模板 N」文案与预览
         self.list_doc_pages.setDragDropMode(
@@ -854,7 +903,10 @@ class BackgroundDialog(QtWidgets.QDialog):
             if not path or not Path(path).is_file():
                 return None
             return BackgroundRequest(
-                kind="image", path=path, label=Path(path).name, dpi=300.0
+                kind="image",
+                path=path,
+                label=Path(path).name,
+                dpi=paper_dpi_from_path(path),
             )
         if key == "pages":
             pages = self._page_paths()
@@ -882,7 +934,10 @@ class BackgroundDialog(QtWidgets.QDialog):
             if not Path(path).is_file():
                 return None
             return BackgroundRequest(
-                kind="image", path=path, label=f"内置素材：{item.text()}", dpi=300.0
+                kind="image",
+                path=path,
+                label=f"内置素材：{item.text()}",
+                dpi=paper_dpi_from_path(path),
             )
         style = self.paper_editor.get_style()
         return BackgroundRequest(
@@ -1252,54 +1307,61 @@ class BackgroundDialog(QtWidgets.QDialog):
         self._store_template(reset)
 
     def _move_doc_row(self, delta: int) -> None:
-        row = self.list_doc_pages.currentRow()
-        if row < 0:
+        """上移 / 下移：支持多选逐行平移（连续选区即整块移动），保持选中行相对顺序。"""
+        rows = self.list_doc_pages.selected_rows()
+        if not rows:
             return
-        target = row + delta
-        if not 0 <= target < self.list_doc_pages.count():
+        count = self.list_doc_pages.count()
+        if delta < 0 and rows[0] <= 0:
             return
+        if delta > 0 and rows[-1] >= count - 1:
+            return
+        # 上移按升序、下移按降序逐行搬：takeItem 后后续行下标不变
+        order = rows if delta < 0 else list(reversed(rows))
         self.list_doc_pages.blockSignals(True)
-        item = self.list_doc_pages.takeItem(row)
-        self.list_doc_pages.insertItem(target, item)
-        self.list_doc_pages.setCurrentRow(target)
+        for row in order:
+            item = self.list_doc_pages.takeItem(row)
+            self.list_doc_pages.insertItem(row + delta, item)
+        self.list_doc_pages.select_rows([row + delta for row in rows])
         self.list_doc_pages.blockSignals(False)
         self._refresh_doc_labels()
         self._update_doc_preview()
 
     def _copy_doc_row(self) -> None:
-        row = self.list_doc_pages.currentRow()
-        if row < 0:
+        """复制：支持多选，按原顺序插到选中块之后。"""
+        rows = self.list_doc_pages.selected_rows()
+        if not rows:
             return
-        source_item = self.list_doc_pages.item(row)
-        clone = QtWidgets.QListWidgetItem()
-        clone.setFlags(source_item.flags())
-        clone.setCheckState(source_item.checkState())
-        clone.setData(
-            QtCore.Qt.ItemDataRole.UserRole,
-            source_item.data(QtCore.Qt.ItemDataRole.UserRole),
-        )
-        clone.setIcon(source_item.icon())
+        insert_at = rows[-1] + 1
         self.list_doc_pages.blockSignals(True)
-        self.list_doc_pages.insertItem(row + 1, clone)
-        self.list_doc_pages.setCurrentRow(row + 1)
+        for offset, row in enumerate(rows):
+            source_item = self.list_doc_pages.item(row)
+            clone = QtWidgets.QListWidgetItem()
+            clone.setFlags(source_item.flags())
+            clone.setCheckState(source_item.checkState())
+            clone.setData(
+                QtCore.Qt.ItemDataRole.UserRole,
+                copy.deepcopy(source_item.data(QtCore.Qt.ItemDataRole.UserRole)),
+            )
+            clone.setIcon(source_item.icon())
+            self.list_doc_pages.insertItem(insert_at + offset, clone)
+        self.list_doc_pages.select_rows(list(range(insert_at, insert_at + len(rows))))
         self.list_doc_pages.blockSignals(False)
         self._refresh_doc_labels()
         self._update_doc_preview()
 
     def _delete_doc_row(self) -> None:
-        row = self.list_doc_pages.currentRow()
-        if row < 0:
+        """删除选中行；同一源页的其它行（重复勾选的副本）保持原勾选状态。"""
+        rows = self.list_doc_pages.selected_rows()
+        if not rows:
             return
-        # 只删除选中行；同一源页的其它行（重复勾选的副本）保持原勾选状态。
-        # 「复制」本身就是让同一源页在模板里重复使用，不能借删除去重。
         self.list_doc_pages.blockSignals(True)
-        self.list_doc_pages.takeItem(row)
-        self.list_doc_pages.blockSignals(False)
+        for row in sorted(rows, reverse=True):
+            self.list_doc_pages.takeItem(row)
         count = self.list_doc_pages.count()
-        if count:
-            self.list_doc_pages.setCurrentRow(min(row, count - 1))
-        else:
-            self.list_doc_pages.setCurrentRow(-1)
+        remaining = [min(rows[0], count - 1)] if count else []
+        self.list_doc_pages.select_rows(remaining)
+        self.list_doc_pages.blockSignals(False)
         self._refresh_doc_labels()
         self._update_doc_preview()
 

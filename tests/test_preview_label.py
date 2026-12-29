@@ -237,3 +237,86 @@ def test_highlight_does_not_mutate_source(app) -> None:
     assert label.pixmap() is source
     label.set_region_rects([])
     assert label.pixmap() is source
+
+
+# ---------------------------------------------------------------------------
+# HiDPI：按设备像素渲染
+# ---------------------------------------------------------------------------
+def test_rescale_renders_at_device_pixels(app, monkeypatch) -> None:
+    """Retina（DPR=2）下显示位图应为控件的 2 倍物理像素并标记 DPR。
+
+    回归背景：曾按控件逻辑尺寸缩放（位图 DPR=1），macOS HiDPI 上
+    被系统再放大一倍，预览整体发虚。
+    """
+    label = _make_label(app, src=(400, 300), label_size=(200, 150))
+    monkeypatch.setattr(label, "devicePixelRatioF", lambda: 2.0)
+    label._rescale()
+    disp = label._disp
+    assert disp is not None
+    assert disp.devicePixelRatio() == 2.0
+    assert (disp.width(), disp.height()) == (400, 300)
+    # 逻辑几何仍是控件尺寸，坐标换算不受影响
+    geo = label._display_geometry()
+    assert geo is not None
+    assert (round(geo[0]), round(geo[1])) == (200, 150)
+    assert _xy(label._map_to_source(QPoint(100, 75))) == (200, 150)
+
+
+def test_dpr_change_event_rerenders(app, monkeypatch) -> None:
+    """窗口移到另一块屏幕（DPR 变化）时自动按新 DPR 重渲染。"""
+    label = _make_label(app, src=(400, 300), label_size=(200, 150))
+    assert label._disp is not None and label._disp.devicePixelRatio() == 1.0
+    monkeypatch.setattr(label, "devicePixelRatioF", lambda: 2.0)
+    label.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+    assert label._disp is not None
+    assert label._disp.devicePixelRatio() == 2.0
+    assert label._disp.width() == 400
+
+
+def test_overlay_keeps_device_pixel_ratio(app, monkeypatch) -> None:
+    """高亮叠加不得把位图降级回 DPR=1，且虚线宽保持逻辑 2px（不重复乘 DPR）。"""
+    label = _make_label(app, src=(400, 300), label_size=(200, 150))
+    monkeypatch.setattr(label, "devicePixelRatioF", lambda: 2.0)
+    label.set_region_rects([QRect(100, 50, 100, 100)])
+    pm = label._disp
+    assert pm is not None and pm.devicePixelRatio() == 2.0
+    # 源 x=100 在 DPR=2 下对应设备 x=200；统计实线色（区别于 alpha=28 的浅填充）
+    img = pm.toImage()
+    strong = [
+        x
+        for x in range(190, 215)
+        if img.pixelColor(x, 120).red() < 240 and img.pixelColor(x, 120).green() < 150
+    ]
+    assert strong, "未绘制虚线竖边"
+    runs = []
+    start = prev = strong[0]
+    for x in strong[1:]:
+        if x == prev + 1:
+            prev = x
+        else:
+            runs.append(prev - start + 1)
+            start = prev = x
+    runs.append(prev - start + 1)
+    assert max(runs) <= 5, f"Retina 虚线宽应约 4 设备像素（2 逻辑像素），实测 {runs}"
+
+
+def test_show_event_hooks_screen_change(app, monkeypatch) -> None:
+    """窗口跨屏（screenChanged）时按新 DPR 重渲染。"""
+    from PySide6.QtWidgets import QMainWindow
+
+    window = QMainWindow()
+    label = _make_label(app, src=(400, 300), label_size=(200, 150))
+    window.setCentralWidget(label)
+    window.show()
+    try:
+        assert label._disp is not None
+        before = label._disp.width()
+        monkeypatch.setattr(label, "devicePixelRatioF", lambda: 2.0)
+        handle = window.windowHandle()
+        assert handle is not None
+        handle.screenChanged.emit(window.screen())
+        assert label._disp is not None
+        assert label._disp.devicePixelRatio() == 2.0
+        assert label._disp.width() == before * 2
+    finally:
+        window.close()

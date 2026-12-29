@@ -147,3 +147,36 @@ def test_check_for_updates_reports_generic_error(monkeypatch) -> None:
     assert updater.check_for_updates("0.5.1", timeout=1.0) is None
     assert updater.last_error is not None
     assert "timed out" in updater.last_error
+
+
+def test_urlopen_passes_context(monkeypatch) -> None:
+    """更新检查的请求必须带上自定义证书上下文（否则系统私有 CA 不生效）。"""
+    seen: dict[str, object] = {}
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_urlopen(req, timeout=0, context=None):
+        seen["context"] = context
+        return _Response()
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    request = urllib.request.Request("https://api.github.com/")
+    updater._urlopen(request, 3.0)
+    assert isinstance(seen["context"], ssl.SSLContext)
+
+
+def test_download_file_records_failure_reason(monkeypatch, tmp_path) -> None:
+    """下载阶段证书失败也要记录 last_error，而不是只留笼统提示。"""
+
+    def fail(*_args, **_kwargs):
+        raise ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fail)
+    assert updater.download_file("https://example.invalid/x.zip", tmp_path / "x.zip") is False
+    assert updater.last_error is not None
+    assert "SSL_CERT_FILE" in updater.last_error

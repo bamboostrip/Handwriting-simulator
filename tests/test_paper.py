@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -124,10 +125,15 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path) -> None:
+def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path, monkeypatch) -> None:
     from handwritesim.gui.background_dialog import BackgroundDialog, BackgroundRequest
     from handwritesim.gui.main_window import MainWindow
     from handwritesim.gui.paper_dialog import BlankPaperDialog
+
+    monkeypatch.setattr(
+        "handwritesim.gui.main_window.assets_root", lambda: str(tmp_path / "assets")
+    )
+    (tmp_path / "assets" / "presets").mkdir(parents=True)
 
     dlg = BlankPaperDialog()
     dlg.combo_size.setCurrentIndex(1)  # A4 · 200 DPI
@@ -147,7 +153,7 @@ def test_blank_paper_dialog_and_gui_dpi(qapp, tmp_path) -> None:
 
     bg_path = win._ui.lineEdit_2.text().strip()
     assert win.collect_params().background_dpi == 200.0
-    assert bg_path.startswith(str(tmp_path / "out" / ".preview_cache" / "papers"))
+    assert bg_path.startswith(str(tmp_path / "assets" / "backgrounds" / "自定义纸张"))
     assert "空白纸张" in win._ui.lineEdit_14.text()
     with Image.open(bg_path) as img:
         assert img.size == (1654, 2339)
@@ -202,4 +208,119 @@ def test_gui_document_import_sets_200_dpi(qapp, tmp_path, monkeypatch) -> None:
     )
     win._import_document()
     assert win._doc_pages is not None
+    assert win.collect_params().background_dpi == 200.0
+
+
+def test_paper_editor_custom_colors_and_templates(qapp, tmp_path, monkeypatch) -> None:
+    """空白纸张支持自定义 #RRGGBB 取色与快捷模板，并可被素材墙复用。"""
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    from handwritesim.gui.background_dialog import BackgroundDialog, BackgroundRequest
+    from handwritesim.gui.main_window import MainWindow
+    from handwritesim.gui.paper_dialog import BlankPaperDialog
+
+    dlg = BlankPaperDialog()
+    # 手输任意十六进制底色 / 线色
+    dlg.combo_color.setCurrentText("#123456")
+    dlg.combo_rule_color.setCurrentText("#abcdef")
+    style = dlg.get_style()
+    assert style.color == "#123456"
+    assert style.rule_color == "#abcdef"
+
+    # 取色器结果回填
+    monkeypatch.setattr(
+        QtWidgets.QColorDialog,
+        "getColor",
+        staticmethod(lambda *_a, **_k: QtGui.QColor("#654321")),
+    )
+    dlg.btn_color.click()
+    assert dlg.get_style().color == "#654321"
+    dlg.btn_rule_color.click()
+    assert dlg.get_style().rule_color == "#654321"
+    # set_style 往返（含自定义色）
+    dlg.editor.set_style(dlg.get_style())
+    assert dlg.get_style().color == "#654321"
+
+    # 快捷模板：作文方格 / 素纸
+    for btn in dlg.editor.findChildren(QtWidgets.QPushButton):
+        if btn.text() == "作文方格":
+            btn.click()
+            break
+    else:
+        pytest.fail("缺少「作文方格」快捷模板")
+    assert dlg.get_style().rule == "grid"
+    assert (dlg.get_style().rule_gap, dlg.get_style().margin) == (150, 120)
+    for btn in dlg.editor.findChildren(QtWidgets.QPushButton):
+        if btn.text() == "素纸":
+            btn.click()
+            break
+    assert dlg.get_style().rule == "none"
+
+    # 生成的空白纸张落在素材墙扫描目录内，重开内置素材页可见
+    assets = tmp_path / "assets"
+    monkeypatch.setattr("handwritesim.gui.main_window.assets_root", lambda: str(assets))
+    monkeypatch.setattr("handwritesim.gui.background_dialog.assets_root", lambda: str(assets))
+    (assets / "backgrounds").mkdir(parents=True)
+    (assets / "presets").mkdir(parents=True)
+    win = MainWindow(out_dir=tmp_path / "out")
+    picker = BackgroundDialog(out_dir=tmp_path / "out")
+    picker.source_list.setCurrentRow(4)
+    picker.paper_editor.set_style(
+        PaperStyle(width=1654, height=2339, dpi=200.0, color="#123456", rule="none")
+    )
+    win._apply_background_request(picker.current_request())
+    paper_path = Path(win._ui.lineEdit_2.text().strip())
+    assert paper_path.is_file()
+    assert paper_path.parent == assets / "backgrounds" / "自定义纸张"
+
+    reopened = BackgroundDialog(out_dir=tmp_path / "out")
+    reopened.source_list.setCurrentRow(3)  # 内置素材
+    gallery_items = [reopened.list_gallery.item(i) for i in range(reopened.list_gallery.count())]
+    target = next(
+        item for item in gallery_items
+        if item.data(QtCore.Qt.ItemDataRole.UserRole) == str(paper_path)
+    )
+    # 切到普通背景后再从素材墙选回这张 200 DPI 纸，DPI 不得退回 300
+    plain = tmp_path / "plain.png"
+    Image.new("RGB", (300, 300), "white").save(plain)
+    win._apply_background_request(
+        BackgroundRequest(kind="image", path=str(plain), label="plain.png")
+    )
+    assert win.collect_params().background_dpi == 300.0
+    reopened.list_gallery.setCurrentItem(target)
+    req_gallery = reopened.current_request()
+    assert req_gallery is not None and req_gallery.dpi == 200.0
+    win._apply_background_request(req_gallery)
+    assert win.collect_params().background_dpi == 200.0
+
+
+def test_paper_falls_back_to_cache_when_asset_dir_unwritable(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    """资产目录不可写时退回输出缓存目录，DPI 传递不受影响。"""
+    from handwritesim.gui.background_dialog import BackgroundRequest
+    from handwritesim.gui.main_window import MainWindow
+    from handwritesim.core import paper as paper_mod
+
+    monkeypatch.setattr(
+        "handwritesim.gui.main_window.assets_root", lambda: str(tmp_path / "assets")
+    )
+    (tmp_path / "assets" / "presets").mkdir(parents=True)
+    real_write = paper_mod.write_paper
+
+    def fail_on_asset(style, out_dir):
+        if Path(out_dir) == tmp_path / "assets" / "backgrounds" / "自定义纸张":
+            raise OSError("只读目录")
+        return real_write(style, out_dir)
+
+    monkeypatch.setattr(paper_mod, "write_paper", fail_on_asset)
+    win = MainWindow(out_dir=tmp_path / "out")
+    win._apply_background_request(
+        BackgroundRequest(
+            kind="paper",
+            paper_style=PaperStyle(width=1654, height=2339, dpi=200.0),
+        )
+    )
+    bg_path = Path(win._ui.lineEdit_2.text().strip())
+    assert bg_path.parent == tmp_path / "out" / ".preview_cache" / "papers"
     assert win.collect_params().background_dpi == 200.0

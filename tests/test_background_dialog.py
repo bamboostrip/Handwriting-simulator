@@ -835,6 +835,8 @@ def test_blank_paper_restores_editor_and_dpi_after_reopen(
 ) -> None:
     from handwritesim.gui import main_window as mw_mod
 
+    monkeypatch.setattr(mw_mod, "assets_root", lambda: str(tmp_path / "assets"))
+    (tmp_path / "assets" / "presets").mkdir(parents=True)
     win = mw_mod.MainWindow(out_dir=tmp_path / "out")
     dlg = BackgroundDialog(out_dir=tmp_path / "out")
     dlg.source_list.setCurrentRow(4)  # 空白纸张
@@ -1177,3 +1179,69 @@ def test_doc_page_list_drop_insert_index_mapping(qapp) -> None:
         assert lst._drop_insert_index(_Event(QtCore.QPoint(10, -1))) == 0
     finally:
         lst.close()
+
+
+def test_document_template_multi_select_batch(qapp, tmp_path) -> None:
+    """页面模板支持多选整块上移 / 下移 / 复制 / 删除。"""
+    from handwritesim.gui.background_dialog import _DocPageList
+
+    pages = [_image(tmp_path / f"p{i}.png") for i in range(1, 6)]
+    doc = tmp_path / "doc.pdf"
+    doc.write_bytes(b"%PDF")
+    dlg = BackgroundDialog(out_dir=tmp_path / "out")
+    dlg.set_document_pages(str(doc), pages, regions=[_region(2, "二"), _region(4, "四")])
+    lst = dlg.list_doc_pages
+
+    def sources() -> list[int]:
+        req = dlg.current_request()
+        assert req is not None
+        return req.page_sources
+
+    assert sources() == [1, 2, 3, 4, 5]
+    # 多选第 2、3 页整体上移：块内顺序保持，源页映射与区域重映射同步
+    lst.select_rows([1, 2])
+    dlg._move_doc_row(-1)
+    assert sources() == [2, 3, 1, 4, 5]
+    assert lst.selected_rows() == [0, 1]
+    assert [r.page for r in dlg.current_request().regions] == [1, 4]
+
+    # 多选第 4、5 页整体下移（已到底部时不动）
+    lst.select_rows([3, 4])
+    dlg._move_doc_row(1)
+    assert sources() == [2, 3, 1, 4, 5]
+
+    # 多选复制：按原顺序插到选中块之后，各副本有独立数据
+    lst.select_rows([0, 2])
+    dlg._copy_doc_row()
+    assert sources() == [2, 3, 1, 2, 1, 4, 5]
+    assert lst.selected_rows() == [3, 4]
+
+    # 多选删除：只删选中行，同源页其它副本勾选状态不变
+    lst.select_rows([3, 4])
+    dlg._delete_doc_row()
+    assert sources() == [2, 3, 1, 4, 5]
+    assert [r.page for r in dlg.current_request().regions] == [1, 4]
+
+    # 拖拽多行：move_rows 按原顺序整体插入目标位置
+    moved = _DocPageList()
+    moved.addItems([f"p{i}" for i in range(1, 6)])
+    emitted: list[int] = []
+    moved.orderChanged.connect(lambda: emitted.append(1))
+    assert moved.move_rows([1, 3], 5) == [3, 4]
+    assert [moved.item(i).text() for i in range(moved.count())] == [
+        "p1", "p3", "p5", "p2", "p4"
+    ]
+    # 不连续选区落在空洞内（insert_index=2）时仍须穿插搬动，不能当成未移动
+    hole = _DocPageList()
+    hole.addItems([f"p{i}" for i in range(1, 6)])
+    assert hole.move_rows([1, 3], 2) == [1, 2]
+    assert [hole.item(i).text() for i in range(hole.count())] == [
+        "p1", "p2", "p4", "p3", "p5"
+    ]
+    hole.close()
+    # 连续选区原位不动不触发 orderChanged
+    before = len(emitted)
+    assert moved.move_rows([0, 1], 0) == [0, 1]
+    assert len(emitted) == before
+    assert len(emitted) == 1
+    moved.close()

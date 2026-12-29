@@ -176,6 +176,31 @@ def write_paper(style: PaperStyle, out_dir: str | Path) -> Path:
     return path
 
 
+def paper_dpi_from_path(path: str | Path, fallback: float = 300.0) -> float:
+    """读取由 :func:`write_paper` 生成的纸张 PNG 的 DPI，其余图片返回 fallback。
+
+    只认「paper_ 前缀 + 自定义纸张 / papers 目录」的生成纸张，避免把用户普通
+    背景图的 pHYs 元数据误当成导出 DPI；读取失败同样安全回退。
+    """
+    candidate = Path(path)
+    if (
+        not candidate.name.startswith("paper_")
+        or candidate.parent.name not in ("自定义纸张", "papers")
+    ):
+        return fallback
+    try:
+        with Image.open(candidate) as image:
+            dpi = image.info.get("dpi")
+        if isinstance(dpi, (tuple, list)) and len(dpi) == 2:
+            value = float(dpi[0])
+            if MIN_DPI <= value <= MAX_DPI:
+                # PNG pHYs 以「像素/米」整数存储，反算 DPI 会有微小舍入误差
+                return round(value, 2)
+    except (OSError, TypeError, ValueError):
+        pass
+    return fallback
+
+
 def with_size(style: PaperStyle, width: int, height: int) -> PaperStyle:
     """便捷构造：替换尺寸（界面「自定义尺寸」用）。"""
     return replace(style, width=int(width), height=int(height))

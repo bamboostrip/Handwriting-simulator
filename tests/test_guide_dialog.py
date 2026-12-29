@@ -48,6 +48,7 @@ def test_guide_content_mentions_key_features(qapp) -> None:
         "保留完整底图",
         "错字率",
         "笔迹角色",
+        "SSL_CERT_FILE",
     ):
         assert keyword in joined, f"使用指南缺少关键词：{keyword}"
 

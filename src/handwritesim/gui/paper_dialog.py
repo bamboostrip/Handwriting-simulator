@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.paper import (
     MAX_DPI,
@@ -16,7 +16,24 @@ from ..core.paper import (
     RULE_COLORS,
     RULE_STYLES,
     PaperStyle,
+    _normalize_color,
 )
+
+# 常见组合一键套用：名称 → (纹路, 线距, 页边距)
+PAPER_TEMPLATES: tuple[tuple[str, str, int, int], ...] = (
+    ("信纸横线", "line", 120, 120),
+    ("作文方格", "grid", 150, 120),
+    ("竖排信笺", "vertical", 120, 120),
+    ("素纸", "none", 120, 120),
+)
+
+
+def _combo_color(combo: QtWidgets.QComboBox, fallback: str) -> str:
+    """读取颜色下拉：手输 / 取色得到的 ``#RRGGBB`` 优先，否则取预设数据。"""
+    typed = _normalize_color(combo.currentText(), "")
+    if typed:
+        return typed
+    return _normalize_color(combo.currentData(), fallback)
 
 
 class PaperEditor(QtWidgets.QWidget):
@@ -58,20 +75,32 @@ class PaperEditor(QtWidgets.QWidget):
         self.spin_dpi.setSuffix(" DPI")
         form.addRow("导出 DPI", self.spin_dpi)
 
+        color_row = QtWidgets.QHBoxLayout()
         self.combo_color = QtWidgets.QComboBox(self)
+        self.combo_color.setEditable(True)
         for label, value in PAPER_COLORS:
             self.combo_color.addItem(label, value)
-        form.addRow("底纸颜色", self.combo_color)
+        self.btn_color = QtWidgets.QPushButton("取色…", self)
+        self.btn_color.clicked.connect(self._pick_color)
+        color_row.addWidget(self.combo_color, 1)
+        color_row.addWidget(self.btn_color)
+        form.addRow("底纸颜色", color_row)
 
         self.combo_rule = QtWidgets.QComboBox(self)
         for label, value in RULE_STYLES:
             self.combo_rule.addItem(label, value)
         form.addRow("纹路", self.combo_rule)
 
+        rule_color_row = QtWidgets.QHBoxLayout()
         self.combo_rule_color = QtWidgets.QComboBox(self)
+        self.combo_rule_color.setEditable(True)
         for label, value in RULE_COLORS:
             self.combo_rule_color.addItem(label, value)
-        form.addRow("线条颜色", self.combo_rule_color)
+        self.btn_rule_color = QtWidgets.QPushButton("取色…", self)
+        self.btn_rule_color.clicked.connect(self._pick_rule_color)
+        rule_color_row.addWidget(self.combo_rule_color, 1)
+        rule_color_row.addWidget(self.btn_rule_color)
+        form.addRow("线条颜色", rule_color_row)
 
         self.spin_gap = QtWidgets.QSpinBox(self)
         self.spin_gap.setRange(20, 2000)
@@ -95,6 +124,17 @@ class PaperEditor(QtWidgets.QWidget):
         self.label_summary.setWordWrap(True)
         form.addRow("说明", self.label_summary)
 
+        quick = QtWidgets.QHBoxLayout()
+        quick.addWidget(QtWidgets.QLabel("快捷模板", self))
+        for name, rule, gap, margin in PAPER_TEMPLATES:
+            btn = QtWidgets.QPushButton(name, self)
+            btn.clicked.connect(
+                lambda _checked=False, r=rule, g=gap, m=margin: self._apply_template(r, g, m)
+            )
+            quick.addWidget(btn)
+        quick.addStretch(1)
+        form.addRow(quick)
+
         self.combo_size.currentIndexChanged.connect(self._on_preset_changed)
         for widget in (
             self.spin_width, self.spin_height, self.spin_dpi, self.combo_color,
@@ -103,10 +143,38 @@ class PaperEditor(QtWidgets.QWidget):
         ):
             if isinstance(widget, QtWidgets.QComboBox):
                 widget.currentIndexChanged.connect(self._refresh_summary)
+                if widget.isEditable():
+                    widget.editTextChanged.connect(self._refresh_summary)
             else:
                 widget.valueChanged.connect(self._refresh_summary)
 
         self._on_preset_changed(0)
+
+    def _apply_template(self, rule: str, gap: int, margin: int) -> None:
+        """快捷模板：套用纹路 / 线距 / 页边距。"""
+        index = self.combo_rule.findData(rule)
+        if index >= 0:
+            self.combo_rule.setCurrentIndex(index)
+        self.spin_gap.setValue(gap)
+        self.spin_margin.setValue(margin)
+        self._refresh_summary()
+
+    def _pick_color(self) -> None:
+        """为底纸颜色打开取色器。"""
+        self._pick_color_into(self.combo_color, _combo_color(self.combo_color, "#ffffff"))
+
+    def _pick_rule_color(self) -> None:
+        """为线条颜色打开取色器。"""
+        self._pick_color_into(
+            self.combo_rule_color, _combo_color(self.combo_rule_color, "#a8c6e0")
+        )
+
+    def _pick_color_into(self, combo: QtWidgets.QComboBox, initial: str) -> None:
+        color = QtWidgets.QColorDialog.getColor(
+            QtGui.QColor(initial), self, "选择颜色"
+        )
+        if color.isValid():
+            combo.setCurrentText(color.name())
 
     def _on_preset_changed(self, index: int) -> None:
         if 0 <= index < len(PAPER_SIZES):
@@ -134,9 +202,9 @@ class PaperEditor(QtWidgets.QWidget):
             width=self.spin_width.value(),
             height=self.spin_height.value(),
             dpi=self.spin_dpi.value(),
-            color=self.combo_color.currentData() or "#ffffff",
+            color=_combo_color(self.combo_color, "#ffffff"),
             rule=self.combo_rule.currentData() or "none",
-            rule_color=self.combo_rule_color.currentData() or "#a8c6e0",
+            rule_color=_combo_color(self.combo_rule_color, "#a8c6e0"),
             rule_gap=self.spin_gap.value(),
             rule_width=self.spin_line_width.value(),
             margin=self.spin_margin.value(),
@@ -177,6 +245,8 @@ class PaperEditor(QtWidgets.QWidget):
                 index = combo.findData(value)
                 if index >= 0:
                     combo.setCurrentIndex(index)
+                elif combo.isEditable():
+                    combo.setCurrentText(value)
             self.spin_gap.setValue(int(s.rule_gap))
             self.spin_line_width.setValue(int(s.rule_width))
             self.spin_margin.setValue(int(s.margin))
@@ -210,8 +280,9 @@ class BlankPaperDialog(QtWidgets.QDialog):
         # 兼容旧访问方式：dlg.combo_size / dlg.spin_width / dlg.label_summary …
         for name in (
             "combo_size", "spin_width", "spin_height", "spin_dpi",
-            "combo_color", "combo_rule", "combo_rule_color",
-            "spin_gap", "spin_line_width", "spin_margin", "label_summary",
+            "combo_color", "btn_color", "combo_rule", "combo_rule_color",
+            "btn_rule_color", "spin_gap", "spin_line_width", "spin_margin",
+            "label_summary",
         ):
             setattr(self, name, getattr(self.editor, name))
 
