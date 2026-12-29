@@ -13,6 +13,8 @@
 
 ### Added
 
+- **空白纸张自定义色、快捷模板与素材库复用（吸收 PR #4）**：`gui/paper_dialog.py` 的底纸 / 线条颜色下拉改为可编辑 `#RRGGBB` 并各配「取色…」按钮（`QColorDialog`），新增「信纸横线 / 作文方格 / 竖排信笺 / 素纸」四个快捷模板；生成的空白纸张改存到 `backgrounds/自定义纸张/`（资产目录不可写时回退 `output/.preview_cache/papers/`），可直接在「内置素材」缩略图墙复用。新增 `core/paper.py::paper_dpi_from_path`：从素材墙、本地图片或多页图片重新选中生成的纸张时按生成文件名内嵌的 DPI 恢复导出 DPI（避免 PNG `pHYs` 以整数像素/米存储导致的 30/72/96/150 等舍入偏差），并只识别生成目录下符合 `paper_<宽>x<高>_<dpi>dpi_<纹路>_<指纹>.png` 规则的文件，避免误用用户图片的 pHYs；多页来源按首页 DPI 导出，纸张样式在落地前归一化。`.gitignore` 忽略生成纸张目录。
+- **文档页面模板多选批处理（吸收 PR #4）**：页面模板列表改为 `ExtendedSelection`，支持多选后批量上移 / 下移 / 复制 / 删除与多行拖拽；`_DocPageList` 新增 `selected_rows / select_rows / move_rows`，保留旧 `move_row` 兼容契约，连续选区整体位置不变时不触发重排。
 - **PDF 文档模板矢量叠加导出（吸收 PR #4 导出保真）**：新增 `core/pdf_overlay.py`，`HandwritingEngine.save_pdf(..., template=(源 PDF, [0 基源页序号...]))` 走叠加导出——只输出模板选中的页（按模板页序，可重复），每页新增带 SMask 的 RGBA 图像 XObject（仅手写墨迹，其余透明），按 `CropBox` 与 `/Rotate`（0/90/180/270）正确铺到可见区域，模板的矢量 logo、文字、表格线与页面尺寸原样保留。墨迹层由「渲染页 − 底图」逐像素差集得到并保留渲染原色（不做 PR #4 的全局对比度归一化，深底浅墨/多角色分色不丢失）；XObject 资源名自动避让已有键，先写同目录临时文件再原子替换（支持另存覆盖源 PDF）。主窗口记录 `_pdf_template`（仅源文件为 `.pdf` 且底图未被改写时启用：`keep` 模式，或 `extract` 模式但没有擦除任何内容；模板页可重复/乱序按源页映射），经 `RenderWorker` 传入导出；文字溢出模板页数、源文件损坏或叠加失败时自动退回位图导出，且复用已渲染页面，不二次消耗随机源。新增直接依赖 `pikepdf>=10.0`（此前仅为 img2pdf 传递依赖）。新增 `tests/test_pdf_fidelity.py` 覆盖墨迹层、矢量内容/页面尺寸保留、只输出选中页与重复页、透明层跳过、旋转/CropBox 像素对齐、资源名冲突、覆盖源文件、模板叠加与位图回退、取消、主窗口模板判定与导出传参；README / 使用指南 / 测试说明同步更新。
 - **更新检查证书信任（PR #4 安全子集）**：新增 `core/net.py`（无 Qt 依赖）：`SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` 显式指定 CA 时优先；否则在系统默认信任链外叠加 `certifi` 公共根证书（新增依赖 `certifi>=2026.11.20`）；`describe_ssl_error()` 把 `CERTIFICATE_VERIFY_FAILED`（含被 `URLError` 包裹的情况）转成可操作的中文建议。`core/updater.py` 的 API / Atom / 网页重定向 / 下载统一走 `_urlopen` 使用该上下文，并记录 `last_error`；「关于」对话框检查更新失败时在弹窗中附上「原因：…」。**刻意不采用 PR #4 的 macOS 钥匙串全量证书方案**（会把未受信任证书当信任根，绕过系统信任策略）。
 - **背景与底图窗口页面模板拖拽排序**：文档页列表支持内部拖拽调整页序（`InternalMove`，落点换算为插入下标后走与上移 / 下移相同的刷新路径），拖完同步刷新「模板 N · 源第 X 页」文案、勾选状态、模板缓存、预览与最终请求；外部文件拖入仍按扩展名分流。`gui/guide_dialog.py` 与 README 同步补充说明。
@@ -36,6 +38,8 @@
 
 ### Fixed
 
+- **高分屏预览按设备像素渲染（吸收 PR #4）**：`PreviewLabel` 先按当前屏幕 DPR 换算目标设备像素缩放位图并标记 `devicePixelRatio`，Retina 上不再被系统二次放大而发虚；响应 `DevicePixelRatioChange` 与窗口 `screenChanged` 自动重渲染，高亮虚线框线宽按逻辑 2px 换算（不重复乘 DPR），框选坐标映射保持 DPR 无关。新增 `tests/test_preview_label.py` 三个 HiDPI 回归用例。
+- **更新检查下载失败原因与指南 FAQ**：`core/updater.py::download_file` 异常分支记录 `_note_failure` 到 `last_error` 并写 warning 日志（此前只留笼统提示）；`gui/guide_dialog.py` 常见问题补充证书校验失败的处理步骤（系统受信任根证书 / `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`）。
 - **系统主题运行中切换不刷新主窗口**：`apply_theme` 统一只在 `QApplication` 层写调色板与 QSS，不再给主窗口留组件级样式表副本（`Ui_Form.setupUi` 的兜底应用改为 app 级、主题按钮改为调用 `apply_theme()`），因此 `app.py` 的 `colorSchemeChanged` 回调触发的 app 级更新会同步刷新已打开的主窗口与弹窗；传入窗口的旧调用点若持有主题 QSS 副本会被清除以恢复继承 app 样式表。新增回归测试覆盖系统主题更新路径、主题按钮循环与独立构造主窗口三种场景。
 - **更新检查失败原因不可见**：此前「检查更新」失败只提示笼统的网络错误；现在 `updater.last_error` 保留最近一次失败原因（证书问题给出处理步骤，其它错误保留原始异常信息），成功一次后自动清空，关于对话框失败弹窗会显示该原因。
 - **背景与底图窗口 / 页面模板复核修复**：删除复制出来的页面时只移除该行，不再把同源页其它已勾选副本改成未勾选，「复制」真正可重复使用；主窗口记住最近应用的空白纸张参数并在重开「背景与底图」窗口时恢复「空白纸张」页与样式，同一路径原样重应用保留当前 DPI，避免 200 DPI 纸张重开后被当成普通图片按 300 DPI 导出；模板页序列变化（即使首图路径不变，如取消勾选后续页 / 调序 / 复制）时显式让逐页上边距与格子基准失效；文档重新渲染失败或缓存对应源文件 mtime/大小已变时丢弃过期模板并清空列表、禁用「应用」，路径框改回旧文档也不再恢复过期缓存，`docx_to_pdf` 转换前清理上次输出避免把旧 PDF 误判为成功；后台文档渲染线程支持协作取消（PDF 页间检查 `cancel_check`，DOCX 转换子进程轮询并在取消时终止进程树），对话框关闭 / 重新加载与 `shutdown_active_workers` 均先请求取消，避免取消文档渲染后正常退出被误判为强制退出；另修复图片路径框回车误触「浏览…」（显式默认按钮为「应用」）、无自动区域时 `_import_document(..., "keep")` 退化为 extract、多页图片添加后未选中条目导致上下移/移除按钮不可用。新增对应回归测试。

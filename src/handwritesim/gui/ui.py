@@ -476,7 +476,12 @@ class PreviewLabel(QtWidgets.QLabel):
         """
         if self._source is None or self._source.isNull():
             return pm
-        k = pm.width() / max(1, self._source.width())
+        dpr = pm.devicePixelRatio()
+        if dpr <= 0:
+            dpr = 1.0
+        # 源图坐标 -> 显示逻辑坐标的缩放比：带 DPR 的 QPixmap 上 QPainter 会
+        # 再隐式乘 DPR，因此这里必须用逻辑宽度，否则 DPR≠1 时叠加框被放大。
+        k = (pm.width() / dpr) / max(1, self._source.width())
         painter = QtGui.QPainter(pm)
         overlay = QtGui.QColor(token("overlay"))
         pen = QtGui.QPen(overlay, max(1.0, 2.0 / k), QtCore.Qt.PenStyle.DashLine)

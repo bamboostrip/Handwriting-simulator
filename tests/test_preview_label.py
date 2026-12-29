@@ -274,30 +274,46 @@ def test_dpr_change_event_rerenders(app, monkeypatch) -> None:
 
 
 def test_overlay_keeps_device_pixel_ratio(app, monkeypatch) -> None:
-    """高亮叠加不得把位图降级回 DPR=1，且虚线宽保持逻辑 2px（不重复乘 DPR）。"""
+    """高亮叠加不得把位图降级回 DPR=1，坐标与线宽按逻辑像素换算。"""
     label = _make_label(app, src=(400, 300), label_size=(200, 150))
     monkeypatch.setattr(label, "devicePixelRatioF", lambda: 2.0)
     label.set_region_rects([QRect(100, 50, 100, 100)])
     pm = label._disp
     assert pm is not None and pm.devicePixelRatio() == 2.0
-    # 源 x=100 在 DPR=2 下对应设备 x=200；统计实线色（区别于 alpha=28 的浅填充）
     img = pm.toImage()
-    strong = [
-        x
-        for x in range(190, 215)
-        if img.pixelColor(x, 120).red() < 240 and img.pixelColor(x, 120).green() < 150
+
+    def strong(x: int, y: int) -> bool:
+        color = img.pixelColor(x, y)
+        return color.red() < 245 and color.green() < 150
+
+    points = [
+        (x, y)
+        for y in range(img.height())
+        for x in range(img.width())
+        if strong(x, y)
     ]
-    assert strong, "未绘制虚线竖边"
-    runs = []
-    start = prev = strong[0]
-    for x in strong[1:]:
-        if x == prev + 1:
-            prev = x
+    assert points, "未绘制高亮叠加框"
+    xs = [x for x, _y in points]
+    ys = [y for _x, y in points]
+    # 源矩形 (100,50,100,100) 在 DPR=2、400x300 源图/200x150 控件下
+    # 对应设备像素 x=100..200、y=50..150（虚线笔画向两侧各外扩约 2px）。
+    assert 95 <= min(xs) <= 101, f"叠加框左边界错误：{min(xs)}"
+    assert 197 <= max(xs) <= 204, f"叠加框右边界错误：{max(xs)}"
+    assert 45 <= min(ys) <= 51, f"叠加框上边界错误：{min(ys)}"
+    assert 147 <= max(ys) <= 154, f"叠加框下边界错误：{max(ys)}"
+    # 虚线宽保持逻辑 2px（设备约 4px），不能因重复乘 DPR 变粗。
+    row_y = next(
+        y for y in range(55, 145) if any(strong(x, y) for x in range(95, 106))
+    )
+    run = 0
+    best = 0
+    for x in range(92, 112):
+        if strong(x, row_y):
+            run += 1
+            best = max(best, run)
         else:
-            runs.append(prev - start + 1)
-            start = prev = x
-    runs.append(prev - start + 1)
-    assert max(runs) <= 5, f"Retina 虚线宽应约 4 设备像素（2 逻辑像素），实测 {runs}"
+            run = 0
+    assert 1 <= best <= 5, f"Retina 虚线宽应约 4 设备像素（2 逻辑像素），实测 {best}"
 
 
 def test_show_event_hooks_screen_change(app, monkeypatch) -> None:

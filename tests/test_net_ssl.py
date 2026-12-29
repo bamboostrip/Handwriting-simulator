@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import ssl
 import urllib.error
 from pathlib import Path
@@ -180,3 +181,19 @@ def test_download_file_records_failure_reason(monkeypatch, tmp_path) -> None:
     assert updater.download_file("https://example.invalid/x.zip", tmp_path / "x.zip") is False
     assert updater.last_error is not None
     assert "SSL_CERT_FILE" in updater.last_error
+
+
+def test_download_file_logs_generic_failure_once(monkeypatch, tmp_path, caplog) -> None:
+    """普通下载异常只记录一次「下载更新包失败」前缀，便于日志排查。"""
+
+    def fail(*_args, **_kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fail)
+    with caplog.at_level(logging.WARNING, logger=updater.logger.name):
+        assert (
+            updater.download_file("https://example.invalid/x.zip", tmp_path / "x.zip")
+            is False
+        )
+    assert updater.last_error == "下载更新包失败：timed out"
+    assert caplog.text.count("下载更新包失败") == 1

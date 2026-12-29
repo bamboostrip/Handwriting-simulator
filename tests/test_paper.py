@@ -324,3 +324,68 @@ def test_paper_falls_back_to_cache_when_asset_dir_unwritable(
     bg_path = Path(win._ui.lineEdit_2.text().strip())
     assert bg_path.parent == tmp_path / "out" / ".preview_cache" / "papers"
     assert win.collect_params().background_dpi == 200.0
+
+
+@pytest.mark.parametrize(
+    "dpi", [30.0, 72.0, 96.0, 120.0, 150.0, 200.12, 1200.0]
+)
+def test_generated_paper_dpi_roundtrips_through_filename(tmp_path, dpi) -> None:
+    """生成纸张重选后应精确恢复原 DPI（含 30/1200 边界与常见整数）。"""
+    from handwritesim.core.paper import paper_dpi_from_path
+
+    path = write_paper(
+        PaperStyle(width=200, height=200, dpi=dpi), tmp_path / "自定义纸张"
+    )
+    assert paper_dpi_from_path(path) == round(dpi, 2)
+
+
+def test_paper_dpi_fallback_for_non_generated_images(tmp_path) -> None:
+    """命名相近的用户图片、非生成目录与缺失文件都不应被当成生成纸张。"""
+    from handwritesim.core.paper import paper_dpi_from_path
+
+    folder = tmp_path / "papers"
+    folder.mkdir()
+    image = Image.new("RGB", (300, 300), "white")
+    # 命名不符合 write_paper 规则（无尺寸/DPI/纹路/指纹）
+    user_image = folder / "paper_holiday.png"
+    image.save(user_image, dpi=(144, 144))
+    assert paper_dpi_from_path(user_image) == 300.0
+
+    # 命名符合规则但不在生成目录（自定义纸张 / papers）内
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    lookalike = elsewhere / "paper_200x200_150dpi_plain_0123456789ab.png"
+    image.save(lookalike, dpi=(150, 150))
+    assert paper_dpi_from_path(lookalike) == 300.0
+    assert paper_dpi_from_path(tmp_path / "missing.png") == 300.0
+
+
+def test_multipage_generated_paper_keeps_dpi(qapp, tmp_path, monkeypatch) -> None:
+    """多页图片路径也应按生成纸张恢复 DPI，且纸张样式在落地前已归一化。"""
+    from handwritesim.gui.background_dialog import BackgroundRequest
+    from handwritesim.gui.main_window import MainWindow
+
+    assets = tmp_path / "assets"
+    (assets / "presets").mkdir(parents=True)
+    paper_dir = assets / "backgrounds" / "自定义纸张"
+    monkeypatch.setattr("handwritesim.gui.main_window.assets_root", lambda: str(assets))
+    first = write_paper(PaperStyle(width=200, height=200, dpi=150.0), paper_dir)
+    second = write_paper(
+        PaperStyle(width=200, height=200, dpi=150.0, color="#f0f0f0"), paper_dir
+    )
+    win = MainWindow(out_dir=tmp_path / "out")
+    win._apply_background_request(
+        BackgroundRequest(
+            kind="pages", pages=[str(first), str(second)], label="2 页逐页背景"
+        )
+    )
+    assert win.collect_params().background_dpi == 150.0
+
+    win._apply_background_request(
+        BackgroundRequest(
+            kind="paper",
+            paper_style=PaperStyle(width=200, height=200, dpi=9999.0),
+        )
+    )
+    assert win.collect_params().background_dpi == 1200.0
+    assert win._paper_style is not None and win._paper_style.dpi == 1200.0

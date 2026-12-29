@@ -1245,3 +1245,30 @@ def test_document_template_multi_select_batch(qapp, tmp_path) -> None:
     assert len(emitted) == before
     assert len(emitted) == 1
     moved.close()
+
+
+def test_document_template_cleared_selection_disables_actions(qapp, tmp_path) -> None:
+    """取消选中后 currentRow 仍可能保留，但按钮应禁用且不会误删行。"""
+    pages = [_image(tmp_path / f"p{i}.png") for i in range(1, 4)]
+    doc = tmp_path / "doc.pdf"
+    doc.write_bytes(b"%PDF")
+    dlg = BackgroundDialog(out_dir=tmp_path / "out")
+    dlg.set_document_pages(str(doc), pages)
+    lst = dlg.list_doc_pages
+    lst.setCurrentRow(0)
+    assert lst.selected_rows() == [0]
+    assert dlg.btn_doc_copy.isEnabled()
+
+    lst.clearSelection()
+    # Qt 保留 currentRow，但已无选区：selected_rows 不回退、按钮全部禁用
+    assert lst.currentRow() == 0
+    assert lst.selected_rows() == []
+    for btn in (
+        dlg.btn_doc_up, dlg.btn_doc_down, dlg.btn_doc_copy, dlg.btn_doc_delete
+    ):
+        assert not btn.isEnabled()
+    dlg._delete_doc_row()
+    dlg._move_doc_row(-1)
+    dlg._copy_doc_row()
+    assert lst.count() == 3
+    assert dlg.current_request().page_sources == [1, 2, 3]

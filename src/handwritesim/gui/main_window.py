@@ -1391,6 +1391,7 @@ class MainWindow(QMainWindow):
             style = request.paper_style
             if style is None:
                 return
+            style = style.normalized()
             try:
                 try:
                     path = paper.write_paper(style, self._paper_out_dir())
@@ -1415,7 +1416,9 @@ class MainWindow(QMainWindow):
             if not pages:
                 return
             self._apply_simple_background(
-                pages, request.label or f"{len(pages)} 页逐页背景", 300.0
+                pages,
+                request.label or f"{len(pages)} 页逐页背景",
+                paper.paper_dpi_from_path(pages[0]),
             )
             return
         path = str(request.path or "").strip()

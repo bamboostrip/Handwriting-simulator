@@ -176,29 +176,54 @@ def write_paper(style: PaperStyle, out_dir: str | Path) -> Path:
     return path
 
 
+_PAPER_RULE_TOKENS = frozenset({"plain", "line", "grid", "vertical", "dot"})
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _generated_paper_dpi_from_name(name: str) -> float | None:
+    """从 :func:`write_paper` 生成的文件名解析 DPI；不符合命名规则返回 None。
+
+    命名规则：``paper_<宽>x<高>_<dpi>dpi_<纹路>_<12位指纹>.png``。
+    文件名内嵌原始 DPI，避免 PNG pHYs 用整数「像素/米」存储带来的舍入误差
+    （30 DPI 读回约 29.9974，72 DPI 读回约 72.008 等）。
+    """
+    parts = Path(name).stem.split("_")
+    if len(parts) != 5 or parts[0] != "paper":
+        return None
+    dims = parts[1].split("x")
+    if len(dims) != 2 or not all(part.isdigit() for part in dims):
+        return None
+    width, height = int(dims[0]), int(dims[1])
+    if not (200 <= width <= 20000 and 200 <= height <= 20000):
+        return None
+    token = parts[2]
+    if not token.endswith("dpi"):
+        return None
+    try:
+        dpi = float(token[:-3])
+    except ValueError:
+        return None
+    if not (MIN_DPI <= dpi <= MAX_DPI):
+        return None
+    if parts[3] not in _PAPER_RULE_TOKENS:
+        return None
+    fingerprint = parts[4].lower()
+    if len(fingerprint) != 12 or any(ch not in _HEX_DIGITS for ch in fingerprint):
+        return None
+    return round(dpi, 2)
+
+
 def paper_dpi_from_path(path: str | Path, fallback: float = 300.0) -> float:
     """读取由 :func:`write_paper` 生成的纸张 PNG 的 DPI，其余图片返回 fallback。
 
-    只认「paper_ 前缀 + 自定义纸张 / papers 目录」的生成纸张，避免把用户普通
-    背景图的 pHYs 元数据误当成导出 DPI；读取失败同样安全回退。
+    只认「自定义纸张 / papers 目录下、文件名符合生成规则」的纸张，避免把用户普通
+    背景图或命名相近的图片误当成生成纸张；文件不存在或读取失败同样安全回退。
     """
     candidate = Path(path)
-    if (
-        not candidate.name.startswith("paper_")
-        or candidate.parent.name not in ("自定义纸张", "papers")
-    ):
+    if candidate.parent.name not in ("自定义纸张", "papers") or not candidate.is_file():
         return fallback
-    try:
-        with Image.open(candidate) as image:
-            dpi = image.info.get("dpi")
-        if isinstance(dpi, (tuple, list)) and len(dpi) == 2:
-            value = float(dpi[0])
-            if MIN_DPI <= value <= MAX_DPI:
-                # PNG pHYs 以「像素/米」整数存储，反算 DPI 会有微小舍入误差
-                return round(value, 2)
-    except (OSError, TypeError, ValueError):
-        pass
-    return fallback
+    dpi = _generated_paper_dpi_from_name(candidate.name)
+    return dpi if dpi is not None else fallback
 
 
 def with_size(style: PaperStyle, width: int, height: int) -> PaperStyle:

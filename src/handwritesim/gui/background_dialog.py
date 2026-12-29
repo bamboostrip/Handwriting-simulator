@@ -316,12 +316,8 @@ class _DocPageList(QtWidgets.QListWidget):
     orderChanged = QtCore.Signal()
 
     def selected_rows(self) -> list[int]:
-        """当前选中的行号（升序去重）；无选区时回退到当前行。"""
-        rows = sorted({index.row() for index in self.selectedIndexes()})
-        if not rows:
-            row = self.currentRow()
-            return [row] if row >= 0 else []
-        return rows
+        """当前选中的行号（升序去重）；无选区返回空列表（不回退当前行）。"""
+        return sorted({index.row() for index in self.selectedIndexes()})
 
     def select_rows(self, rows: list[int]) -> None:
         """按行号集合恢复多选（连续段合并），并设首个为当前行。"""
@@ -699,6 +695,7 @@ class BackgroundDialog(QtWidgets.QDialog):
         self.btn_doc_down.clicked.connect(lambda: self._move_doc_row(1))
         self.btn_doc_copy.clicked.connect(self._copy_doc_row)
         self.btn_doc_delete.clicked.connect(self._delete_doc_row)
+        self.list_doc_pages.itemSelectionChanged.connect(self._refresh_doc_buttons)
         self._refresh_doc_buttons()
         return page
 
@@ -917,7 +914,7 @@ class BackgroundDialog(QtWidgets.QDialog):
                 path=pages[0],
                 pages=pages,
                 label=f"{len(pages)} 页逐页背景",
-                dpi=300.0,
+                dpi=paper_dpi_from_path(pages[0]),
             )
         if key == "document":
             if self._doc_loading:
@@ -1142,11 +1139,11 @@ class BackgroundDialog(QtWidgets.QDialog):
         )
 
     def _refresh_doc_buttons(self) -> None:
-        has_current = self.list_doc_pages.currentRow() >= 0
+        has_selection = bool(self.list_doc_pages.selected_rows())
         for btn in (
             self.btn_doc_up, self.btn_doc_down, self.btn_doc_copy, self.btn_doc_delete
         ):
-            btn.setEnabled(has_current)
+            btn.setEnabled(has_selection)
         has_items = self.list_doc_pages.count() > 0
         for btn in (self.btn_doc_all, self.btn_doc_none, self.btn_doc_reset):
             btn.setEnabled(has_items)
