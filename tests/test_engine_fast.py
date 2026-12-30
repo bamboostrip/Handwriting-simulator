@@ -33,6 +33,22 @@ def _font() -> str:
     pytest.skip("未找到系统 CJK 字体")
 
 
+def _ink_count(image: Image.Image) -> int:
+    """白底上有墨的像素数：与墨色无关，任意覆盖率的抗锯齿边缘也计入。
+
+    不能用 ``L < 128``：彩色墨（如 #123456，L≈46）的半透明边缘要到更高覆盖率
+    才低于 128，几何完全相同的黑色与彩色字形会得到不同的计数。
+    """
+    return int(_ink_mask(np.asarray(image.convert("RGB"))).sum())
+
+
+def _ink_mask(arr: np.ndarray) -> np.ndarray:
+    """RGB 或灰度数组 → 有墨掩码（任一通道偏离白底 255）。"""
+    if arr.ndim == 3:
+        return (arr < 255).any(axis=2)
+    return arr < 255
+
+
 def _params(tmp_path: Path, text: str) -> HandwritingParams:
     bg = tmp_path / "bg.png"
     Image.new("RGB", (400, 300), "white").save(bg)
@@ -509,7 +525,7 @@ def test_paragraph_leading_blank_lines_advance_pages_like_plain_text(tmp_path: P
     text = "\n\n\n\n永"
 
     def inks(params):
-        return [int((np.asarray(im.convert("L")) < 128).sum()) for im in HandwritingEngine(seed=1).generate(params)]
+        return [_ink_count(im) for im in HandwritingEngine(seed=1).generate(params)]
 
     plain = inks(HandwritingParams(**base, text=text))
     para = inks(HandwritingParams(**base, paragraphs=[Paragraph(text=text)]))
@@ -534,7 +550,7 @@ def test_tight_line_spacing_keeps_last_paragraph_line(tmp_path: Path) -> None:
     text = "gggg\ngggg\ngggg\ngggg"
 
     def ink(params):
-        return int((np.asarray(HandwritingEngine(seed=1).render_preview(params).convert("L")) < 128).sum())
+        return _ink_count(HandwritingEngine(seed=1).render_preview(params))
 
     plain = ink(HandwritingParams(**base, text=text))
     para = ink(HandwritingParams(**base, paragraphs=[Paragraph(text=text)]))
@@ -595,14 +611,25 @@ def test_tight_miswrite_above_keeps_all_lines_in_paragraph_paths(tmp_path: Path)
     para = np.asarray(HandwritingEngine(seed=1).render_preview(
         HandwritingParams(**base, paragraphs=[Paragraph(text=text)])
     ).convert("L"))
-    mix = np.asarray(HandwritingEngine(seed=1).render_preview(
+    mix = _ink_mask(np.asarray(HandwritingEngine(seed=1).render_preview(
         HandwritingParams(**base, paragraphs=[Paragraph(runs=[TextRun(text=text, role_id=0, color="#123456")])])
-    ).convert("L"))
-    assert np.array_equal(plain, para), "逐行画布必须保留与纯文本相同的 Above 小字与全部行"
-    ys = np.flatnonzero((plain < 128).any(axis=1))
-    ysm = np.flatnonzero((mix < 128).any(axis=1))
+    ).convert("RGB")))
+    # 抗锯齿下允许 ±1 级：零行距 + Above 小字会让「上一行字形 × 本行小字 × 本行字形」
+    # 三层半透明墨迹重叠。纯文本在整页画布按全局顺序逐层混合，段落路径先在行内画布
+    # 混好再叠到页上；整数取整不满足结合律，f(a1, f(a2, a3)) 与 f(f(a1, a2), a3) 相差 1 级。
+    assert int(np.abs(plain.astype(int) - para.astype(int)).max()) <= 1, (
+        "逐行画布必须保留与纯文本相同的 Above 小字与全部行（抗锯齿取整允许 ±1）"
+    )
+    # 二值路径没有中间取整，仍要求逐像素一致
+    plain_bin = np.asarray(HandwritingEngine(seed=1).render_preview(
+        HandwritingParams(**dict(base, antialias=False), text=text)).convert("L"))
+    para_bin = np.asarray(HandwritingEngine(seed=1).render_preview(
+        HandwritingParams(**dict(base, antialias=False), paragraphs=[Paragraph(text=text)])).convert("L"))
+    assert np.array_equal(plain_bin, para_bin), "二值路径逐行画布与纯文本必须逐像素一致"
+    ys = np.flatnonzero(_ink_mask(plain).any(axis=1))
+    ysm = np.flatnonzero(mix.any(axis=1))
     assert ysm.size and abs(int(ys[0]) - int(ysm[0])) <= 2 and abs(int(ys[-1]) - int(ysm[-1])) <= 2
-    assert int((mix < 128).sum()) >= int((plain < 128).sum())
+    assert int(mix.sum()) >= int(_ink_mask(plain).sum())
 
 
 def test_role_word_spacing_applies_to_single_mixed_and_region_local_roles(tmp_path: Path) -> None:

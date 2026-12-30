@@ -317,6 +317,13 @@ class HandwritingParams:
     # 由「校准排版」按页写入；与 background_pages 一样属于模板状态，不进预设。
     page_top_margins: list[float] | None = None
 
+    # ---- 渲染质量 ----
+    # 笔画抗锯齿：字形按 8 位覆盖率栅格化并与底色 alpha 混合，放大 / 打印时
+    # 边缘不再有硬阶梯；PDF 模板叠加导出据此产出半透明墨迹边缘。
+    # 关闭时回到 1-bit 二值掩码（与 Rust 参考输出逐像素一致），用于像素比对。
+    # 属于渲染选项而非排版参数，不进预设。
+    antialias: bool = True
+
     # ---- SDT 轨迹渲染（实验，默认关闭）----
     sdt_enabled: bool = False
     sdt_pack_path: str = ""  # 自定义 zip/目录；空值自动使用便携包随附的 assets/sdt_trajectories.zip
@@ -674,6 +681,8 @@ class HandwritingParams:
         _check_number(self.background_dpi, "background_dpi")
         if not 30.0 <= float(self.background_dpi) <= 1200.0:
             raise self.ValidationError("background_dpi 必须在 30~1200 之间")
+        if not isinstance(self.antialias, bool):
+            raise self.ValidationError("antialias 必须是布尔值")
         if not isinstance(self.sdt_enabled, bool):
             raise self.ValidationError("sdt_enabled 必须是布尔值")
         if not isinstance(self.sdt_pack_path, str):

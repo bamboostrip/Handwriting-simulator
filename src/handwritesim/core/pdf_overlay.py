@@ -9,64 +9,19 @@
 3. 每页新增一个带 SMask 的 RGBA 图像 XObject（只有手写墨迹，其余透明），
    按 CropBox / Rotate 正确铺到可见页面上。
 
-墨迹层由「渲染结果 − 底图」得到：引擎把笔画写入底图副本，未改动的像素
-保持背景原值，因此差集恰好是笔画覆盖的像素；颜色直接取渲染结果（含多角色
-分色与打印体），不做全局对比度归一化——深色底 / 浅色墨也不会丢失。
+墨迹层由引擎在合成时直接累积（``ink.InkLayer``：字形覆盖率 × 真实墨色，
+Porter-Duff over），本模块只负责把它写进 PDF。不再用「渲染页 − 底图」差集
+反推 alpha：浅色墨写在深底上不会消失，抗锯齿的半透明边缘也能原样保留，
+叠加结果与底色无关（PDF 查看器的底色渲染与引擎栅格化略有出入时边缘不出光晕）。
 """
 
 from __future__ import annotations
 
 import zlib
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Sequence
+from typing import Iterable, Sequence
 
-import numpy as np
 from PIL import Image
-
-
-def ink_layer(rendered: Image.Image, background: np.ndarray) -> Image.Image:
-    """由「渲染页 − 底图」得到透明墨迹层（RGBA）。
-
-    ``rendered`` 是引擎合成后的整页图，``background`` 是对应页的底图数组。
-    两图像素完全相同的区域 alpha=0（透明），不同的区域 alpha=255 且保留渲染
-    结果的颜色。不按整页最大对比度归一化，避免浅色墨在深底上变透明、或黑色
-    边缘被提亮。
-    """
-    rgb = np.asarray(rendered.convert("RGB"), dtype=np.uint8)
-    bg = np.asarray(background, dtype=np.uint8)
-    if bg.ndim != 3 or bg.shape[2] != 3:
-        raise ValueError(f"底图必须是 RGB 数组，收到形状 {bg.shape!r}")
-    if bg.shape[:2] != rgb.shape[:2]:
-        raise ValueError(
-            f"渲染页与底图尺寸不一致：{rgb.shape[1]}×{rgb.shape[0]} vs "
-            f"{bg.shape[1]}×{bg.shape[0]}"
-        )
-    changed = np.any(rgb != bg, axis=2)
-    alpha = np.where(changed, 255, 0).astype(np.uint8)
-    rgba = np.dstack([rgb, alpha])
-    return Image.fromarray(rgba, "RGBA")
-
-
-def ink_layers(
-    engine_impl: object,
-    params: object,
-    cancel_check: Callable[[], bool] | None = None,
-) -> Iterator[Image.Image]:
-    """逐页产出墨迹层（与 ``generate`` 的页序一致）。
-
-    ``engine_impl`` 需要提供 ``generate(params)`` 与
-    ``page_background(params, index, size)``；后者由 ``FastEngine`` 公开。
-    """
-    page_background = getattr(engine_impl, "page_background", None)
-    if page_background is None:
-        raise TypeError("引擎不支持 page_background，无法生成墨迹层")
-    for index, rendered in enumerate(engine_impl.generate(params)):  # type: ignore[attr-defined]
-        if cancel_check is not None and cancel_check():
-            raise InterruptedError("导出已取消")
-        background = page_background(params, index, rendered.size)
-        yield ink_layer(rendered, background)
-    if cancel_check is not None and cancel_check():
-        raise InterruptedError("导出已取消")
 
 
 def _image_xobject(pdf, layer: Image.Image):

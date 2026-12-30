@@ -16,7 +16,7 @@ from pikepdf import Dictionary, Name, Pdf, Stream
 
 from handwritesim.core.engine import HandwritingEngine
 from handwritesim.core.models import HandwritingParams, TextRegion
-from handwritesim.core.pdf_overlay import ink_layer, overlay_pdf
+from handwritesim.core.pdf_overlay import overlay_pdf
 
 _FONT = Path(__file__).resolve().parents[1] / "fonts" / "云江体.ttf"
 
@@ -78,39 +78,67 @@ def _pdf_xobject_names(path: Path, page_index: int = 0) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# 墨迹层
+# 墨迹层（引擎合成时直接累积：覆盖率 × 真实墨色，不再由渲染页与底图差集反推）
 # ---------------------------------------------------------------------------
-def test_ink_layer_marks_only_changed_pixels() -> None:
-    background = np.full((80, 100, 3), 255, dtype=np.uint8)
-    rendered = Image.new("RGB", (100, 80), "white")
-    rendered.paste((20, 40, 200), (10, 12, 30, 28))
+def _plain_params(tmp_path: Path, text: str, *, bg_rgb=(255, 255, 255), ink_rgb=(0, 0, 0),
+                  size=(240, 120)) -> tuple[HandwritingParams, np.ndarray]:
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", size, bg_rgb).save(bg)
+    params = HandwritingParams(
+        text=text,
+        font_path=_font(),
+        background_path=str(bg),
+        background_dpi=72.0,
+        font_size=40,
+        line_spacing=50,
+        word_spacing=4,
+        word_spacing_sigma=0,
+        line_spacing_sigma=0,
+        font_size_sigma=0,
+        perturb_x_sigma=0,
+        perturb_y_sigma=0,
+        perturb_theta_sigma=0.0,
+        red=ink_rgb[0], green=ink_rgb[1], blue=ink_rgb[2],
+        left_margin=10, right_margin=10, top_margin=10, bottom_margin=10,
+    )
+    return params, np.asarray(Image.open(bg).convert("RGB"))
 
-    layer = ink_layer(rendered, background)
+
+def test_ink_layer_preserves_light_ink_on_dark_background(tmp_path: Path) -> None:
+    """墨迹层直接来自字形覆盖率：深底浅墨仍是原色、实心处不透明。"""
+    params, bg = _plain_params(tmp_path, "永国", bg_rgb=(30, 30, 30), ink_rgb=(240, 240, 240))
+    engine = HandwritingEngine(seed=3)
+    pages = list(engine.generate_with_ink_layers(params))  # type: ignore[attr-defined]
+    assert len(pages) == 1
+    page, layer = pages[0]
     arr = np.asarray(layer)
-    assert layer.mode == "RGBA"
-    assert arr.shape == (80, 100, 4)
-    assert arr[12:28, 10:30, 3].min() == 255
-    assert arr[12:28, 10:30, :3].reshape(-1, 3).tolist() == [[20, 40, 200]] * (16 * 20)
-    mask = np.ones((80, 100), dtype=bool)
-    mask[12:28, 10:30] = False
-    assert arr[..., 3][mask].max() == 0
+    assert layer.mode == "RGBA" and arr.shape == bg.shape[:2] + (4,)
+    solid = arr[..., 3] == 255
+    # 细笔画手写体 40px 下每字约 50~60 个完全覆盖像素
+    assert solid.sum() > 50, "浅色墨实心像素不应消失"
+    assert np.all(arr[solid, :3] == np.array([240, 240, 240])), "实心处 RGB 应为真实墨色"
+    # 无墨迹处完全透明，且 RGB 为 0（反预乘后不残留底色）
+    empty = arr[..., 3] == 0
+    assert empty.any() and np.all(arr[empty, :3] == 0)
+    # 页面本身：实心处就是墨色，无墨迹处就是底色
+    page_arr = np.asarray(page.convert("RGB"))
+    assert np.all(page_arr[solid] == np.array([240, 240, 240]))
+    assert np.all(page_arr[empty] == np.array([30, 30, 30]))
 
 
-def test_ink_layer_preserves_light_ink_on_dark_background() -> None:
-    """不做全局对比度归一化：深底浅墨仍是原色、不透明。"""
-    background = np.full((40, 40, 3), 30, dtype=np.uint8)
-    rendered = Image.new("RGB", (40, 40), (30, 30, 30))
-    rendered.paste((240, 240, 240), (5, 5, 15, 15))
-
-    arr = np.asarray(ink_layer(rendered, background))
-    assert arr[5:15, 5:15, 3].min() == 255
-    assert arr[5:15, 5:15, :3].reshape(-1, 3).tolist() == [[240, 240, 240]] * 100
-
-
-def test_ink_layer_rejects_size_mismatch() -> None:
-    rendered = Image.new("RGB", (20, 20), "white")
-    with pytest.raises(ValueError):
-        ink_layer(rendered, np.zeros((10, 10, 3), dtype=np.uint8))
+def test_ink_layer_over_background_matches_rendered_page(tmp_path: Path) -> None:
+    """恒有 页面 == over(墨迹层, 底图)：叠加导出与位图导出视觉一致（整数取整 ±1）。"""
+    params, bg = _plain_params(tmp_path, "手写墨迹层一致性测试文字。", ink_rgb=(20, 40, 200))
+    page, layer = next(HandwritingEngine(seed=7).generate_with_ink_layers(params))  # type: ignore[attr-defined]
+    arr = np.asarray(layer).astype(np.int32)
+    a = arr[..., 3:4]
+    over = (arr[..., :3] * a + bg.astype(np.int32) * (255 - a) + 127) // 255
+    diff = np.abs(over - np.asarray(page.convert("RGB")).astype(np.int32))
+    assert int(diff.max()) <= 1, f"over(墨迹层, 底图) 与渲染页最大偏差 {int(diff.max())}"
+    # 抗锯齿：存在半透明边缘像素，且其 RGB 仍是墨色而非与底色混合后的颜色
+    partial = (arr[..., 3] > 0) & (arr[..., 3] < 255)
+    assert partial.sum() > 50, "抗锯齿开启时墨迹层应有半透明边缘"
+    assert np.all(arr[partial, :3] == np.array([20, 40, 200])), "半透明边缘 RGB 应为纯墨色"
 
 
 # ---------------------------------------------------------------------------

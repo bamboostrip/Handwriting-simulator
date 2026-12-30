@@ -117,6 +117,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--red", type=int, default=None)
     parser.add_argument("--green", type=int, default=None)
     parser.add_argument("--blue", type=int, default=None)
+    # 渲染质量
+    parser.add_argument("--no-antialias", action="store_true",
+                        help="关闭笔画抗锯齿，回到 1-bit 二值掩码（用于与参考输出做像素比对）")
     # 写错字
     parser.add_argument("--miswrite-rate", type=float, default=None, help="错字率 0~1（默认 0 关闭）")
     parser.add_argument("--miswrite-mode", default=None, choices=["above", "rewrite"],
@@ -169,6 +172,9 @@ def main(argv: list[str] | None = None) -> int:
     for key, value in explicit.items():
         if value is not None:
             setattr(params, key, value)
+
+    if args.no_antialias:
+        params.antialias = False
 
     if args.text:
         params.text = args.text

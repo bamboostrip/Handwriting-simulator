@@ -6,11 +6,14 @@ import numpy as np
 import pytest
 
 from handwritesim.core.ink import (
+    InkLayer,
     apply_and_blend,
     blend_alpha,
+    blend_alpha_at,
     effect_seed,
     ink_bands,
     ink_bbox,
+    over_coverage,
     postprocess_alpha,
     warp_elastic,
 )
@@ -178,3 +181,115 @@ def test_printed_paths_not_part_of_this_module() -> None:
     blend_alpha(alpha, (51, 51, 51), canvas)
     assert canvas[2, 2].tolist() == [51, 51, 51]
     assert canvas[2, 3].tolist() == [250, 250, 250]
+
+
+# ---------------------------------------------------------------------------
+# 稀疏混合与 RGBA 墨迹层（抗锯齿合成路径）
+# ---------------------------------------------------------------------------
+def test_blend_alpha_at_matches_dense_without_duplicates() -> None:
+    rng = np.random.default_rng(0)
+    bg = rng.integers(0, 256, (20, 30, 3), dtype=np.uint8)
+    dense = np.zeros((20, 30), dtype=np.uint8)
+    ys = np.array([1, 1, 4, 4, 9, 15, 15, 19])
+    xs = np.array([2, 28, 3, 29, 10, 0, 29, 5])
+    cov = np.array([255, 1, 128, 64, 200, 7, 99, 250], dtype=np.uint8)
+    dense[ys, xs] = cov
+    a = bg.copy()
+    b = bg.copy()
+    blend_alpha(dense, (10, 200, 30), a)
+    blend_alpha_at(b, ys, xs, cov, (10, 200, 30))
+    assert np.array_equal(a, b)
+
+
+def test_blend_alpha_at_duplicate_positions_take_max_coverage() -> None:
+    bg = np.full((4, 4, 3), 255, dtype=np.uint8)
+    a = bg.copy()
+    b = bg.copy()
+    # 同一目标位置两次命中：先低后高 / 先高后低，结果都应是"高覆盖率"那一次
+    blend_alpha_at(a, np.array([1, 1]), np.array([2, 2]), np.array([40, 200], dtype=np.uint8), (0, 0, 0))
+    blend_alpha_at(b, np.array([1, 1]), np.array([2, 2]), np.array([200, 40], dtype=np.uint8), (0, 0, 0))
+    assert np.array_equal(a, b)
+    assert a[1, 2].tolist() == [(0 * 200 + 255 * 55 + 127) // 255] * 3
+    # bool 掩码视为完全覆盖；0 覆盖率不触碰画布
+    c = bg.copy()
+    blend_alpha_at(c, np.array([3, 0]), np.array([3, 0]), np.array([True, False]), (9, 9, 9))
+    assert c[3, 3].tolist() == [9, 9, 9] and c[0, 0].tolist() == [255, 255, 255]
+
+
+def test_blend_alpha_at_validates_shapes() -> None:
+    with pytest.raises(ValueError):
+        blend_alpha_at(np.zeros((4, 4), dtype=np.uint8), np.array([0]), np.array([0]), np.array([1], dtype=np.uint8), (1, 2, 3))
+    with pytest.raises(ValueError):
+        blend_alpha_at(np.zeros((4, 4, 3), dtype=np.uint8), np.array([0, 1]), np.array([0]), np.array([1, 2], dtype=np.uint8), (1, 2, 3))
+    with pytest.raises(TypeError):
+        blend_alpha_at(np.zeros((4, 4, 3), dtype=np.uint8), np.array([0]), np.array([0]), np.array([1.0], dtype=np.float32), (1, 2, 3))
+
+
+def test_over_coverage_matches_pil_blend_on_l_canvas() -> None:
+    """over_coverage 必须与 PIL draw.bitmap 在 "L" 画布上的混合逐值一致（跨行重叠拼接依赖此性质）。"""
+    from PIL import Image, ImageDraw
+
+    for dst_v in (0, 1, 77, 128, 200, 254, 255):
+        img = Image.new("L", (256, 1), dst_v)
+        ImageDraw.Draw(img).bitmap((0, 0), Image.fromarray(np.arange(256, dtype=np.uint8)[None, :], "L"), fill=255)
+        got = np.asarray(img, dtype=np.int64)[0]
+        exp = over_coverage(np.full(256, dst_v, dtype=np.uint8), np.arange(256, dtype=np.uint8))
+        assert np.array_equal(got, exp), f"dst={dst_v}"
+
+
+def test_ink_layer_over_invariant_and_unpremultiply() -> None:
+    rng = np.random.default_rng(1)
+    bg = rng.integers(0, 256, (30, 40, 3), dtype=np.uint8)
+    canvas = bg.copy()
+    layer = InkLayer(canvas.shape[:2])
+    assert layer.is_empty()
+    for fill in [(0, 0, 0), (240, 240, 240), (200, 30, 90)]:
+        ys = rng.integers(0, 30, 1500)
+        xs = rng.integers(0, 40, 1500)
+        cov = rng.integers(0, 256, 1500, dtype=np.uint8)
+        blend_alpha_at(canvas, ys, xs, cov, fill, ink=layer)
+    img = np.asarray(layer.to_image())
+    assert img.shape == (30, 40, 4) and not layer.is_empty()
+    a = img[..., 3:4].astype(np.int32)
+    over = (img[..., :3].astype(np.int32) * a + bg.astype(np.int32) * (255 - a) + 127) // 255
+    # 本例刻意制造极端重叠（~4500 次命中落在 1200 像素上，三层异色墨叠同一像素）：
+    # 画布路径 3 步取整 + 墨迹层预乘 3 步 + 反预乘 1 步 + over 1 步，整数误差上界 ±2。
+    # 真实文字渲染几乎不出现三层异色重叠，实测 ≤1（见 test_pdf_fidelity）。
+    assert int(np.abs(over - canvas.astype(np.int32)).max()) <= 2
+    # alpha=0 处 RGB 必须为 0（反预乘不残留底色）
+    assert np.all(img[img[..., 3] == 0, :3] == 0)
+
+
+def test_ink_layer_single_contributor_is_exact() -> None:
+    """单贡献者像素：RGB 精确等于墨色，alpha 精确等于覆盖率；浅墨深底不丢。"""
+    bg = np.full((10, 10, 3), 30, dtype=np.uint8)
+    canvas = bg.copy()
+    layer = InkLayer((10, 10))
+    ys = np.arange(10)
+    xs = np.arange(10)
+    cov = np.arange(0, 250, 25, dtype=np.uint8)
+    blend_alpha_at(canvas, ys, xs, cov, (240, 240, 240), ink=layer)
+    img = np.asarray(layer.to_image())
+    assert img[np.arange(10), np.arange(10), 3].tolist() == cov.tolist()
+    assert np.all(img[np.arange(1, 10), np.arange(1, 10), :3] == 240), "有覆盖率的像素 RGB 精确等于墨色"
+    assert np.all(img[0, 0, :3] == 0), "cov=0 处 RGB 为 0"
+    assert canvas[0, 0].tolist() == [30, 30, 30]  # cov=0 不触碰
+    # cov=225：画布按整数公式混合，而墨迹层保持纯墨色 + 覆盖率
+    mixed = (240 * 225 + 30 * 30 + 127) // 255
+    assert canvas[9, 9].tolist() == [mixed] * 3 and mixed == 215
+
+
+def test_ink_layer_composite_dense_and_bounds() -> None:
+    layer = InkLayer((8, 8))
+    alpha = np.zeros((4, 4), dtype=np.uint8)
+    alpha[1, 1] = 200
+    layer.composite_dense(alpha, (1, 2, 3), ox=2, oy=2)
+    assert layer.alpha[3, 3] == 200
+    # 越界部分安全裁剪，负偏移只画可见部分
+    layer.composite_dense(np.full((4, 4), 100, dtype=np.uint8), (9, 9, 9), ox=-2, oy=-2)
+    assert layer.alpha[0, 0] == 100 and layer.alpha[1, 1] == 100
+    layer.composite_dense(np.full((4, 4), 100, dtype=np.uint8), (9, 9, 9), ox=100, oy=100)
+    with pytest.raises(ValueError):
+        InkLayer((0, 5))
+    with pytest.raises(IndexError):
+        layer.composite_at(np.array([8]), np.array([0]), np.array([1], dtype=np.uint8), (0, 0, 0))

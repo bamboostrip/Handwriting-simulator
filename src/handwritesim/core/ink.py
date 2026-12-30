@@ -6,6 +6,11 @@
 
 模块只处理传入的 alpha 覆盖率层（uint8 0..255），不负责 SDT/字体渲染，也不
 负责打印体判定（由引擎按角色风格决定哪些层进入后处理）。
+
+抗锯齿开启后，引擎的常规合成也走这里的 ``blend_alpha_at``（稀疏版）：字形
+覆盖率与墨色按同一整数公式混合进画布；``InkLayer`` 同步累积「覆盖率 × 真实
+墨色」的 RGBA 墨迹层，供 PDF 模板叠加导出直接取用（不再由渲染页与底图差集
+反推 alpha）。
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import math
 from typing import Iterable
 
 import numpy as np
+from PIL import Image
 
 from .models import InkParams
 
@@ -79,6 +85,88 @@ def ink_bands(
     return narrowed
 
 
+def as_coverage(alpha: np.ndarray) -> np.ndarray:
+    """把任意整数 / bool 掩码规范成 uint8 覆盖率：bool 视为完全覆盖（0/255）。
+
+    注意与 :func:`blend_alpha` 的差别：那里非 uint8 整数只做 dtype 转换（bool
+    会变成 0/1），是为了保持既有调用方的语义；本函数面向引擎的掩码路径，
+    二值掩码的 1 表示"整像素覆盖"，必须放大到 255。
+    """
+    src = np.asarray(alpha)
+    if src.dtype == np.bool_:
+        return src.astype(np.uint8) * 255
+    if src.dtype != np.uint8:
+        if np.issubdtype(src.dtype, np.floating):
+            raise TypeError("alpha 必须是 uint8 0..255 覆盖率数组")
+        src = src.astype(np.uint8, copy=False)
+    return src
+
+
+def _rgb_u32(fill: Iterable[int] | tuple[int, int, int]) -> np.ndarray:
+    rgb = np.asarray(tuple(int(c) for c in fill)[:3], dtype=np.uint32)
+    if rgb.size != 3:
+        raise ValueError("fill 必须是 RGB 三元组")
+    return rgb
+
+
+def _mix_u8(dst: np.ndarray, a: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """整数混合公式 ``(fill*a + dst*(255-a) + 127)//255``（与 Rust 一致，四舍五入）。
+
+    ``dst``/``a``/``rgb`` 均为 uint32：``dst`` 形状 (..., 3)，``a`` 形状 (..., 1)，
+    ``rgb`` 形状 (3,)。稠密 :func:`blend_alpha` 与稀疏 :func:`blend_alpha_at`
+    共用本函数，保证两条路径逐像素一致。
+    """
+    return (rgb * a + dst * (255 - a) + 127) // 255
+
+
+def over_coverage(dst: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """覆盖率 over 覆盖率（同一支笔两次经过同一像素）：``(a*255 + dst*(255-a) + 127)//255``。
+
+    与 PIL 在 "L" 画布上 ``draw.bitmap`` 的混合取整**逐值一致**（已穷举 256×256
+    验证），因此引擎"逐行局部画布再拼回整页"与"整页单画布"在跨行重叠处逐像素
+    相同。返回 uint32，由调用方裁回 uint8。
+    """
+    d = dst.astype(np.uint32)
+    s = a.astype(np.uint32)
+    return (s * 255 + d * (255 - s) + 127) // 255
+
+
+def _blend_window(
+    src_shape: tuple[int, int],
+    page_shape: tuple[int, int],
+    ox: int,
+    oy: int,
+) -> tuple[slice, slice, slice, slice, int, int] | None:
+    """计算局部 alpha 贴到画布上的裁剪窗口；完全越界返回 None。
+
+    返回 ``(sy, sx, dy, dx, dy0, dx0)``：``src[sy, sx]`` 与 ``canvas[dy, dx, :3]``
+    是形状相同的对应区域，``(dy0, dx0)`` 为其在画布上的左上角。负偏移与
+    超出页边界均安全裁剪。
+    """
+    h, w = int(src_shape[0]), int(src_shape[1])
+    if h == 0 or w == 0:
+        return None
+    page_h, page_w = int(page_shape[0]), int(page_shape[1])
+    ox = int(ox)
+    oy = int(oy)
+    sx0 = max(0, -ox)
+    sy0 = max(0, -oy)
+    dx0 = max(0, ox)
+    dy0 = max(0, oy)
+    cw = min(w - sx0, page_w - dx0)
+    ch = min(h - sy0, page_h - dy0)
+    if cw <= 0 or ch <= 0:
+        return None
+    return (
+        slice(sy0, sy0 + ch),
+        slice(sx0, sx0 + cw),
+        slice(dy0, dy0 + ch),
+        slice(dx0, dx0 + cw),
+        dy0,
+        dx0,
+    )
+
+
 def blend_alpha(
     alpha: np.ndarray,
     fill: Iterable[int] | tuple[int, int, int],
@@ -101,29 +189,183 @@ def blend_alpha(
         src = src.astype(np.uint8, copy=False)
     if canvas.ndim != 3 or canvas.shape[2] < 3:
         raise ValueError("canvas 必须是 H×W×3 的 uint8 RGB 数组")
-    h, w = src.shape
-    if h == 0 or w == 0:
+    window = _blend_window(src.shape, canvas.shape[:2], ox, oy)
+    if window is None:
         return
-    page_h, page_w = canvas.shape[:2]
-    ox = int(ox)
-    oy = int(oy)
-    sx0 = max(0, -ox)
-    sy0 = max(0, -oy)
-    dx0 = max(0, ox)
-    dy0 = max(0, oy)
-    cw = min(w - sx0, page_w - dx0)
-    ch = min(h - sy0, page_h - dy0)
-    if cw <= 0 or ch <= 0:
+    sy, sx, dy, dx, _oy, _ox = window
+    dst = canvas[dy, dx, :3]
+    a = src[sy, sx].astype(np.uint32)[..., None]
+    dst[...] = _mix_u8(dst.astype(np.uint32), a, _rgb_u32(fill)).astype(np.uint8)
+
+
+def blend_alpha_at(
+    canvas: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    alpha: np.ndarray,
+    fill: Iterable[int] | tuple[int, int, int],
+    *,
+    ink: InkLayer | None = None,
+) -> None:
+    """稀疏版 :func:`blend_alpha`：只在 ``(ys, xs)`` 处按覆盖率把 ``fill`` 混进画布。
+
+    引擎把字形掩码按笔画扰动取整后得到一组目标像素，这里逐像素用与稠密路径
+    完全相同的整数公式混合。同一目标位置被多个源像素命中时（旋转 / 平移取整
+    后的重采样碰撞）取**最大**覆盖率：先按覆盖率稳定排序再花式赋值，使
+    numpy「最后写入者胜出」的语义等价于 max，且结果与像素顺序无关。
+
+    ``ink`` 给定时，同一批（已去重的）墨迹同步 over 合成进 RGBA 墨迹层，保证
+    ``canvas == over(ink, background)`` 恒成立。
+    """
+    if canvas.ndim != 3 or canvas.shape[2] < 3:
+        raise ValueError("canvas 必须是 H×W×3 的 uint8 RGB 数组")
+    ys = np.asarray(ys)
+    xs = np.asarray(xs)
+    cov = as_coverage(alpha)
+    if ys.size == 0:
         return
-    src_slice = src[sy0 : sy0 + ch, sx0 : sx0 + cw]
-    dst = canvas[dy0 : dy0 + ch, dx0 : dx0 + cw, :3]
-    rgb = np.asarray(tuple(int(c) for c in fill)[:3], dtype=np.uint32)
-    if rgb.size != 3:
-        raise ValueError("fill 必须是 RGB 三元组")
-    a = src_slice.astype(np.uint32)[..., None]
-    d = dst.astype(np.uint32)
-    mixed = (rgb[None, None, :] * a + d * (255 - a) + 127) // 255
-    dst[...] = mixed.astype(np.uint8)
+    if ys.shape != xs.shape or ys.shape != cov.shape:
+        raise ValueError("ys / xs / alpha 形状必须一致")
+    keep = cov > 0
+    if not keep.all():
+        ys, xs, cov = ys[keep], xs[keep], cov[keep]
+        if ys.size == 0:
+            return
+    if ys.dtype != np.int64:
+        ys = ys.astype(np.int64)
+        xs = xs.astype(np.int64)
+    rgb = _rgb_u32(fill)
+    solid = cov == 255
+    if solid.all():
+        # 二值掩码：每个像素都完全覆盖，重复位置取哪一个结果都一样，无需排序去重；
+        # 也不需要读目标值——与旧引擎的直写路径等价且同样快。
+        if ink is not None:
+            ink.composite_at(ys, xs, cov, fill)
+        canvas[ys, xs] = rgb.astype(np.uint8)
+        return
+    order = np.argsort(cov, kind="stable")
+    ys, xs, cov = ys[order], xs[order], cov[order]
+    if ink is not None:
+        ink.composite_at(ys, xs, cov, fill)
+    solid = cov == 255  # 重排后重新计算（升序后实心像素位于末尾）
+    # 完全覆盖的像素不需要读目标值（抗锯齿下约 3/4 是这类），直接写墨色；
+    # 只有半透明边缘才走 gather + 整数混合。先混合半透明、最后写实心块：
+    # 碰撞位置由实心（= 最大覆盖率）胜出，与去重语义一致。
+    # 升序后半透明像素在前、实心在后；首个 True 的位置 = 半透明像素数（无实心时全部为半透明）
+    n_partial = int(np.argmax(solid)) if solid.any() else int(ys.size)
+    dst = canvas[ys[:n_partial], xs[:n_partial]].astype(np.uint32)
+    canvas[ys[:n_partial], xs[:n_partial]] = _mix_u8(
+        dst, cov[:n_partial].astype(np.uint32)[:, None], rgb
+    ).astype(np.uint8)
+    if n_partial < ys.size:
+        canvas[ys[n_partial:], xs[n_partial:]] = rgb.astype(np.uint8)
+
+
+class InkLayer:
+    """逐页 RGBA 墨迹层：按 Porter-Duff over 累积「覆盖率 × 真实墨色」。
+
+    引擎每往画布混合一批墨迹，就把同一批 over 合成到这里。由 over 的结合律，
+    任意时刻都有 ``canvas == over(ink, background)``（整数取整 ±1）。
+    PDF 模板叠加导出直接把 :meth:`to_image` 的结果当透明图层盖到原始页面上，
+    不再由「渲染页 − 底图」差集反推 alpha：浅色墨写在深底上不会消失，半透明
+    边缘也不会被二次混合提亮。
+
+    内部以**预乘** RGB（uint16，``color*alpha``，最大 65025）保存，合成全程整数
+    乘加、无除法；只在 :meth:`to_image` 时反预乘成普通 RGBA。
+    """
+
+    __slots__ = ("_pre", "alpha")
+
+    def __init__(self, shape: tuple[int, int]) -> None:
+        height, width = int(shape[0]), int(shape[1])
+        if height <= 0 or width <= 0:
+            raise ValueError(f"墨迹层尺寸必须为正：{shape!r}")
+        self._pre = np.zeros((height, width, 3), dtype=np.uint16)
+        self.alpha = np.zeros((height, width), dtype=np.uint8)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.alpha.shape
+
+    def is_empty(self) -> bool:
+        return not bool(self.alpha.any())
+
+    def composite_at(
+        self,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        coverage: np.ndarray,
+        fill: Iterable[int] | tuple[int, int, int],
+    ) -> None:
+        """把一批墨迹 over 合成进来。
+
+        同一批内若有重复位置（调用方已按覆盖率升序排列），花式赋值"最后写入者
+        胜出"等价于取最大覆盖率的近似；正常路径下同一位置只会有一个贡献者。
+        """
+        ys = np.asarray(ys)
+        xs = np.asarray(xs)
+        cov = as_coverage(coverage)
+        if ys.size == 0:
+            return
+        height, width = self.alpha.shape
+        if int(ys.min()) < 0 or int(ys.max()) >= height or int(xs.min()) < 0 or int(xs.max()) >= width:
+            raise IndexError("墨迹坐标越出墨迹层范围")
+        rgb = _rgb_u32(fill)
+        # 完全覆盖的像素：P_out = fill*255、a_out = 255，与已有内容无关，直接写
+        solid = cov == 255
+        if solid.any():
+            self._pre[ys[solid], xs[solid]] = (rgb * 255).astype(np.uint16)
+            self.alpha[ys[solid], xs[solid]] = 255
+            if solid.all():
+                return
+            partial = ~solid
+            ys, xs, cov = ys[partial], xs[partial], cov[partial]
+        a_s = cov.astype(np.uint32)[:, None]
+        a_d = self.alpha[ys, xs].astype(np.uint32)[:, None]
+        p_d = self._pre[ys, xs].astype(np.uint32)
+        inv = 255 - a_s
+        # over（预乘）：P_out = fill*a_s + P_d*(255-a_s)/255；a_out = a_s + a_d*(255-a_s)/255
+        p_out = rgb[None, :] * a_s + (p_d * inv + 127) // 255
+        a_out = a_s + (a_d * inv + 127) // 255
+        self._pre[ys, xs] = np.minimum(p_out, 255 * 255).astype(np.uint16)
+        self.alpha[ys, xs] = np.minimum(a_out[..., 0], 255).astype(np.uint8)
+
+    def composite_dense(
+        self,
+        alpha: np.ndarray,
+        fill: Iterable[int] | tuple[int, int, int],
+        ox: int = 0,
+        oy: int = 0,
+    ) -> None:
+        """把局部稠密 alpha 层（同 :func:`blend_alpha` 的裁剪规则）合成进来。"""
+        src = as_coverage(alpha)
+        if src.ndim != 2:
+            raise ValueError("alpha 必须是二维 uint8 数组")
+        window = _blend_window(src.shape, self.alpha.shape, ox, oy)
+        if window is None:
+            return
+        sy, sx, dy, dx, dy0, dx0 = window
+        part = src[sy, sx]
+        yy, xx = np.nonzero(part)
+        if yy.size == 0:
+            return
+        self.composite_at(yy + dy0, xx + dx0, part[yy, xx], fill)
+
+    def to_image(self) -> Image.Image:
+        """反预乘为普通 RGBA 图（alpha=0 处 RGB 为 0）。
+
+        只在有墨像素上做整数除法（整页 uint32 临时数组在 300 DPI 下有数百 MB，
+        而墨迹通常只占页面面积的个位数百分比）。
+        """
+        rgba = np.zeros(self.alpha.shape + (4,), dtype=np.uint8)
+        ys, xs = np.nonzero(self.alpha)
+        if ys.size:
+            a = self.alpha[ys, xs].astype(np.uint32)[:, None]
+            pre = self._pre[ys, xs].astype(np.uint32)
+            # 单贡献者时 pre == color*a，(pre + a//2)//a == color 精确还原
+            rgba[ys, xs, :3] = ((pre + a // 2) // a).astype(np.uint8)
+        rgba[..., 3] = self.alpha
+        return Image.fromarray(rgba, "RGBA")
 
 
 def _sample_field(
@@ -342,7 +584,14 @@ def apply_and_blend(
     seed: int,
     ox: int = 0,
     oy: int = 0,
+    *,
+    ink: InkLayer | None = None,
 ) -> None:
-    """对局部 alpha 做后处理（若启用）再 alpha 混合进整页 canvas。"""
+    """对局部 alpha 做后处理（若启用）再 alpha 混合进整页 canvas。
+
+    ``ink`` 给定时，后处理后的 alpha 层同步 over 合成进 RGBA 墨迹层。
+    """
     work = postprocess_alpha(alpha, effects, em_size, seed)
     blend_alpha(work, fill, canvas, ox=ox, oy=oy)
+    if ink is not None:
+        ink.composite_dense(work, fill, ox=ox, oy=oy)

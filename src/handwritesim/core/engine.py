@@ -19,7 +19,7 @@ from PIL import Image
 from .engine_fast import FastEngine
 from .export import save_pages
 from .models import HandwritingParams
-from .pdf_overlay import ink_layers, overlay_pdf
+from .pdf_overlay import overlay_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,22 @@ class HandwritingEngine:
     def generate(self, params: HandwritingParams) -> Iterator[Image.Image]:
         """生成手写图序列（惰性迭代）。"""
         return self._impl.generate(params)
+
+    def generate_with_ink_layers(
+        self,
+        params: HandwritingParams,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> Iterator[tuple[Image.Image, Image.Image]]:
+        """逐页产出 ``(渲染页, RGBA 墨迹层)``，供 PDF 模板叠加导出或外部比对。
+
+        墨迹层由引擎合成时直接累积（字形覆盖率 × 真实墨色），满足
+        ``页面 == over(墨迹层, 底图)``；无墨迹的页产出全透明层。
+        仅快速后端支持；``cancel_check`` 返回 True 时在页间抛出 InterruptedError。
+        """
+        method = getattr(self._impl, "generate_with_ink_layers", None)
+        if method is None:
+            raise TypeError("当前渲染后端不支持生成墨迹层")
+        return method(params, cancel_check)
 
     def save_all(
         self,
@@ -101,18 +117,25 @@ class HandwritingEngine:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if template is not None and hasattr(self._impl, "page_background"):
+        if template is not None and hasattr(self._impl, "generate_with_ink_layers"):
             source, indices = template
             index_list = [int(i) for i in indices]
             if _overlay_template_ready(source, index_list):
+                rendered: list[Image.Image] = []
                 layers: list[Image.Image] = []
                 try:
-                    layers = list(ink_layers(self._impl, params, cancel_check))
+                    # 墨迹层由引擎合成时直接累积（覆盖率 × 真实墨色），
+                    # 同时保留渲染页供页数不符 / 叠加失败时回退位图。
+                    for page, layer in self._impl.generate_with_ink_layers(
+                        params, cancel_check
+                    ):
+                        rendered.append(page)
+                        layers.append(layer)
                 except InterruptedError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 墨迹层失败退回位图
                     logger.warning("生成墨迹层失败，回退位图导出：%s", exc)
-                    layers = []
+                    rendered, layers = [], []
                 if cancel_check is not None and cancel_check():
                     raise InterruptedError("导出已取消")
                 if layers:
@@ -122,9 +145,8 @@ class HandwritingEngine:
                         except Exception as exc:  # noqa: BLE001 - 叠加失败退回位图
                             logger.warning("矢量叠加导出失败，回退位图导出：%s", exc)
                     # 页数对不上（文字溢出模板页数）或叠加失败：用已渲染页面写位图。
-                    # ink_layer 的 RGB 通道保留完整渲染页，无需额外保存一份原图。
                     return _write_raster_pdf(
-                        [layer.convert("RGB") for layer in layers], out_path, dpi
+                        rendered, out_path, dpi
                     )
 
         with tempfile.TemporaryDirectory() as tmp:
