@@ -12,12 +12,13 @@ from __future__ import annotations
 import argparse
 import re
 from dataclasses import fields as dataclass_fields
+from dataclasses import replace
 
 import pytest
 
 from handwritesim import cli, param_spec
 from handwritesim.core.models import HandwritingParams
-from handwritesim.param_spec import PARAM_FIELDS, add_cli_arguments, apply_cli_args, read_into, write_into
+from handwritesim.param_spec import PARAM_FIELDS, ParamField, add_cli_arguments, apply_cli_args, read_into, write_into
 
 # 重构前 cli.py 手写 add_argument 的顺序（= --help 中的出现顺序）；输入项仍手写在前。
 LEGACY_FLAG_ORDER = [
@@ -304,3 +305,42 @@ def test_gui_bindings_resolve_on_real_ui(tmp_path, monkeypatch) -> None:
     read_into(got, ui)
     for spec in param_spec.gui_fields():
         assert getattr(got, spec.field) == getattr(params, spec.field), spec.field
+
+
+# ----------------------------------------------------------------------
+# 录入校验：ParamField.__post_init__ 拒绝非法条目（终审 🟢6）
+# ----------------------------------------------------------------------
+_BAD_ENTRIES = [
+    pytest.param("", "--x", {}, "合法", id="field-empty"),
+    pytest.param("not-an-id", "--x", {}, "合法", id="field-not-identifier"),
+    pytest.param("x", "", {}, "--", id="flag-empty"),
+    pytest.param("x", "font-size", {}, "--", id="flag-no-dashes"),
+    pytest.param("x", "--", {}, "--", id="flag-only-dashes"),
+    pytest.param("x", None, {}, "--", id="flag-none"),
+    pytest.param("x", "--x", {"widget": "", "gui_kind": "line_int"}, "空串", id="widget-empty"),
+    pytest.param("x", "--x", {"widget": "lineEdit_9"}, "同时给出或同时省略", id="widget-without-kind"),
+    pytest.param("x", "--x", {"gui_kind": "line_int"}, "同时给出或同时省略", id="kind-without-widget"),
+    pytest.param("x", "--x", {"widget": "w", "gui_kind": "spin_int"}, "未登记", id="kind-unknown"),
+    pytest.param("x", "--x", {"cli_action": "store_false"}, "store_true", id="action-store_false"),
+    pytest.param("x", "--x", {"cli_action": "count"}, "store_true", id="action-count"),
+    pytest.param("x", "--x", {"cli_action": "store_true", "cli_type": int}, "cli_type", id="action-with-type"),
+]
+
+
+@pytest.mark.parametrize(("field", "flag", "kwargs", "fragment"), _BAD_ENTRIES)
+def test_param_field_rejects_malformed_entries(field, flag, kwargs, fragment) -> None:
+    """空 field / 非法标识符、空或不以 -- 开头的 flag、空 widget、未登记 gui_kind、
+    store_false / count 等 action 都在构造时抛 ValueError，且消息含字段名。"""
+    with pytest.raises(ValueError) as excinfo:
+        ParamField(field, flag, **kwargs)
+    message = str(excinfo.value)
+    assert fragment in message
+    if field:
+        assert field in message
+
+
+def test_param_fields_entries_pass_validation() -> None:
+    """防误伤：现有 20 条 PARAM_FIELDS（含 --no-antialias 开关与 widget=None 条目）全部通过收紧后的校验。"""
+    assert len(PARAM_FIELDS) == 20
+    for spec in PARAM_FIELDS:
+        assert replace(spec) == spec  # replace 重新走 __init__ → __post_init__

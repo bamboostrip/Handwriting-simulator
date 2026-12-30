@@ -65,7 +65,7 @@ class ParamField:
     """argparse ``choices``。"""
 
     cli_action: str | None = None
-    """``"store_true"`` = 关闭型开关（``--no-*``）：仅在显式给出时把字段置为 False。"""
+    """``"store_true"`` = 关闭型开关（``--no-*``）：仅在显式给出时把字段置为 False；其余值被 ``__post_init__`` 拒绝。"""
 
     widget: str | None = None
     """主窗口 ``Ui`` 上的控件属性名；``None`` = GUI 侧保留手写（特殊控件）。"""
@@ -74,8 +74,28 @@ class ParamField:
     """GUI 读写方式，见 ``_GUI_IO``；必须与 ``widget`` 同时给出。"""
 
     def __post_init__(self) -> None:
+        """收紧录入错误：空串 / 非法标识符 / 未登记的 gui_kind / 非 store_true 的 action 等。"""
+        if not (isinstance(self.field, str) and self.field.isidentifier()):
+            raise ValueError(f"param_spec: field {self.field!r} 必须是非空的合法 Python 标识符")
+        # flag 是必填项：argdest / add_cli_arguments 都不处理无 flag 条目，None 一并拒绝
+        if not (
+            isinstance(self.flag, str) and self.flag.startswith("--") and len(self.flag) > 2
+        ):
+            raise ValueError(f"param_spec: 字段 {self.field} 的 flag {self.flag!r} 必须是以 -- 开头的非空长选项")
         if (self.widget is None) != (self.gui_kind is None):
-            raise ValueError(f"param_spec: {self.field} 的 widget 与 gui_kind 必须同时给出或同时省略")
+            raise ValueError(f"param_spec: 字段 {self.field} 的 widget 与 gui_kind 必须同时给出或同时省略")
+        if self.widget is not None and not self.widget:
+            raise ValueError(f"param_spec: 字段 {self.field} 的 widget 不能为空串")
+        if self.gui_kind is not None and self.gui_kind not in _GUI_IO:
+            raise ValueError(
+                f"param_spec: 字段 {self.field} 的 gui_kind {self.gui_kind!r} 未登记"
+                f"（可选：{', '.join(_GUI_IO)}）"
+            )
+        if self.cli_action not in (None, "store_true"):
+            raise ValueError(
+                f"param_spec: 字段 {self.field} 的 cli_action {self.cli_action!r} 不受支持"
+                "（只支持 None / store_true）"
+            )
         if self.cli_action and (self.cli_type is not None or self.choices is not None):
             raise ValueError(f"param_spec: 开关型参数 {self.flag} 不接受 cli_type / choices")
 
@@ -83,6 +103,39 @@ class ParamField:
     def argdest(self) -> str:
         """argparse 的 dest，推导规则与 argparse 对长选项的一致（``--miswrite-mode`` → ``miswrite_mode``）。"""
         return self.flag.lstrip("-").replace("-", "_")
+
+
+# 必须先于 PARAM_FIELDS 定义：ParamField.__post_init__ 用 _GUI_IO 校验 gui_kind。
+# ----------------------------------------------------------------------
+# GUI 读写
+# ----------------------------------------------------------------------
+def _read_line_int(widget: object, default: Any) -> int:
+    try:
+        return int(widget.text().strip())  # type: ignore[attr-defined]
+    except (ValueError, AttributeError):
+        return int(default)
+
+
+def _read_text_float(widget: object, default: Any) -> float:
+    # 沿用原 main_window._float_of 的 text() 读取语义（不改为 value()）：解析失败回退默认值。
+    try:
+        return float(widget.text().strip())  # type: ignore[attr-defined]
+    except (ValueError, AttributeError):
+        return float(default)
+
+
+def _write_text(widget: object, value: Any) -> None:
+    widget.setText(str(value))  # type: ignore[attr-defined]
+
+
+def _write_spin_value(widget: object, value: Any) -> None:
+    widget.setValue(float(value))  # type: ignore[attr-defined]
+
+
+_GUI_IO: dict[GuiKind, tuple[Callable[[object, Any], Any], Callable[[object, Any], None]]] = {
+    "line_int": (_read_line_int, _write_text),
+    "text_float": (_read_text_float, _write_spin_value),
+}
 
 
 # 顺序 = 重构前 cli.py 手写 add_argument 的顺序 = --help 中的出现顺序，不可调整。
@@ -124,38 +177,6 @@ PARAM_FIELDS: tuple[ParamField, ...] = (
         choices=("line", "double_line", "slash", "cross"),
     ),
 )
-
-
-# ----------------------------------------------------------------------
-# GUI 读写
-# ----------------------------------------------------------------------
-def _read_line_int(widget: object, default: Any) -> int:
-    try:
-        return int(widget.text().strip())  # type: ignore[attr-defined]
-    except (ValueError, AttributeError):
-        return int(default)
-
-
-def _read_text_float(widget: object, default: Any) -> float:
-    # 沿用原 main_window._float_of 的 text() 读取语义（不改为 value()）：解析失败回退默认值。
-    try:
-        return float(widget.text().strip())  # type: ignore[attr-defined]
-    except (ValueError, AttributeError):
-        return float(default)
-
-
-def _write_text(widget: object, value: Any) -> None:
-    widget.setText(str(value))  # type: ignore[attr-defined]
-
-
-def _write_spin_value(widget: object, value: Any) -> None:
-    widget.setValue(float(value))  # type: ignore[attr-defined]
-
-
-_GUI_IO: dict[GuiKind, tuple[Callable[[object, Any], Any], Callable[[object, Any], None]]] = {
-    "line_int": (_read_line_int, _write_text),
-    "text_float": (_read_text_float, _write_spin_value),
-}
 
 
 def gui_fields() -> tuple[ParamField, ...]:
