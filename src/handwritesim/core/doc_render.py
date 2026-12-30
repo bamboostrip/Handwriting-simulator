@@ -198,17 +198,18 @@ def detect_highlight_boxes(
     mask: np.ndarray | None = None
     if min_fill_ratio > 0.0:
         arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
-        # 整页掩码只算这一次，并传给 _raw 复用（300 DPI 一页约 8.7M 像素）
+        # 整页掩码只算这一次并传给 _raw 复用（300 DPI 一页约 8.7M 像素）；同时把
+        # 已转换的 ndarray 传给 _raw，避免 PIL 输入再 convert 一遍（≈26MB 拷贝）
         mask = _highlight_mask(arr)
-        boxes = _detect_highlight_boxes_raw(img, mask=mask)
+        boxes = _detect_highlight_boxes_raw(arr, mask=mask)
         if text_boxes is None:
             # 没有文字信息可核对，全部框都按填充率过滤
             return [b for b in boxes if _highlight_fill_ratio(mask, b) >= min_fill_ratio]
     else:
-        boxes = _detect_highlight_boxes_raw(img)
         if text_boxes is None:
-            return boxes
+            return _detect_highlight_boxes_raw(img)
         arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+        boxes = _detect_highlight_boxes_raw(arr)
     page_height = arr.shape[0]
     if text_boxes:
         tx = np.asarray(text_boxes, dtype=np.float64)
@@ -248,6 +249,7 @@ def _detect_highlight_boxes_raw(
     """纯颜色/形状检测（不做文字覆盖判定），供内部与测试使用。
 
     ``mask`` 可传入调用方已算好的整页高亮掩码以避免重复计算；默认 None 时内部计算。
+    ``img`` 传 RGB ndarray 时直接使用，不再做 PIL convert。
     """
     arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     height, width = arr.shape[:2]

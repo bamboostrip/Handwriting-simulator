@@ -16,6 +16,7 @@ from PIL import Image
 from handwritesim.core.doc_render import (
     BoundingBox,
     ExtractedChar,
+    HIGHLIGHT_MIN_FILL_RATIO,
     _detect_highlight_boxes_raw,
     classify_highlight_color,
     combine_page_regions,
@@ -170,7 +171,7 @@ def test_fill_ratio_rejects_wide_hollow_graphic_without_text_boxes() -> None:
         arr[208:222, x:x + 10] = 0
     img = Image.fromarray(arr)
 
-    kept = detect_highlight_boxes(img, None, min_fill_ratio=0.55)
+    kept = detect_highlight_boxes(img, None, min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO)
     assert len(kept) == 1, f"只应保留真实高亮带，实际 {kept}"
     assert (kept[0].min_x, kept[0].min_y, kept[0].max_x, kept[0].max_y) == (50, 200, 249, 229)
     assert kept[0].highlight == "yellow"
@@ -186,9 +187,9 @@ def test_fill_ratio_cannot_reject_solid_block_but_aspect_ratio_does() -> None:
     img = Image.fromarray(arr)
 
     # None 路径只看填充率：实心块填充率 1.0，仍被检出
-    assert len(detect_highlight_boxes(img, None, min_fill_ratio=0.55)) == 1
+    assert len(detect_highlight_boxes(img, None, min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO)) == 1
     # 给出文字框列表（可为空）后走行带形状判定：宽高比 1.0 < 2.8 被排除
-    assert detect_highlight_boxes(img, [], min_fill_ratio=0.55) == []
+    assert detect_highlight_boxes(img, [], min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO) == []
 
 
 def test_fill_ratio_skips_text_covered_boxes_and_rejects_uncovered_hollow_graphic() -> None:
@@ -197,7 +198,7 @@ def test_fill_ratio_skips_text_covered_boxes_and_rejects_uncovered_hollow_graphi
     这是与 PR #4 原实现（对所有框一律过滤）的关键差异。
     """
     arr = np.full((300, 400, 3), 255, dtype=np.uint8)
-    # 密集文字高亮 100x30：填充率 ≈0.49 < 0.55，但每个文字块都在框内
+    # 密集文字高亮 100x30：填充率 ≈0.49 < HIGHLIGHT_MIN_FILL_RATIO，但每个文字块都在框内
     arr[60:90, 50:150] = (255, 255, 0)
     text_boxes = []
     for y in range(63, 88, 7):
@@ -210,7 +211,7 @@ def test_fill_ratio_skips_text_covered_boxes_and_rejects_uncovered_hollow_graphi
     arr[250:280, 20:220] = (0, 255, 255)
     img = Image.fromarray(arr)
 
-    kept = detect_highlight_boxes(img, text_boxes, min_fill_ratio=0.55)
+    kept = detect_highlight_boxes(img, text_boxes, min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO)
     assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
         (50, 60, 149, 89, "yellow"),    # 盖住文字 → 不看填充率
         (20, 250, 219, 279, "cyan"),    # 未盖住文字 → 行带形状 + 填充率均通过
@@ -257,7 +258,7 @@ def test_fill_ratio_rejects_outline_graphic_with_blank_interior() -> None:
     arr[400:430, 50:250] = (255, 255, 0)  # 真实高亮带 200x30
     img = Image.fromarray(arr)
 
-    kept = detect_highlight_boxes(img, [], min_fill_ratio=0.55)
+    kept = detect_highlight_boxes(img, [], min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO)
     assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
         (50, 400, 249, 429, "yellow"),
     ], f"框线图形不应凭行带形状漏过，实际 {kept}"
@@ -267,7 +268,7 @@ def test_fill_ratio_rejects_outline_graphic_with_blank_interior() -> None:
 
 def test_fill_ratio_keeps_multiline_highlight_without_text_layer() -> None:
     """回归（reviewer 发现）：无文本层扫描件里 3 行同色高亮被 merge_close_boxes 合成
-    一个段落框，行间留白不能进填充率分母——否则合并框填充率 ≈0.44 < 0.55 被误拒，
+    一个段落框，行间留白不能进填充率分母——否则合并框填充率 ≈0.44 低于阈值被误拒，
     而 HEAD 凭行带形状是保留的。
     """
     arr = np.full((2000, 600, 3), 255, dtype=np.uint8)
@@ -281,10 +282,44 @@ def test_fill_ratio_keeps_multiline_highlight_without_text_layer() -> None:
     legacy = detect_highlight_boxes(img, [])
     assert [(b.min_x, b.min_y, b.max_x, b.max_y) for b in legacy] == [(50, 200, 549, 359)]
 
-    kept = detect_highlight_boxes(img, [], min_fill_ratio=0.55)
+    kept = detect_highlight_boxes(img, [], min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO)
     assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
         (50, 200, 549, 359, "yellow"),
     ], f"多行高亮合并框不应因行间留白被填充率误拒，实际 {kept}"
+
+
+def test_pdf_import_wires_fill_ratio_threshold_into_detection(tmp_path, monkeypatch) -> None:
+    """生产接线：pdf_to_images_with_regions 经模块全局名调用 detect_highlight_boxes，
+    必须把 HIGHLIGHT_MIN_FILL_RATIO 传进去。否则常量被改坏（如置 0）时单元测试仍全绿、
+    生产却已漏保护——本用例用 img2pdf 无文本层 PDF 走完整链路，既查传参也查结果。
+    """
+    import img2pdf
+
+    import handwritesim.core.doc_render as doc_render
+
+    arr = np.full((600, 400, 3), 255, dtype=np.uint8)
+    _hollow_rect(arr, 40, 90, 50, 350, (30, 100, 200))  # 宽扁镂空横幅：仅凭填充率被拒
+    arr[200:230, 50:250] = (255, 255, 0)  # 真实高亮带
+    src = tmp_path / "wire_src.png"
+    Image.fromarray(arr).save(src)
+    pdf_path = tmp_path / "wire.pdf"
+    pdf_path.write_bytes(img2pdf.convert([str(src)]))
+
+    seen: list[float] = []
+    real_detect = doc_render.detect_highlight_boxes
+
+    def spy(img, text_boxes=None, *, min_fill_ratio=0.0):
+        seen.append(min_fill_ratio)
+        return real_detect(img, text_boxes, min_fill_ratio=min_fill_ratio)
+
+    monkeypatch.setattr(doc_render, "detect_highlight_boxes", spy)
+    paths, regions = pdf_to_images_with_regions(pdf_path, tmp_path / "out", dpi=72)
+
+    assert seen, "pdf_to_images_with_regions 必须经过 detect_highlight_boxes"
+    assert set(seen) == {HIGHLIGHT_MIN_FILL_RATIO}, f"实际传入的阈值 {seen}"
+    assert len(paths) == 1
+    # 结果层面同样钉住：镂空横幅不得成为区域，只有真实高亮带留下
+    assert [r.highlight for r in regions] == ["yellow"], f"实际 {regions}"
 
 
 def test_erase_highlight_boxes_scopes_residual_cleanup() -> None:
