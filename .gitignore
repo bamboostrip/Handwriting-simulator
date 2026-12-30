@@ -30,6 +30,10 @@ _*.png
 
 .superpowers/
 
+# AI 助手工作目录
+.workbuddy/
+.workbuddy-ai/
+
 # 论坛发布帖文案与配图：本地运营文档，不入库
 docs/52pj-*.md
 docs/images/52pj-*/
