@@ -26,6 +26,7 @@ from PIL import Image
 from PIL import ImageQt
 
 from .. import __version__
+from .. import param_spec
 from ..core.models import (
     HandwritingParams,
     Paragraph,
@@ -1713,19 +1714,8 @@ class MainWindow(QMainWindow):
             p.background_pages = list(self._doc_pages)
         p.background_dpi = self._background_dpi
         p.red, p.green, p.blue = self._color_of(ui.lineEdit_10, (0, 0, 0))
-        p.word_spacing = self._int_of(ui.lineEdit_7, p.word_spacing)
-        p.word_spacing_sigma = self._float_of(ui.spinBox, p.word_spacing_sigma)
-        p.line_spacing = self._int_of(ui.lineEdit_8, p.line_spacing)
-        p.line_spacing_sigma = self._float_of(ui.spinBox_2, p.line_spacing_sigma)
-        p.font_size = self._int_of(ui.lineEdit_9, p.font_size)
-        p.font_size_sigma = self._float_of(ui.spinBox_3, p.font_size_sigma)
-        p.perturb_x_sigma = self._float_of(ui.spinBox_5, p.perturb_x_sigma)
-        p.perturb_y_sigma = self._float_of(ui.spinBox_4, p.perturb_y_sigma)
-        p.perturb_theta_sigma = self._float_of(ui.doubleSpinBox_6, p.perturb_theta_sigma)
-        p.top_margin = self._int_of(ui.lineEdit_3, p.top_margin)
-        p.left_margin = self._int_of(ui.lineEdit_5, p.left_margin)
-        p.right_margin = self._int_of(ui.lineEdit_6, p.right_margin)
-        p.bottom_margin = self._int_of(ui.lineEdit_4, p.bottom_margin)
+        # 排版数值 / 扰动 σ / 边距：字段 ↔ 控件绑定登记在 param_spec，按表读取
+        param_spec.read_into(p, ui)
         p.miswrite_rate = ui.miswrite_rate_slider.value() / 100000.0
         p.miswrite_rewrite_mode = ("above", "rewrite")[ui.miswrite_mode_combo.currentIndex()]
         p.miswrite_strikeout_style = ("line", "double_line", "slash", "cross")[
@@ -2408,19 +2398,8 @@ class MainWindow(QMainWindow):
             self._preview_seed = None
             ui.lineEdit_14.clear()
         ui.lineEdit_10.setText(p.color)
-        ui.lineEdit_7.setText(str(p.word_spacing))
-        ui.spinBox.setValue(float(p.word_spacing_sigma))
-        ui.lineEdit_8.setText(str(p.line_spacing))
-        ui.spinBox_2.setValue(float(p.line_spacing_sigma))
-        ui.lineEdit_9.setText(str(p.font_size))
-        ui.spinBox_3.setValue(float(p.font_size_sigma))
-        ui.spinBox_5.setValue(float(p.perturb_x_sigma))
-        ui.spinBox_4.setValue(float(p.perturb_y_sigma))
-        ui.doubleSpinBox_6.setValue(float(p.perturb_theta_sigma))
-        ui.lineEdit_3.setText(str(p.top_margin))
-        ui.lineEdit_5.setText(str(p.left_margin))
-        ui.lineEdit_6.setText(str(p.right_margin))
-        ui.lineEdit_4.setText(str(p.bottom_margin))
+        # 排版数值 / 扰动 σ / 边距：按 param_spec 表回填（颜色 / 错字等特殊控件仍手写）
+        param_spec.write_into(p, ui)
         ui.miswrite_rate_slider.setValue(round(p.miswrite_rate * 100000))
         ui.miswrite_mode_combo.setCurrentIndex(0 if p.miswrite_rewrite_mode == "above" else 1)
         ui.miswrite_style_combo.setCurrentIndex(
@@ -2485,13 +2464,6 @@ class MainWindow(QMainWindow):
             return int(widget.text().strip())
         except (ValueError, AttributeError):
             return int(default)
-
-    @staticmethod
-    def _float_of(widget, default: float) -> float:
-        try:
-            return float(widget.text().strip())
-        except (ValueError, AttributeError):
-            return float(default)
 
     @staticmethod
     def _color_of(widget, default: tuple[int, int, int]) -> tuple[int, int, int]:

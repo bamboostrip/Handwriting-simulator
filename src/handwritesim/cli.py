@@ -22,6 +22,7 @@ from .core import presets
 from .core.docx_io import load_paragraphs
 from .core.grid import detect_grid
 from .core.markdown_io import load_markdown
+from .param_spec import add_cli_arguments, apply_cli_args
 
 
 def _detect_grid_cli(argv: list[str]) -> int:
@@ -98,34 +99,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-only", action="store_true", help="仅预览第一张并保存")
     parser.add_argument("--pdf", default="", help="导出 PDF 到指定文件（替代图片导出）")
 
-    # 排版
-    parser.add_argument("--font-size", type=int, default=None)
-    parser.add_argument("--word-spacing", type=int, default=None)
-    parser.add_argument("--line-spacing", type=int, default=None)
-    parser.add_argument("--left-margin", type=int, default=None)
-    parser.add_argument("--right-margin", type=int, default=None)
-    parser.add_argument("--top-margin", type=int, default=None)
-    parser.add_argument("--bottom-margin", type=int, default=None)
-    # 扰动
-    parser.add_argument("--word-spacing-sigma", type=int, default=None)
-    parser.add_argument("--line-spacing-sigma", type=int, default=None)
-    parser.add_argument("--font-size-sigma", type=int, default=None)
-    parser.add_argument("--perturb-x-sigma", type=int, default=None)
-    parser.add_argument("--perturb-y-sigma", type=int, default=None)
-    parser.add_argument("--perturb-theta-sigma", type=float, default=None)
-    # 颜色
-    parser.add_argument("--red", type=int, default=None)
-    parser.add_argument("--green", type=int, default=None)
-    parser.add_argument("--blue", type=int, default=None)
-    # 渲染质量
-    parser.add_argument("--no-antialias", action="store_true",
-                        help="关闭笔画抗锯齿，回到 1-bit 二值掩码（用于与参考输出做像素比对）")
-    # 写错字
-    parser.add_argument("--miswrite-rate", type=float, default=None, help="错字率 0~1（默认 0 关闭）")
-    parser.add_argument("--miswrite-mode", default=None, choices=["above", "rewrite"],
-                        help="重写方式：above=右上方小字重写，rewrite=后文正常位置重写")
-    parser.add_argument("--miswrite-style", default=None, choices=["line", "double_line", "slash", "cross"],
-                        help="涂改方式：line/double_line/slash/cross")
+    # 排版 / 扰动 / 颜色 / 抗锯齿开关 / 写错字：参数定义与 GUI 共用同一份 spec
+    # （param_spec.PARAM_FIELDS），注册顺序即 --help 中的显示顺序。
+    add_cli_arguments(parser)
     return parser
 
 
@@ -146,35 +122,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         params = HandwritingParams()
 
-    # 命令行显式覆盖（仅当非 None 时覆盖）
-    explicit = {
-        "font_path": args.font,
-        "font_size": args.font_size,
-        "word_spacing": args.word_spacing,
-        "line_spacing": args.line_spacing,
-        "left_margin": args.left_margin,
-        "right_margin": args.right_margin,
-        "top_margin": args.top_margin,
-        "bottom_margin": args.bottom_margin,
-        "word_spacing_sigma": args.word_spacing_sigma,
-        "line_spacing_sigma": args.line_spacing_sigma,
-        "font_size_sigma": args.font_size_sigma,
-        "perturb_x_sigma": args.perturb_x_sigma,
-        "perturb_y_sigma": args.perturb_y_sigma,
-        "perturb_theta_sigma": args.perturb_theta_sigma,
-        "red": args.red,
-        "green": args.green,
-        "blue": args.blue,
-        "miswrite_rate": args.miswrite_rate,
-        "miswrite_rewrite_mode": args.miswrite_mode,
-        "miswrite_strikeout_style": args.miswrite_style,
-    }
-    for key, value in explicit.items():
-        if value is not None:
-            setattr(params, key, value)
-
-    if args.no_antialias:
-        params.antialias = False
+    # 命令行显式覆盖（仅当非 None 时覆盖）：排版 / 扰动 / 颜色 / 错字 / 抗锯齿开关走
+    # param_spec（与 GUI 共用同一份字段表；--no-antialias 仅在给出时置 False）。
+    if args.font is not None:
+        params.font_path = args.font
+    apply_cli_args(params, args)
 
     if args.text:
         params.text = args.text
