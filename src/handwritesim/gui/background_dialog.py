@@ -98,6 +98,17 @@ class DocTemplate:
     source_mtime_ns: int = 0
     source_size: int = 0
 
+    def same_document_as(self, other: "DocTemplate | None") -> bool:
+        """同一源文件且未重渲染：路径 / mtime / 大小 / DPI 全同（不含处理方式与页序）。"""
+        if other is None:
+            return False
+        return (self.source, self.source_mtime_ns, self.source_size, self.dpi) == (
+            other.source,
+            other.source_mtime_ns,
+            other.source_size,
+            other.dpi,
+        )
+
 
 @dataclass
 class BackgroundRequest:
@@ -782,7 +793,9 @@ class BackgroundDialog(QtWidgets.QDialog):
             self._select_source(_SOURCE_INDEX["document"])
             if not fresh:
                 self._refresh_doc_labels()
-                self._set_doc_status("源文档已修改：请点击「加载页面」重新渲染")
+                self._set_doc_status(
+                    "源文档已修改：请点击「加载页面」重新渲染（重新应用会清除已画的手动 / 框选区域）"
+                )
             return
         if initial_paper is not None:
             self.paper_editor.set_style(initial_paper)
@@ -1254,7 +1267,9 @@ class BackgroundDialog(QtWidgets.QDialog):
             self._update_doc_preview()
         self._refresh_doc_labels()
         if stale_removed:
-            self._set_doc_status("源文档已修改：请点击「加载页面」重新渲染")
+            self._set_doc_status(
+                "源文档已修改：请点击「加载页面」重新渲染（重新应用会清除已画的手动 / 框选区域）"
+            )
 
     def _on_doc_row_changed(self, _row: int) -> None:
         self._refresh_doc_buttons()

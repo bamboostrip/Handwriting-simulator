@@ -223,6 +223,12 @@ class MainWindow(QMainWindow):
         self._grid_regions: weakref.WeakValueDictionary[int, TextRegion] = (
             weakref.WeakValueDictionary()
         )
+        # 预览图上「框选文字」生成的区域（`_on_region_selected`）：页序变化时与手动框选
+        # 同样按源页跟随。**不能**并入 `_manual_regions`——`_on_manual_regions` 会丢掉
+        # 空文本框并给无色框随机赋色。
+        self._user_regions: weakref.WeakValueDictionary[int, TextRegion] = (
+            weakref.WeakValueDictionary()
+        )
         self._preview_scale = 1.0
         # 上一次的区域数量：用于「首次生成区域时自动展开文字区域组」
         self._region_count_last = 0
@@ -1044,6 +1050,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "字体检查", region_font_check)
             return
         self._regions.append(region)
+        self._user_regions[id(region)] = region
         self._refresh_region_list()
         self._preview_timer.start()
 
@@ -1262,6 +1269,7 @@ class MainWindow(QMainWindow):
             return
         self._regions.clear()
         self._manual_regions.clear()
+        self._user_regions.clear()
         self._grid_regions.clear()
         self._editing_row = None
         self._ui.label_11.end_region_edit()
@@ -1447,6 +1455,7 @@ class MainWindow(QMainWindow):
             # 背景更换：旧背景上的自动 / 手动 / 批量区域全部失效
             self._regions.clear()
             self._manual_regions.clear()
+            self._user_regions.clear()
             self._grid_regions.clear()
             self._editing_row = None
             ui.label_11.end_region_edit()
@@ -1513,93 +1522,94 @@ class MainWindow(QMainWindow):
             return None
         return (source, [int(source_page) - 1 for source_page in sources])
 
-    def _regions_for_document_request(self, request: BackgroundRequest) -> list[TextRegion]:
-        """落地文档模板后的区域列表，并同步维护手动 / 格线区域的跟踪状态。
-
-        此前每次应用都无条件丢弃手动框选 / 格线 / 预览框选区域：用户画好框后打开
-        「背景与底图」窗口什么都不改直接点「应用」，这些区域就全部丢失。现在按
-        「是否同一文档」分三种情况：
-
-        1. 同一文档（``source`` / ``source_mtime_ns`` / ``source_size`` / ``dpi`` 全同，
-           不含 ``mode``：切换「提取填空框 / 保留完整底图」不改变页面几何）且页序与
-           处理方式都没变：原样返回当前区域列表，跟踪状态不动——自动 / 手动 / 格线 /
-           预览框选区域以及用户对自动区域的改动（改文字、删条目）全部保留。
-        2. 同一文档但页序或处理方式变了：自动区域按请求重建；手动框选区域按
-           「旧模板页 → 源页 → 新模板页」跟随：源页被取消勾选的丢弃；同一源页的旧副本
-           按顺序与新副本一一配对（沿用原对象，弱引用跟踪不断），新页序里多出的复制页
-           以该源页最后一个就位的旧副本为底各得一份深拷贝，多出的旧副本丢弃。
-           格线区域不走这条：页序 / 底图变化时它们随格子基准一起失效（既有设计，
-           调用方已先执行 ``_invalidate_background_grid_state``，这里再兜底清空跟踪；
-           仅处理方式变化而页面路径相同时调用方不会执行它——真实导入总有独立的原始页，
-           只有测试模板或用户手删缓存才会出现——此时格距基准保留但格线区域仍清空）。
-           已知限制：未跟踪的预览框选区域没有源页归属，在此分支仍按原行为丢弃。
-        3. 不同文档 / 首次应用：只保留请求里的自动区域，清空手动 / 格线跟踪（旧行为）。
+    def _regions_for_document_request(
+        self, request: BackgroundRequest
+    ) -> tuple[list[TextRegion], int]:
+        """落地文档模板后的 (区域列表, 丢弃的框选区域数)，并同步手动 / 框选 / 格线跟踪。
+        1. 不同文档（含首次应用）：清空跟踪，只保留请求的自动区域，不计丢弃；
+        2. 同文档、页序 / 处理方式都没变：原样重应用保留当前列表（含对自动区域的改字 /
+           删条目）；安全网按「列表为空」启发式恢复请求里的自动区域；
+        3. 同文档但页序 / 处理方式变了：自动区域按请求重建，手动 / 预览框选区域经
+           `_carry_user_regions` 按源页跟随 / 复制，被移除的计数；格线区域随格子基准失效
+           （仅切处理方式而页面路径相同时格距基准保留，但格线区域仍清空）。
+        已知限制：删掉某条自动区域后原样重应用不恢复（列表非空，安全网不触发）。
         """
         request_regions = list(request.regions or [])
         old = self._doc_template
         new = request.template
-        if (
-            old is None
-            or new is None
-            or old.source != new.source
-            or old.source_mtime_ns != new.source_mtime_ns
-            or old.source_size != new.source_size
-            or old.dpi != new.dpi
-        ):
+        if old is None or not old.same_document_as(new):
             self._manual_regions.clear()
+            self._user_regions.clear()
             self._grid_regions.clear()
-            return request_regions
+            return request_regions, 0
         old_sources = list(old.selected)
         new_sources = list(request.page_sources or []) or list(new.selected)
         if old_sources == new_sources and old.mode == new.mode:
-            return list(self._regions)
+            # P1 安全网：清空区域后原样重应用 → 恢复自动区域（列表非空时不恢复）
+            if not self._regions and request_regions:
+                return request_regions, 0
+            return list(self._regions), 0
+        carried, dropped = self._carry_user_regions(old_sources, new_sources)
+        # 兜底：格线区域随格子基准失效，不走按源页跟随
+        self._grid_regions.clear()
+        return request_regions + carried, dropped
+
+    def _carry_user_regions(
+        self, old_sources: list[int], new_sources: list[int]
+    ) -> tuple[list[TextRegion], int]:
+        """页序 / 处理方式变化时，手动与预览框选区域按「旧模板页 → 源页 → 新模板页」跟随。
+
+        返回 (保留的区域, 丢弃数)。同一源页的旧副本按出现顺序与新副本一一配对（沿用原对象），
+        多出的新副本以最后就位的旧副本为底深拷贝；源页取消勾选 / 旧页越界的丢弃并计数。
+        原对象与克隆按来源重新登记回 `_manual_regions` / `_user_regions`。
+        """
+        manual, user = self._manual_regions, self._user_regions
         # 源页 → 新模板页列表（复制页可重复出现）
         targets: dict[int, list[int]] = {}
         for page, source in enumerate(new_sources, start=1):
             targets.setdefault(source, []).append(page)
-        # 同一源页的多个旧副本按出现顺序与新副本一一配对（第 j 个旧副本 → 第 j 个新
-        # 副本），新页序里多出的复制页才深拷贝、多出的旧副本丢弃：否则「复制页后再
-        # 切换处理方式」会让每个旧副本各自再展开一遍、区域翻倍。先按对象 id 固化
-        # (区域, 源页)：下一轮会就地改写 page，不能再从 page 反推源页；同一对象若
-        # 重复出现在列表里也只处理一次。
-        pending_copies: dict[int, int] = {}
-        entries: dict[int, tuple[TextRegion, int]] = {}
+        # 按对象 id 固化 (区域, 源页, 来源)：下一轮会就地改写 page，不能再从 page 反推源页；
+        # 同一对象重复出现在列表里也只处理一次。
+        pinned: dict[int, tuple[TextRegion, int, str]] = {}
+        dropped = 0
         for region in self._regions:
-            if self._manual_regions.get(id(region)) is not region:
+            if manual.get(id(region)) is region:
+                origin = "manual"
+            elif user.get(id(region)) is region:
+                origin = "user"
+            else:
                 continue
-            if id(region) in entries:
+            if id(region) in pinned:
                 continue
             if not 1 <= region.page <= len(old_sources):
-                continue  # 旧模板页越界：无法归属源页，丢弃
-            source = old_sources[region.page - 1]
-            entries[id(region)] = (region, source)
-            pending_copies[source] = pending_copies.get(source, 0) + 1
-        kept = list(request_regions)
-        tracked: list[TextRegion] = []
+                dropped += 1  # 旧模板页越界：无法归属源页，丢弃
+                continue
+            pinned[id(region)] = (region, old_sources[region.page - 1], origin)
+        # 身份与来源已固化进 pinned：跟踪在此按原对象 / 克隆重建
+        manual.clear()
+        user.clear()
+        carried: list[TextRegion] = []
         placed: dict[int, int] = {}
-        for region, source in entries.values():
-            target_pages = targets.get(source) or []
+        last: dict[int, tuple[TextRegion, str]] = {}
+        for region, source, origin in pinned.values():
+            pages = targets.get(source) or []
             index = placed.get(source, 0)
-            pending_copies[source] -= 1
-            if index >= len(target_pages):
-                continue  # 新页序里该源页已无副本可对应（取消勾选 / 副本减少）：丢弃
-            region.page = target_pages[index]
+            if index >= len(pages):
+                dropped += 1  # 新页序里该源页已无副本可对应（取消勾选 / 副本减少）：丢弃
+                continue
+            region.page = pages[index]
             placed[source] = index + 1
-            kept.append(region)
-            tracked.append(region)
-            if pending_copies[source] == 0:
-                # 该源页的旧副本已全部就位：新页序里多出的复制页各带一份深拷贝
-                # （以最后就位的这个旧副本为底）
-                for page in target_pages[index + 1 :]:
-                    clone = copy.deepcopy(region)
-                    clone.page = page
-                    kept.append(clone)
-                    tracked.append(clone)
-        self._manual_regions.clear()
-        self._grid_regions.clear()
-        for region in tracked:
-            self._manual_regions[id(region)] = region
-        return kept
+            carried.append(region)
+            last[source] = (region, origin)
+            (manual if origin == "manual" else user)[id(region)] = region
+        for source, (region, origin) in last.items():
+            # 新页序里多出的复制页各带一份深拷贝（以最后就位的旧副本为底）
+            for page in targets.get(source, [])[placed.get(source, 0):]:
+                clone = copy.deepcopy(region)
+                clone.page = page
+                carried.append(clone)
+                (manual if origin == "manual" else user)[id(clone)] = clone
+        return carried, dropped
 
     def _apply_document_request(
         self, request: BackgroundRequest, *, notify: bool = False
@@ -1617,9 +1627,9 @@ class MainWindow(QMainWindow):
         regions = list(request.regions or [])
         if regions:
             self._sync_detected_roles(regions)
-        # 只对请求里的自动区域同步角色；区域列表的保留 / 重建（含手动区域按源页跟随）
+        # 只对请求里的自动区域同步角色；区域列表的保留 / 重建（含手动 / 框选区域按源页跟随）
         # 见 _regions_for_document_request，必须在 _doc_template 换成新模板之前调用。
-        self._regions = self._regions_for_document_request(request)
+        self._regions, dropped = self._regions_for_document_request(request)
         self._doc_pages = pages
         self._doc_template = request.template
         self._pdf_template = self._overlay_template_for(request, regions)
@@ -1631,9 +1641,11 @@ class MainWindow(QMainWindow):
         # setText 触发 _sync_doc_state / _on_background_changed：文档页路径已提前写入，
         # 不会被误判为「手动改选」；DPI 最后写入，避免被重置为 300。
         self._background_dpi = float(request.dpi or 200.0)
-        ui.lineEdit_14.setText(
-            request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
-        )
+        label = request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
+        if dropped:
+            # 页序变化导致手动 / 框选区域被移除：在摘要上提示（换文档时的清空属预期，不计）
+            label += f" · 已移除 {dropped} 处框选区域"
+        ui.lineEdit_14.setText(label)
         # 模板已换：旧预览快照对应旧底图 / 旧页序，不能与新的叠加参数混用
         self._preview_params = None
         self._preview_seed = None

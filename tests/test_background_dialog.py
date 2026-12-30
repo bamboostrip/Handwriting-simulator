@@ -1020,7 +1020,7 @@ def test_reapplying_same_template_keeps_manual_grid_and_user_regions(
     assert len(win._roles) == role_count  # 角色同步重复调用幂等
 
     # b) 取消勾选第 2 页：自动区域按请求重映射；手动区域按源页跟随（页 2 的丢弃）；
-    #    格线区域随格子基准失效；未跟踪的预览框选区域按已知限制丢弃
+    #    格线区域随格子基准失效；preview_r 绕过了 _on_region_selected 的登记（未跟踪区域），在此分支仍丢弃
     win._apply_background_request(document_request(_template([1, 3])))
     assert _auto_regions() == [(1, "自动1"), (2, "自动3")]
     assert len(win._manual_regions) == 1
@@ -1095,6 +1095,210 @@ def test_reapplying_same_template_keeps_manual_grid_and_user_regions(
     assert len(win._manual_regions) == 0
     assert not any(r is manual_other for r in win._regions)
     assert win._background_dpi == 300.0
+    win.close()
+
+
+def test_reapply_restores_auto_regions_and_carries_preview_regions(
+    qapp, tmp_path
+) -> None:
+    """清空后原样重应用恢复自动区域（P1）；预览框选区域按源页跟随 / 复制 / 丢弃并提示（P3 / P2）；
+    自动区域上的改字只在原样重应用时保留（V3）。"""
+    from dataclasses import replace
+
+    from handwritesim.gui import main_window as mw_mod
+
+    win = mw_mod.MainWindow(out_dir=tmp_path / "out")
+    p1, p2, p3 = [_image(tmp_path / f"p{i}.png") for i in range(1, 4)]
+    # 原始页与处理后页面用不同文件：切 keep 时页面路径变化，走真实的格子基准失效路径
+    r1, r2, r3 = [_image(tmp_path / f"r{i}.png", "gray") for i in range(1, 4)]
+    source = str(tmp_path / "doc.pdf")
+
+    def _template(selected: list[int], *, mode: str = "extract") -> DocTemplate:
+        return DocTemplate(
+            source=source,
+            pages=[p1, p2, p3],
+            raw_pages=[r1, r2, r3],
+            regions=[_region(1, "自动1"), _region(2, "自动2"), _region(3, "自动3")],
+            selected=selected,
+            mode=mode,
+            dpi=200.0,
+        )
+
+    def _apply(selected: list[int], *, mode: str = "extract") -> None:
+        win._apply_background_request(document_request(_template(selected, mode=mode)))
+
+    def _pages_texts() -> list[tuple[int, str]]:
+        return [(r.page, r.text) for r in win._regions]
+
+    def _in_list(region: TextRegion) -> bool:
+        return any(r is region for r in win._regions)
+
+    def _user_regions() -> list[TextRegion]:
+        return [r for r in win._regions if win._user_regions.get(id(r)) is r]
+
+    # a) P1 恢复：清空区域后原样重应用 → 模板自动区域回来
+    _apply([1, 2, 3])
+    win._clear_regions()
+    assert win._regions == []
+    _apply([1, 2, 3])
+    assert _pages_texts() == [(1, "自动1"), (2, "自动2"), (3, "自动3")]
+
+    # b) P1 启发式边界：清空后画了 1 个手动框 → 列表非空，自动区域不恢复、手动框身份不变
+    win._clear_regions()
+    manual_only = TextRegion(
+        x=1, y=2, w=30, h=12, text="清空后手画", page=1, color="#1f6feb"
+    )
+    win._regions.append(manual_only)
+    win._manual_regions[id(manual_only)] = manual_only
+    _apply([1, 2, 3])
+    assert _pages_texts() == [(1, "清空后手画")]
+    assert _in_list(manual_only)
+    assert win._manual_regions.get(id(manual_only)) is manual_only
+
+    # c) P3 跟随：预览框选（页 2 空文本无颜色、页 3 带字）在调序 [2, 1, 3] 后身份不变、
+    #    page 变 1 / 3；不进 _manual_regions，也不进手动框选对话框（g）
+    win._clear_regions()
+    _apply([1, 2, 3])  # 再次命中 P1：自动区域恢复
+    assert _pages_texts() == [(1, "自动1"), (2, "自动2"), (3, "自动3")]
+    blank_p2 = TextRegion(x=7, y=8, w=20, h=20, text="", page=2)
+    typed_p3 = TextRegion(x=9, y=10, w=20, h=20, text="预览框选", page=3)
+    for region in (blank_p2, typed_p3):
+        win._regions.append(region)
+        win._user_regions[id(region)] = region
+    assert win._manual_items_for_page(2) == []
+    assert win._manual_items_for_page(3) == []
+    _apply([2, 1, 3])
+    assert _pages_texts() == [
+        (1, "自动2"), (2, "自动1"), (3, "自动3"), (1, ""), (3, "预览框选"),
+    ]
+    assert _in_list(blank_p2) and _in_list(typed_p3)
+    assert blank_p2.page == 1 and typed_p3.page == 3
+    assert win._user_regions.get(id(blank_p2)) is blank_p2
+    assert win._user_regions.get(id(typed_p3)) is typed_p3
+    assert len(win._manual_regions) == 0 and len(win._user_regions) == 2
+    assert win._manual_items_for_page(1) == []
+
+    # d) P3 复制页 [2, 2, 3]：源页 2 占模板页 1 / 2，原对象沿用（page 1）、多出的模板页 2
+    #    得到一份深拷贝，登记在 _user_regions、不进 _manual_regions
+    _apply([2, 2, 3])
+    users = _user_regions()
+    assert len(users) == 3 and len(win._user_regions) == 3
+    assert _in_list(blank_p2) and blank_p2.page == 1
+    assert _in_list(typed_p3) and typed_p3.page == 3
+    clone = next(r for r in users if r is not blank_p2 and r is not typed_p3)
+    assert clone is not blank_p2 and clone.page == 2
+    assert clone == replace(blank_p2, page=2)
+    assert win._user_regions.get(id(clone)) is clone
+    assert len(win._manual_regions) == 0
+    assert _pages_texts() == [
+        (1, "自动2"), (2, "自动2"), (3, "自动3"), (1, ""), (3, "预览框选"), (2, ""),
+    ]
+
+    # e) P3 取消勾选源页 2：该页的预览框选（原对象 + 副本）丢弃，源页 3 的保留 page == 2
+    _apply([1, 3])
+    assert not _in_list(blank_p2) and not _in_list(clone)
+    assert _in_list(typed_p3) and typed_p3.page == 2
+    assert win._user_regions.get(id(typed_p3)) is typed_p3
+    assert len(win._user_regions) == 1 and len(win._manual_regions) == 0
+    assert _pages_texts() == [(1, "自动1"), (2, "自动3"), (2, "预览框选")]
+
+    # f) P2 提示：丢弃 2 处（原对象 + 副本）→ 摘要以「· 已移除 2 处框选区域」结尾；
+    #    原样重应用不丢 → 摘要不含「已移除」
+    assert win._ui.lineEdit_14.text().endswith("· 已移除 2 处框选区域")
+    _apply([1, 3])
+    assert "已移除" not in win._ui.lineEdit_14.text()
+    assert _pages_texts() == [(1, "自动1"), (2, "自动3"), (2, "预览框选")]
+
+    # h) V3：自动区域上改字只在原样重应用时保留；切 keep 再切回 extract 后按模板重建
+    auto_first = next(r for r in win._regions if r.text == "自动1")
+    auto_first.text = "用户改字"
+    _apply([1, 3])
+    assert any(r is auto_first and r.text == "用户改字" for r in win._regions)
+    _apply([1, 3], mode="keep")
+    assert _pages_texts() == [(2, "预览框选")]
+    _apply([1, 3])
+    assert _pages_texts() == [(1, "自动1"), (2, "自动3"), (2, "预览框选")]
+    assert not any(r is auto_first for r in win._regions)
+    win.close()
+
+
+def test_preview_region_selection_registers_user_region_only(qapp, tmp_path, monkeypatch) -> None:
+    """预览图上「框选文字」生成的区域只进 _user_regions（页序变化时跟随），不进 _manual_regions。"""
+    from dataclasses import replace
+
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QDialog
+
+    from handwritesim.gui import main_window as mw_mod
+
+    class _FakeRegionDialog:
+        """按 TextRegion 默认值回传；exec() 直接接受。"""
+
+        region_text = "预览框选"
+        region_role_id = 0
+        region_font_path = ""
+        region_printed = False
+        region_font_size = 0
+        region_page = 1
+        region_align = "left"
+        region_indent_em = 0.0
+        region_paragraphs = None
+        region_word_spacing = None
+        region_line_spacing = None
+        region_font_size_sigma = None
+        region_word_spacing_sigma = None
+        region_line_spacing_sigma = None
+        region_perturb_x_sigma = None
+        region_perturb_y_sigma = None
+        region_perturb_theta_sigma = None
+        region_miswrite_rate = None
+        region_miswrite_strikeout_style = None
+        region_color = None
+        region_margin_top = None
+        region_margin_bottom = None
+        region_margin_left = None
+        region_margin_right = None
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def exec(self) -> int:
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(mw_mod, "RegionDialog", _FakeRegionDialog)
+    win = mw_mod.MainWindow(out_dir=tmp_path / "out")
+    p1, p2 = [_image(tmp_path / f"p{i}.png") for i in (1, 2)]
+    template = DocTemplate(
+        source=str(tmp_path / "doc.pdf"),
+        pages=[p1, p2],
+        raw_pages=[p1, p2],
+        regions=[],
+        selected=[1, 2],
+        mode="extract",
+        dpi=200.0,
+    )
+    win._apply_background_request(document_request(template))
+
+    win._on_region_selected(QRect(10, 10, 40, 20))
+    assert len(win._regions) == 1
+    region = win._regions[0]
+    assert (region.page, region.text, region.x, region.y, region.w, region.h) == (
+        1, "预览框选", 10, 10, 40, 20,
+    )
+    assert win._user_regions.get(id(region)) is region
+    assert len(win._manual_regions) == 0
+    assert win._manual_items_for_page(1) == []
+
+    # 调序后按源页跟随，仍登记在 _user_regions；取消勾选其源页则丢弃并计数
+    win._apply_background_request(
+        document_request(replace(template, selected=[2, 1]))
+    )
+    assert region.page == 2 and win._user_regions.get(id(region)) is region
+    assert "已移除" not in win._ui.lineEdit_14.text()
+    win._apply_background_request(document_request(replace(template, selected=[2])))
+    assert not any(r is region for r in win._regions)
+    assert len(win._user_regions) == 0
+    assert win._ui.lineEdit_14.text().endswith("· 已移除 1 处框选区域")
     win.close()
 
 
