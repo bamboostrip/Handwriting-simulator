@@ -26,8 +26,8 @@ PR #4 的 7 组功能在 main 上**已基本落地**，且 2026-12-17 分流列�
 
 | # | 差距 | 盘点 | 处置 |
 | --- | --- | --- | --- |
-| G1 | `_detect_highlight_boxes_raw` 无填充率过滤；无文本层的图片型 / 扫描 PDF（`text_boxes=[]`）只靠宽高比兜底，挡不住宽扁镂空图形（横幅 logo、带框线装饰条） | ❌ | **本轮落地**。只对「未盖住文字」的框过滤——PR #4 对所有框一刀切 ≥0.55 会误杀 #6 加的密集文字护栏（填充率 0.49）；生产链路传 `HIGHLIGHT_MIN_FILL_RATIO = 0.55`。密度按「有高亮像素的行」计，合并多行高亮不因行间留白被误拒。+6 用例 |
-| G5 | 参数字段在 cli.py / ui.py / main_window 三处手写（PR #4 `param_spec.py`） | ❌ | **本轮落地**。20 个 CLI flag + 13 个数值字段 GUI 绑定走 `param_spec.py`；含联动字段保留手写；`--help` 逐字节不变；不含 `fixed_advance`。+12 用例 |
+| G1 | `_detect_highlight_boxes_raw` 无填充率过滤；无文本层的图片型 / 扫描 PDF（`text_boxes=[]`）只靠宽高比兜底，挡不住宽扁镂空图形（横幅 logo、带框线装饰条） | ❌ | **本轮落地**。只对「未盖住文字」的框过滤——PR #4 对所有框一刀切 ≥0.55 会误杀 #6 加的密集文字护栏（填充率 0.49）；生产链路传 `HIGHLIGHT_MIN_FILL_RATIO = 0.55`。密度按「有高亮像素的行」计，合并多行高亮不因行间留白被误拒；用例接入生产常量与接线。+7 用例 |
+| G5 | 参数字段在 cli.py / ui.py / main_window 三处手写（PR #4 `param_spec.py`） | ❌ | **本轮落地**。20 个 CLI flag + 13 个数值字段 GUI 绑定走 `param_spec.py`；含联动字段保留手写；`--help` 逐字节不变；不含 `fixed_advance`；`ParamField` 校验收紧。+26 用例 |
 | G6 | 预览框选命中 / 缩放算法内嵌 ui.py，无纯算法单测（PR #4 `geometry.py`） | ❌ | **本轮落地**。抽到 `gui/geometry.py`（纯 Python、无 Qt），与旧 QRect 算法逐位一致对照。+29 用例 |
 | G8 | `.gitignore` 缺 `.workbuddy/` | ❌ | **本轮落地**（连同 `.workbuddy-ai/`） |
 | G2 | `detect_grid` 无可调参数（PR #4 `GridParams`） | ❌ | **暂缓**：与「识别不了就明确拒绝、绝不强行套用」的设计相悖；等真实识别失败样例积累后再决定是否开高级面板 |
@@ -38,11 +38,12 @@ PR #4 的 7 组功能在 main 上**已基本落地**，且 2026-12-17 分流列�
 
 ## 本轮落地明细
 
-- 测试：main 基线 751 passed / 2 skipped → **798 passed / 2 skipped / 0 failed**（+47：G1 6、G6 29、G5 12）。
+- 测试：main 基线 751 passed / 2 skipped → **813 passed / 2 skipped / 0 failed**（+62：G1 7、G6 29、G5 26）。
 - 独立 review：16 条开发者声明全部经独立手段核实（HEAD 版几何算法逐字抽出做 8 万次差分 0 失败；`--help` 33 个 action 逐属性比对 0 差异）；1 条 🟡（填充率算在合并框上导致扫描件多行高亮被误拒）已在提交前修复并补 2 个用例。
+- 终审（全新上下文，针对已提交范围）：默认参数与 HEAD 版模块 7800 次随机差分 0 不一致、`min_fill>0` 只做减法；几何用真实 QRect 对照 0 不一致；`--help` 2683 字节完全相同；结论「没有问题可以 push」。补 3 条 🟢：填充率用例接入生产常量与接线（常量置 0 时 4 个用例失败）、去掉 PIL 二次 convert、`ParamField` 校验收紧（含 `flag=None` 拒绝）。
 - 修改：`core/doc_render.py`、`gui/ui.py`、`cli.py`、`gui/main_window.py`、`.gitignore`、`CHANGELOG.md`；新建 `gui/geometry.py`、`param_spec.py`、`tests/test_selection_geometry.py`、`tests/test_param_spec.py`。
-- 已知保留项（既有问题，非本轮引入，为守零行为变化未动）：`main_window._float_of` 读 `QDoubleSpinBox.text()` 而非 `value()`，非 `.` 小数 locale 下会回退默认值；排版组 placeholder「5/48/36/30」与模型默认值本就不一致。建议另开低优先级 issue。
-- G1 已知限制：无文本层扫描件中各行宽度参差很大的多行高亮（平均宽度不足最宽行约 65%）仍会被密度过滤拒绝——方向是少擦而非误擦，可用手动框选补救；正常段落（仅末行短）0.65~0.8 通过。
+- 已知保留项（既有问题，非本轮引入，为守零行为变化未动）：`param_spec._read_text_float`（原 `main_window._float_of`）读 `QDoubleSpinBox.text()` 而非 `value()`，非 `.` 小数 locale 下会回退默认值；排版组 placeholder「5/48/36/30」与模型默认值本就不一致。建议另开低优先级 issue。
+- G1 已知限制：无文本层扫描件中密度不足的合法高亮不再擦除——例如两行高亮的第二行只有一两个字（实测 0.47）、密排文字单行（0.49~0.50）；方向是少擦而非误擦，可用手动框选补救；第 2 行 15% 宽以上（≥0.56）即通过。
 
 ## 建议后续
 
