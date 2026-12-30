@@ -107,6 +107,51 @@ def _stamp_max(dst: np.ndarray, ys: np.ndarray, xs: np.ndarray, values: np.ndarr
     dst[ys[order], xs[order]] = values[order]
 
 
+def _stroke_labels(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """笔画连通域标签：按实心像素（覆盖率 ≥128）判定连通，半透明边缘归入相邻笔画。
+
+    抗锯齿掩码的淡边（1..127）会把原本分离的笔画（甚至相邻字）连成一个连通域；
+    直接对 ``mask > 0`` 做 ``ndimage.label`` 会让整字只得到一个扰动参数，笔画扰动
+    退化成整字刚性平移。这里先对实心像素取标签（与旧 1-bit 掩码的连通性一致），
+    再把边缘像素沿 4 邻域传播归到所属笔画；与任何实心像素都不连通的极淡笔画
+    单独成笔，仍会参与扰动。
+    """
+    cov = as_coverage(mask)
+    fg = cov > 0
+    if not fg.any():
+        return np.zeros(cov.shape, dtype=np.int32), 0
+    solid = cov >= 128
+    if not solid.any():
+        return ndimage.label(fg, structure=_CONNECTIVITY)
+    labels, n = ndimage.label(solid, structure=_CONNECTIVITY)
+    pending = fg & (labels == 0)
+    # 抗锯齿边缘只有 1~2 像素厚，几次邻域传播即可归位；只遍历待定像素（而非
+    # 整页 grey_dilation），上限防病态输入拖慢整页。
+    height, width = labels.shape
+    for _ in range(8):
+        py, px = np.nonzero(pending)
+        if py.size == 0:
+            break
+        best = np.zeros(py.size, dtype=labels.dtype)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ny = py + dy
+            nx = px + dx
+            ok = (ny >= 0) & (ny < height) & (nx >= 0) & (nx < width)
+            vals = np.zeros(py.size, dtype=labels.dtype)
+            vals[ok] = labels[ny[ok], nx[ok]]
+            np.maximum(best, vals, out=best)
+        newly = best > 0
+        if not newly.any():
+            break
+        labels[py[newly], px[newly]] = best[newly]
+        pending[py[newly], px[newly]] = False
+    if pending.any():
+        extra, m = ndimage.label(pending, structure=_CONNECTIVITY)
+        labels[pending] = extra[pending] + n
+        n += int(m)
+    return labels, int(n)
+
+
 # 多页预览底图缓存：同一背景（路径+修改时间+大小）+ 目标尺寸跨页复用。
 _BG_CACHE_ENABLED = True
 _BG_CACHE_LIMIT = 8
@@ -1769,7 +1814,7 @@ def _perturbed_positions(
         empty = np.zeros(0, dtype=np.int64)
         return empty, empty.copy(), np.zeros(0, dtype=np.uint8)
 
-    labels, n_strokes = ndimage.label(mask, structure=_CONNECTIVITY)
+    labels, n_strokes = _stroke_labels(mask)
 
     # 每笔画的独立扰动参数（批量生成）
     dxs = rng.normal(0, params.perturb_x_sigma, n_strokes)
@@ -1824,7 +1869,7 @@ def _perturbed_positions_with_sigmas(
     if perturb_x_sigma == 0 and perturb_y_sigma == 0 and perturb_theta_sigma == 0.0:
         ys, xs = np.nonzero(mask)
         return ys, xs, as_coverage(mask)[ys, xs]
-    labels, n_strokes = ndimage.label(mask, structure=_CONNECTIVITY)
+    labels, n_strokes = _stroke_labels(mask)
     dxs = rng.normal(0, perturb_x_sigma, n_strokes)
     dys = rng.normal(0, perturb_y_sigma, n_strokes)
     thetas = rng.normal(0, perturb_theta_sigma, n_strokes)

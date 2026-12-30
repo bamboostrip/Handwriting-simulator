@@ -322,10 +322,17 @@ def _draw_stroke_coverage(
     # 进入数组运算前转 float32（镜像弱标量在 float32 数组运算中的提升）
     ax = ax64.astype(np.float32)[:, None, None]
     ay = ay64.astype(np.float32)[:, None, None]
-    dx = (bx64 - ax64).astype(np.float32)[:, None, None]
-    dy = (by64 - ay64).astype(np.float32)[:, None, None]
+    dx32 = (bx64 - ax64).astype(np.float32)
+    dy32 = (by64 - ay64).astype(np.float32)
     len2_64 = (bx64 - ax64) * (bx64 - ax64) + (by64 - ay64) * (by64 - ay64)
-    len2 = np.where(len2_64 <= 1e-6, 1.0, len2_64).astype(np.float32)[:, None, None]
+    zero_len = len2_64 <= 1e-6
+    # 逐胶囊实现对 len2 <= 1e-6 直接令 t=0（不除以 len2）；这里把 dx/dy 置零后
+    # 分子恒为 0，t=0，二者逐位一致（仅把 len2 换成 1 时极小非零段分子并不为 0）。
+    dx32[zero_len] = 0.0
+    dy32[zero_len] = 0.0
+    dx = dx32[:, None, None]
+    dy = dy32[:, None, None]
+    len2 = np.where(zero_len, 1.0, len2_64).astype(np.float32)[:, None, None]
     r_lim = (r64 + 0.5).astype(np.float32)[:, None, None]
 
     n = ax.shape[0]

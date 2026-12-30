@@ -265,6 +265,27 @@ def test_vectorized_stroke_coverage_matches_per_capsule_bitwise(monkeypatch, chu
         _draw_stroke_coverage(vec, pts, ws, offset[0], offset[1])
         assert np.array_equal(per, vec)
         assert bool(per.any()) is expect_ink
+
+
+def test_vectorized_stroke_coverage_near_zero_segment_matches_per_capsule() -> None:
+    """len2 落在 (0, 1e-6] 的极短段：逐胶囊令 t=0，向量化同样必须逐位一致。"""
+    from handwritesim.core.sdt import _draw_stroke_coverage
+
+    rng = np.random.default_rng(5)
+    for _ in range(30):
+        base = rng.uniform(15, 70, 2).astype(np.float32)
+        d = rng.normal(0, 1, 2).astype(np.float32)
+        d = d / np.linalg.norm(d) * np.float32(5e-4)
+        pts = np.array([base, base + d, base + d + np.array([6.0, 4.0], dtype=np.float32)], dtype=np.float32)
+        ws = np.array([2.0, 2.0, 2.0], dtype=np.float32)
+        per = np.zeros((90, 90), dtype=np.uint8)
+        for i in range(len(pts) - 1):
+            r = max((float(ws[i]) + float(ws[i + 1])) * 0.25, 0.5)
+            draw_capsule(per, float(pts[i, 0]), float(pts[i, 1]),
+                         float(pts[i + 1, 0]), float(pts[i + 1, 1]), r)
+        vec = np.zeros((90, 90), dtype=np.uint8)
+        _draw_stroke_coverage(vec, pts, ws, 0.0, 0.0)
+        assert np.array_equal(per, vec)
 def test_zip_store_reads_coords_prefixed_entries(tmp_path: Path) -> None:
     dirp = tmp_path / "packdir"
     dirp.mkdir()

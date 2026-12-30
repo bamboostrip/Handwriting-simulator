@@ -326,9 +326,12 @@ class InkLayer:
         inv = 255 - a_s
         # over（预乘）：P_out = fill*a_s + P_d*(255-a_s)/255；a_out = a_s + a_d*(255-a_s)/255
         p_out = rgb[None, :] * a_s + (p_d * inv + 127) // 255
-        a_out = a_s + (a_d * inv + 127) // 255
-        self._pre[ys, xs] = np.minimum(p_out, 255 * 255).astype(np.uint16)
-        self.alpha[ys, xs] = np.minimum(a_out[..., 0], 255).astype(np.uint8)
+        a_out = np.minimum(a_s + (a_d * inv + 127) // 255, 255)
+        # 预乘不变量 P <= 255*A：P 与 A 各自取整并不对称（P 最多可高出 127），
+        # 不夹紧的话 to_image 反预乘会算出 256 并被 uint8 回绕成 0
+        # （浅色墨两次半覆盖叠加时边缘突然变黑）。
+        self._pre[ys, xs] = np.minimum(p_out, a_out * 255).astype(np.uint16)
+        self.alpha[ys, xs] = a_out[..., 0].astype(np.uint8)
 
     def composite_dense(
         self,
@@ -363,7 +366,7 @@ class InkLayer:
             a = self.alpha[ys, xs].astype(np.uint32)[:, None]
             pre = self._pre[ys, xs].astype(np.uint32)
             # 单贡献者时 pre == color*a，(pre + a//2)//a == color 精确还原
-            rgba[ys, xs, :3] = ((pre + a // 2) // a).astype(np.uint8)
+            rgba[ys, xs, :3] = np.minimum((pre + a // 2) // a, 255).astype(np.uint8)
         rgba[..., 3] = self.alpha
         return Image.fromarray(rgba, "RGBA")
 

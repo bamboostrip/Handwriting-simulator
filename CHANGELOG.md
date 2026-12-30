@@ -41,6 +41,9 @@
 
 ### Fixed
 
+- **抗锯齿掩码的笔画连通性（review 修复）**：新增 `engine_fast._stroke_labels`——笔画扰动按实心像素（覆盖率 ≥128）判定连通域，再把半透明边缘沿邻域归入所属笔画。修复抗锯齿默认开启时淡边把相邻笔画（乃至相邻字）粘成一个连通域、导致整字只拿到一个扰动参数、笔画扰动退化成整字刚性平移的问题；二值掩码路径与旧版 `ndimage.label` 逐值一致，全部前景像素（含淡边）仍参与扰动。新增 `test_antialias_mask_keeps_per_stroke_labels` 回归。
+- **墨迹层浅色墨重叠反预乘溢出（review 修复）**：`ink.InkLayer.composite_at` 将预乘 RGB 夹紧到 `255 × alpha_out` 的不变量（预乘值与 alpha 各自取整不对称，最多可高出 127），`to_image()` 反预乘再做 255 上界保护。修复浅色 / 白色墨多次半覆盖叠加时反预乘算出 256 并回绕成 0（PDF 模板叠加层边缘突然变黑、与渲染页偏差可达 255）的问题。新增 `test_ink_layer_light_ink_overlap_does_not_wrap_rgb` 回归。
+- **SDT 向量化极短段与逐胶囊逐位一致**：`sdt._draw_stroke_coverage` 对 `len2 ≤ 1e-6` 的段把 `dx/dy` 置零（与逐胶囊的 `t=0` 完全等价），修正仅替换 `len2=1` 时极小非零段分子不为 0 的偏差；新增 `test_vectorized_stroke_coverage_near_zero_segment_matches_per_capsule` 回归。
 - **高分屏预览按设备像素渲染（吸收 PR #4）**：`PreviewLabel` 先按当前屏幕 DPR 换算目标设备像素缩放位图并标记 `devicePixelRatio`，Retina 上不再被系统二次放大而发虚；响应 `DevicePixelRatioChange` 与窗口 `screenChanged` 自动重渲染，高亮虚线框线宽按逻辑 2px 换算（不重复乘 DPR），框选坐标映射保持 DPR 无关。新增 `tests/test_preview_label.py` 三个 HiDPI 回归用例。
 - **更新检查下载失败原因与指南 FAQ**：`core/updater.py::download_file` 异常分支记录 `_note_failure` 到 `last_error` 并写 warning 日志（此前只留笼统提示）；`gui/guide_dialog.py` 常见问题补充证书校验失败的处理步骤（系统受信任根证书 / `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`）。
 - **系统主题运行中切换不刷新主窗口**：`apply_theme` 统一只在 `QApplication` 层写调色板与 QSS，不再给主窗口留组件级样式表副本（`Ui_Form.setupUi` 的兜底应用改为 app 级、主题按钮改为调用 `apply_theme()`），因此 `app.py` 的 `colorSchemeChanged` 回调触发的 app 级更新会同步刷新已打开的主窗口与弹窗；传入窗口的旧调用点若持有主题 QSS 副本会被清除以恢复继承 app 样式表。新增回归测试覆盖系统主题更新路径、主题按钮循环与独立构造主窗口三种场景。

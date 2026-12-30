@@ -150,6 +150,33 @@ def test_paste_thickened_char_keeps_partial_coverage_on_l_canvas() -> None:
     assert set(np.unique(np.asarray(canvas1, dtype=np.uint8)).tolist()) <= {0, 1}
 
 
+def test_antialias_mask_keeps_per_stroke_labels() -> None:
+    """抗锯齿淡边不能把相邻笔画粘成一个连通域：笔画扰动必须仍按笔画独立。"""
+    import random
+
+    from scipy import ndimage
+
+    from handwritesim.core.engine_fast import _CONNECTIVITY, _stroke_labels
+
+    params = HandwritingParams(font_path=_font(), font_size=40, word_spacing_sigma=0,
+                               line_spacing_sigma=0, font_size_sigma=0,
+                               top_margin=10, bottom_margin=10, left_margin=10, right_margin=10)
+    mask, _ = _layout_text(params, random.Random(1), "永国中一", 0, 400, 200)
+    assert ((mask > 0) & (mask < 128)).any(), "前提：AA 掩码存在淡边像素"
+    labels, n = _stroke_labels(mask)
+    solid_n = ndimage.label(mask >= 128, structure=_CONNECTIVITY)[1]
+    raw_n = ndimage.label(mask > 0, structure=_CONNECTIVITY)[1]
+    assert n == solid_n > raw_n, "淡边不应合并笔画连通域"
+    assert n > 4, "4 个字应保持多个笔画（而非整字一个标签）"
+    # 所有前景像素（含淡边）都归属到某个笔画标签，覆盖率不会丢失
+    assert np.array_equal(labels > 0, mask > 0)
+    # 二值掩码走同一入口时与旧版 label 完全一致
+    bin_params = HandwritingParams.from_dict({**params.to_dict(), "antialias": False})
+    bin_mask, _ = _layout_text(bin_params, random.Random(1), "永国中一", 0, 400, 200)
+    blabels, bn = _stroke_labels(bin_mask)
+    assert np.array_equal(blabels, ndimage.label(bin_mask > 0, structure=_CONNECTIVITY)[0])
+
+
 # ---------------------------------------------------------------------------
 # 引擎：开关两种形态
 # ---------------------------------------------------------------------------

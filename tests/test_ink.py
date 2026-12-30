@@ -293,3 +293,21 @@ def test_ink_layer_composite_dense_and_bounds() -> None:
         InkLayer((0, 5))
     with pytest.raises(IndexError):
         layer.composite_at(np.array([8]), np.array([0]), np.array([1], dtype=np.uint8), (0, 0, 0))
+
+
+def test_ink_layer_light_ink_overlap_does_not_wrap_rgb() -> None:
+    """浅色墨两次半覆盖叠加：预乘值不得超出 255*alpha，反预乘不能溢出回绕成 0。"""
+    bg = np.full((4, 4, 3), 30, dtype=np.uint8)
+    canvas = bg.copy()
+    layer = InkLayer((4, 4))
+    ys = np.array([1])
+    xs = np.array([1])
+    blend_alpha_at(canvas, ys, xs, np.array([127], dtype=np.uint8), (255, 255, 255), ink=layer)
+    blend_alpha_at(canvas, ys, xs, np.array([254], dtype=np.uint8), (255, 255, 255), ink=layer)
+    img = np.asarray(layer.to_image())
+    assert int(img[1, 1, 3]) == 254
+    assert img[1, 1, :3].tolist() == [255, 255, 255], "白墨重叠边缘不得回绕成黑色"
+    # 页面与 over(墨迹层, 底图) 仍一致
+    a = int(img[1, 1, 3])
+    over = (img[1, 1, :3].astype(np.int32) * a + bg[1, 1].astype(np.int32) * (255 - a) + 127) // 255
+    assert int(np.abs(over - canvas[1, 1].astype(np.int32)).max()) <= 1
