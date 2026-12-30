@@ -1513,6 +1513,94 @@ class MainWindow(QMainWindow):
             return None
         return (source, [int(source_page) - 1 for source_page in sources])
 
+    def _regions_for_document_request(self, request: BackgroundRequest) -> list[TextRegion]:
+        """落地文档模板后的区域列表，并同步维护手动 / 格线区域的跟踪状态。
+
+        此前每次应用都无条件丢弃手动框选 / 格线 / 预览框选区域：用户画好框后打开
+        「背景与底图」窗口什么都不改直接点「应用」，这些区域就全部丢失。现在按
+        「是否同一文档」分三种情况：
+
+        1. 同一文档（``source`` / ``source_mtime_ns`` / ``source_size`` / ``dpi`` 全同，
+           不含 ``mode``：切换「提取填空框 / 保留完整底图」不改变页面几何）且页序与
+           处理方式都没变：原样返回当前区域列表，跟踪状态不动——自动 / 手动 / 格线 /
+           预览框选区域以及用户对自动区域的改动（改文字、删条目）全部保留。
+        2. 同一文档但页序或处理方式变了：自动区域按请求重建；手动框选区域按
+           「旧模板页 → 源页 → 新模板页」跟随：源页被取消勾选的丢弃；同一源页的旧副本
+           按顺序与新副本一一配对（沿用原对象，弱引用跟踪不断），新页序里多出的复制页
+           以该源页最后一个就位的旧副本为底各得一份深拷贝，多出的旧副本丢弃。
+           格线区域不走这条：页序 / 底图变化时它们随格子基准一起失效（既有设计，
+           调用方已先执行 ``_invalidate_background_grid_state``，这里再兜底清空跟踪；
+           仅处理方式变化而页面路径相同时调用方不会执行它——真实导入总有独立的原始页，
+           只有测试模板或用户手删缓存才会出现——此时格距基准保留但格线区域仍清空）。
+           已知限制：未跟踪的预览框选区域没有源页归属，在此分支仍按原行为丢弃。
+        3. 不同文档 / 首次应用：只保留请求里的自动区域，清空手动 / 格线跟踪（旧行为）。
+        """
+        request_regions = list(request.regions or [])
+        old = self._doc_template
+        new = request.template
+        if (
+            old is None
+            or new is None
+            or old.source != new.source
+            or old.source_mtime_ns != new.source_mtime_ns
+            or old.source_size != new.source_size
+            or old.dpi != new.dpi
+        ):
+            self._manual_regions.clear()
+            self._grid_regions.clear()
+            return request_regions
+        old_sources = list(old.selected)
+        new_sources = list(request.page_sources or []) or list(new.selected)
+        if old_sources == new_sources and old.mode == new.mode:
+            return list(self._regions)
+        # 源页 → 新模板页列表（复制页可重复出现）
+        targets: dict[int, list[int]] = {}
+        for page, source in enumerate(new_sources, start=1):
+            targets.setdefault(source, []).append(page)
+        # 同一源页的多个旧副本按出现顺序与新副本一一配对（第 j 个旧副本 → 第 j 个新
+        # 副本），新页序里多出的复制页才深拷贝、多出的旧副本丢弃：否则「复制页后再
+        # 切换处理方式」会让每个旧副本各自再展开一遍、区域翻倍。先按对象 id 固化
+        # (区域, 源页)：下一轮会就地改写 page，不能再从 page 反推源页；同一对象若
+        # 重复出现在列表里也只处理一次。
+        pending_copies: dict[int, int] = {}
+        entries: dict[int, tuple[TextRegion, int]] = {}
+        for region in self._regions:
+            if self._manual_regions.get(id(region)) is not region:
+                continue
+            if id(region) in entries:
+                continue
+            if not 1 <= region.page <= len(old_sources):
+                continue  # 旧模板页越界：无法归属源页，丢弃
+            source = old_sources[region.page - 1]
+            entries[id(region)] = (region, source)
+            pending_copies[source] = pending_copies.get(source, 0) + 1
+        kept = list(request_regions)
+        tracked: list[TextRegion] = []
+        placed: dict[int, int] = {}
+        for region, source in entries.values():
+            target_pages = targets.get(source) or []
+            index = placed.get(source, 0)
+            pending_copies[source] -= 1
+            if index >= len(target_pages):
+                continue  # 新页序里该源页已无副本可对应（取消勾选 / 副本减少）：丢弃
+            region.page = target_pages[index]
+            placed[source] = index + 1
+            kept.append(region)
+            tracked.append(region)
+            if pending_copies[source] == 0:
+                # 该源页的旧副本已全部就位：新页序里多出的复制页各带一份深拷贝
+                # （以最后就位的这个旧副本为底）
+                for page in target_pages[index + 1 :]:
+                    clone = copy.deepcopy(region)
+                    clone.page = page
+                    kept.append(clone)
+                    tracked.append(clone)
+        self._manual_regions.clear()
+        self._grid_regions.clear()
+        for region in tracked:
+            self._manual_regions[id(region)] = region
+        return kept
+
     def _apply_document_request(
         self, request: BackgroundRequest, *, notify: bool = False
     ) -> None:
@@ -1529,9 +1617,9 @@ class MainWindow(QMainWindow):
         regions = list(request.regions or [])
         if regions:
             self._sync_detected_roles(regions)
-        self._regions = regions
-        self._manual_regions.clear()
-        self._grid_regions.clear()
+        # 只对请求里的自动区域同步角色；区域列表的保留 / 重建（含手动区域按源页跟随）
+        # 见 _regions_for_document_request，必须在 _doc_template 换成新模板之前调用。
+        self._regions = self._regions_for_document_request(request)
         self._doc_pages = pages
         self._doc_template = request.template
         self._pdf_template = self._overlay_template_for(request, regions)

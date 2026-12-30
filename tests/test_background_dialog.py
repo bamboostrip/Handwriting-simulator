@@ -935,6 +935,169 @@ def test_template_page_list_change_invalidates_grid_and_page_margins(
     win.close()
 
 
+def test_reapplying_same_template_keeps_manual_grid_and_user_regions(
+    qapp, tmp_path
+) -> None:
+    """重新应用同一文档模板不再清空区域；页序 / 处理方式变化时手动区域按源页跟随。"""
+    from dataclasses import replace
+
+    from handwritesim.gui import main_window as mw_mod
+
+    win = mw_mod.MainWindow(out_dir=tmp_path / "out")
+    p1, p2, p3 = [_image(tmp_path / f"p{i}.png") for i in range(1, 4)]
+    # 独立的原始页（与处理后页面路径不同）：切「保留完整底图」时页面路径随之变化，
+    # 才会走 _invalidate_background_grid_state 的真实失效路径
+    r1, r2, r3 = [_image(tmp_path / f"r{i}.png", "gray") for i in range(1, 4)]
+    source = str(tmp_path / "doc.pdf")
+
+    def _template(
+        selected: list[int],
+        *,
+        mode: str = "extract",
+        src: str = source,
+        dpi: float = 200.0,
+    ) -> DocTemplate:
+        return DocTemplate(
+            source=src,
+            pages=[p1, p2, p3],
+            raw_pages=[r1, r2, r3],
+            regions=[_region(1, "自动1"), _region(2, "自动2"), _region(3, "自动3")],
+            selected=selected,
+            mode=mode,
+            dpi=dpi,
+        )
+
+    def _manual_regions() -> list[TextRegion]:
+        return [r for r in win._regions if win._manual_regions.get(id(r)) is r]
+
+    def _auto_regions() -> list[tuple[int, str]]:
+        return [
+            (r.page, r.text)
+            for r in win._regions
+            if win._manual_regions.get(id(r)) is not r
+        ]
+
+    # 首次应用：只有自动区域，手动 / 格线跟踪为空
+    win._apply_background_request(document_request(_template([1, 2, 3])))
+    assert _auto_regions() == [(1, "自动1"), (2, "自动2"), (3, "自动3")]
+    assert len(win._manual_regions) == 0 and len(win._grid_regions) == 0
+    auto_first = win._regions[0]
+    role_count = len(win._roles)
+
+    manual_p1 = TextRegion(x=1, y=2, w=30, h=12, text="手动一", page=1, color="#1f6feb")
+    manual_p2 = TextRegion(x=3, y=4, w=30, h=12, text="手动二", page=2, color="#c62828")
+    for region in (manual_p1, manual_p2):
+        win._regions.append(region)
+        win._manual_regions[id(region)] = region
+    grid_r = TextRegion(x=0, y=0, w=20, h=20, text="", page=1)
+    win._regions.append(grid_r)
+    win._grid_regions[id(grid_r)] = grid_r
+    # 预览图上框选的区域不进入 _manual_regions 跟踪
+    preview_r = TextRegion(x=5, y=5, w=20, h=20, text="预览框选", page=3)
+    win._regions.append(preview_r)
+    # 旧模板页越界的手动区域（防御分支：状态不一致时才出现）
+    stray_r = TextRegion(x=9, y=9, w=10, h=10, text="越界", page=7)
+    win._regions.append(stray_r)
+    win._manual_regions[id(stray_r)] = stray_r
+    # 记住格子基准：页序变化时由既有失效逻辑清掉格线区域
+    win._grid_background_path = win._ui.lineEdit_2.text().strip()
+    # 用户对自动区域的改动：改文字、删条目
+    auto_first.text = "用户改字"
+    win._regions.remove(win._regions[2])
+    before = list(win._regions)
+
+    # a) 什么都不改直接「应用」：四类区域对象身份全部不变
+    win._apply_background_request(document_request(_template([1, 2, 3])))
+    assert len(win._regions) == len(before)
+    assert all(a is b for a, b in zip(win._regions, before))
+    assert win._regions[0] is auto_first and auto_first.text == "用户改字"
+    assert any(r is manual_p2 for r in win._regions)
+    assert any(r is grid_r for r in win._regions)
+    assert any(r is preview_r for r in win._regions)
+    assert any(r is stray_r for r in win._regions)
+    assert len(win._manual_regions) == 3 and len(win._grid_regions) == 1
+    assert win._grid_background_path is not None
+    assert len(win._roles) == role_count  # 角色同步重复调用幂等
+
+    # b) 取消勾选第 2 页：自动区域按请求重映射；手动区域按源页跟随（页 2 的丢弃）；
+    #    格线区域随格子基准失效；未跟踪的预览框选区域按已知限制丢弃
+    win._apply_background_request(document_request(_template([1, 3])))
+    assert _auto_regions() == [(1, "自动1"), (2, "自动3")]
+    assert len(win._manual_regions) == 1
+    assert _manual_regions()[0] is manual_p1 and manual_p1.page == 1
+    assert len(win._grid_regions) == 0 and win._grid_background_path is None
+    assert not any(
+        r is manual_p2 or r is grid_r or r is preview_r or r is stray_r
+        for r in win._regions
+    )
+
+    # d) 调序 [2, 1]：源页 1 成为模板页 2，原页 1 的手动区域 page 跟着变 2
+    win._apply_background_request(document_request(_template([2, 1])))
+    assert _auto_regions() == [(1, "自动2"), (2, "自动1")]
+    assert _manual_regions()[0] is manual_p1 and manual_p1.page == 2
+
+    # c) 复制页 [1, 1]：源页 1 占模板页 1 和 2，第一个沿用原对象，第二个是深拷贝
+    win._apply_background_request(document_request(_template([1, 1])))
+    assert _auto_regions() == [(1, "自动1"), (2, "自动1")]
+    manuals = _manual_regions()
+    assert len(manuals) == 2 and len(win._manual_regions) == 2
+    assert manuals[0] is manual_p1 and manual_p1.page == 1
+    clone = manuals[1]
+    assert clone is not manual_p1 and clone.page == 2
+    assert clone == replace(manual_p1, page=2)
+
+    # e) 同页序只切换处理方式 extract → keep：页面换成原始页（路径变化）→ 格子基准与
+    #    逐页上边距经真实失效路径清空；自动区域清空，手动区域（含复制页）原样保留且
+    #    不翻倍；切回 extract 同样只重建自动区域
+    win._grid_background_path = win._ui.lineEdit_2.text().strip()
+    win._set_page_top_margins([10.0, 20.0])
+    win._apply_background_request(document_request(_template([1, 1], mode="keep")))
+    assert win._doc_pages == [r1, r1]
+    assert win._grid_background_path is None and win._page_top_margins is None
+    assert _auto_regions() == []
+    manuals = _manual_regions()
+    assert len(manuals) == 2 and len(win._manual_regions) == 2
+    assert manuals[0] is manual_p1 and manuals[1] is clone
+    assert (manual_p1.page, clone.page) == (1, 2)
+    win._apply_background_request(document_request(_template([1, 1])))
+    assert win._doc_pages == [p1, p1]
+    assert _auto_regions() == [(1, "自动1"), (2, "自动1")]
+    manuals = _manual_regions()
+    assert len(manuals) == 2 and len(win._manual_regions) == 2
+    assert manuals[0] is manual_p1 and manuals[1] is clone
+    assert (manual_p1.page, clone.page) == (1, 2)
+    # 复制页减少为单页 [1]：源页 1 只剩模板页 1，第一个副本沿用原对象，多余副本丢弃
+    win._apply_background_request(document_request(_template([1])))
+    assert _auto_regions() == [(1, "自动1")]
+    manuals = _manual_regions()
+    assert len(manuals) == 1 and len(win._manual_regions) == 1
+    assert manuals[0] is manual_p1 and manual_p1.page == 1
+    assert not any(r is clone for r in win._regions)
+
+    # f) 换成另一个源文档：手动区域清空（旧行为）
+    other_source = str(tmp_path / "other.pdf")
+    win._apply_background_request(
+        document_request(_template([1, 2, 3], src=other_source))
+    )
+    assert _auto_regions() == [(1, "自动1"), (2, "自动2"), (3, "自动3")]
+    assert len(win._manual_regions) == 0
+    assert not any(r is manual_p1 or r is clone for r in win._regions)
+
+    # g) 同一源文档但 DPI 不同（200 → 300）：视为不同文档，手动区域清空
+    manual_other = TextRegion(x=6, y=7, w=30, h=12, text="另一文档手动", page=2)
+    win._regions.append(manual_other)
+    win._manual_regions[id(manual_other)] = manual_other
+    assert len(win._manual_regions) == 1
+    win._apply_background_request(
+        document_request(_template([1, 2, 3], src=other_source, dpi=300.0))
+    )
+    assert _auto_regions() == [(1, "自动1"), (2, "自动2"), (3, "自动3")]
+    assert len(win._manual_regions) == 0
+    assert not any(r is manual_other for r in win._regions)
+    assert win._background_dpi == 300.0
+    win.close()
+
+
 def test_failed_reload_discards_stale_template_and_rejects_application(
     qapp, tmp_path, monkeypatch
 ) -> None:

@@ -45,8 +45,33 @@ PR #4 的 7 组功能在 main 上**已基本落地**，且 2026-12-17 分流列�
 - 已知保留项（既有问题，非本轮引入，为守零行为变化未动）：`param_spec._read_text_float`（原 `main_window._float_of`）读 `QDoubleSpinBox.text()` 而非 `value()`，非 `.` 小数 locale 下会回退默认值；排版组 placeholder「5/48/36/30」与模型默认值本就不一致。建议另开低优先级 issue。
 - G1 已知限制：无文本层扫描件中密度不足的合法高亮不再擦除——例如两行高亮的第二行只有一两个字（实测 0.47）、密排文字单行（0.49~0.50）；方向是少擦而非误擦，可用手动框选补救；第 2 行 15% 宽以上（≥0.56）即通过。
 
+## 二次独立核实（同日晚，三个只读子代理分域审计）
+
+目的：不沿用第一轮结论，对 PR #4 全部 57 个文件按 `git diff main pr4-remote` 的 **+ 行**重新逐条核对。main 基线 `8cfb7ff`（813 passed / 2 skipped），PR #4 head 未变（`b005607`）。
+
+| 域 | 结论 |
+| --- | --- |
+| 小 / 中文件（app / cli / workers / about / updater / paper / net / engine / models / doc_render / spec / pyproject / guide） | + 行全部为已拒绝项（OpenCV、`fixed_advance`、钥匙串）、已重做项（PySide6、协作取消、DPI、`render_pages`）或 main 超集；无新发现 |
+| engine_fast / pdf_overlay / param_spec / paper / updater / net / cli | 除已知项外无新发现；PR #4 两处自身缺陷（`_MIN_COVERAGE` 死常量、区域内混排 union 丢颜色）main 已修 |
+| background_dialog / main_window | 15 项差异：12 项为 main 有意取舍或低价值 UX；**3 项需处置（N1–N3）** |
+| manual_region_dialog / ui / widgets / theme / tests | 控件与方法集完全一致，token 37 键 / QSS 占位符 34 个相同；**2 项小差距（N4–N5）**，A1 同 N1；PR #4 测试语义 main 已覆盖，仅 2 处「已实现、缺测试」（N6） |
+
+### 新发现与处置
+
+| # | 差距 | PR #4 证据 | main 现状 | 处置 |
+| --- | --- | --- | --- | --- |
+| N1 | 重新应用同一文档模板时丢失手动框选 / 格线生成 / 预览框选区域 | 手动标注存模板页 `manual` 字段，随勾选 / 排序 / 复制走（background_dialog.py:1246-1329） | `_apply_document_request` 无条件 `_regions = 自动区域` 并清空跟踪（main_window.py:1532-1534）；用户画完框再打开窗口点「应用」即全丢 | **本轮落地**：同文档同页序同 mode 原样保留（区域列表整体不动）；页序 / mode 变化时手动区域按「旧模板页 → 源页 → 新模板页」跟随（取消勾选页丢弃、复制页各带一份）；格线区域仍随格子基准失效（既有设计）；已知限制：页序变化时未跟踪的预览框选区域仍丢弃 |
+| N2 | 渲染页磁盘清单缓存（`sha1(路径\|mtime\|大小\|dpi)` + `pages.json`，跨会话命中） | background_dialog.py:841-929 | 仅对话框实例内 `_templates` 字典 + 主窗口 `_doc_template`，换文档 / 重启后重渲染 | **暂缓**：main 的 worker 渲染 + 识别一体，缓存需连带持久化 regions 并按识别算法版本失效（否则 G1 这类检测改进会被旧缓存吞掉）；与 G4 同属「有大文档卡顿反馈再做」 |
+| N3 | 手动框选允许空文本框（先排版后填字） | background_dialog.py:562、1283 | `ManualRegionDialog` 本身允许空文本，MainWindow 层 `if not text: continue` + 「请至少在其中一个框内填写文字」拒绝（main_window.py:930-933、959-961） | **待产品确认**：预览框选路径已支持空占位区域（指南「不输正文也能先看纯背景」），手动框选拒收不一致；改动约 5 行 |
+| N4 | 区域列表项显示「前 12 字预览…」而非仅 `N 字` | main_window.py:718-721 | `:1093` 显示 `{len(text)}字` | 可做（3 行），UX 改进 |
+| N5 | 窗口图标 `QIcon(path)` 直接加载多档位 ICO，按 DPR 选档 | ui.py:69 | `icon.addPixmap(QPixmap(path))` 只喂一张（ui.py:486-488） | 可做（1 行），需先确认 ICO 含多档位 |
+| N6 | 「已实现、缺测试」：`_page_top_margin` 越界回退单值；`ManualRegionDialog._fit_to_view / _auto_fit` 整页适应 | test_page_top_margin_helper、test_dialog_fits_page_into_view | 行为在，无直接断言 | 可补 2 个用例 |
+| N7 | 使用指南未提「笔画抗锯齿 / PDF 叠加保留半透明边缘」 | guide_dialog.py:27 | 功能已实现（README:111 已写） | 文档补一句 |
+| — | 可忽略（main 有意取舍或低价值）：背景摘要显示尺寸 + 路径 tooltip、多页列表显示 W×H、350ms 防抖自动加载、空文件 / 零页友好提示、首次打开定位「内置素材」、生成区域前预估数量、对话框内「清除本页标注」按钮、导入分流容忍策略、手动横线行高取识别结果、「背景未就绪」提示、路径框 placeholder、手改上边距后改回校准值自动恢复逐页列表 | | | 不做 |
+
 ## 建议后续
 
 1. PR #4 可评论链接本文后关闭（状态：已被 main 按需吸收，剩余项均为有意暂缓 / 拒绝）。
-2. G3 / G4 由用户反馈触发；G2 需先收集识别失败样例。
-3. 「已知保留项」两条可开 issue 跟进。
+2. G3 / G4 / N2 由用户反馈触发；G2 需先收集识别失败样例。
+3. N3 待产品确认；N4 / N5 / N6 / N7 为低成本小改，可随手做。
+4. 「已知保留项」两条可开 issue 跟进。
