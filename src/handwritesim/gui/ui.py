@@ -14,6 +14,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.paths import bundled_sdt_pack_path
 from .collapsible import CollapsibleSection
+from .geometry import (
+    Rect,
+    SelectionGeometry,
+    display_area,
+    display_geometry,
+    effective_dpr,
+    map_to_source,
+    rect_to_widget,
+    source_to_widget_scale,
+)
 from .resources import resource_path
 from .theme import (  # noqa: F401 - 按原路径重新导出，保持调用方不变
     _DARK_QSS,
@@ -66,6 +76,18 @@ class NoWheelComboBox(QtWidgets.QComboBox):
         event.ignore()
 
 
+def _rect_tuple(rect: QtCore.QRect) -> Rect:
+    """QRect -> (left, top, right, bottom)（闭区间，直接对应 x1 / y1 / x2 / y2）。"""
+    return (rect.left(), rect.top(), rect.right(), rect.bottom())
+
+
+def _rect_from_tuple(rect: Rect) -> QtCore.QRect:
+    """(left, top, right, bottom) -> QRect（两角点构造，含端点，与原语义一致）。"""
+    return QtCore.QRect(
+        QtCore.QPoint(rect[0], rect[1]), QtCore.QPoint(rect[2], rect[3])
+    )
+
+
 class PreviewLabel(QtWidgets.QLabel):
     """预览区：保持宽高比缩放，随窗口尺寸自适应；支持框选文字区域。
 
@@ -91,6 +113,7 @@ class PreviewLabel(QtWidgets.QLabel):
         self._adjust: str | None = None                # move / tl / tr / bl / br / l / r / t / b
         self._press_pos: QtCore.QPoint | None = None   # 按下位置（控件坐标）
         self._press_rect: QtCore.QRect | None = None   # 按下时编辑框（控件坐标）
+        self._geometry = SelectionGeometry()           # 命中 / 拖动缩放纯算法（容差 8、最小 4px）
         self._screen_hooked = False                    # 已挂接跨屏 DPR 变化监听
         # 无按键移动也接收 move 事件，用于边缘/四角的光标提示
         self.setMouseTracking(True)
@@ -128,22 +151,15 @@ class PreviewLabel(QtWidgets.QLabel):
         geo = self._display_geometry()
         if geo is None:
             return self.rect()
-        dw, dh, ox, oy = geo
-        return QtCore.QRect(
-            round(ox), round(oy), max(1, round(dw)), max(1, round(dh))
-        )
+        return _rect_from_tuple(display_area(geo))
 
     def _rect_to_widget(self, source_rect: QtCore.QRect) -> QtCore.QRect:
         """预览图坐标矩形 -> 控件坐标矩形。"""
         geo = self._display_geometry()
         if geo is None or self._source is None or self._source.isNull():
             return QtCore.QRect(source_rect)
-        k = geo[0] / max(1, self._source.width())
-        return QtCore.QRect(
-            round(geo[2] + source_rect.x() * k),
-            round(geo[3] + source_rect.y() * k),
-            max(1, round(source_rect.width() * k)),
-            max(1, round(source_rect.height() * k)),
+        return _rect_from_tuple(
+            rect_to_widget(_rect_tuple(source_rect), geo, self._source.width())
         )
 
     def begin_region_edit(self, source_rect: QtCore.QRect) -> None:
@@ -176,36 +192,12 @@ class PreviewLabel(QtWidgets.QLabel):
             self.region_edit_cancelled.emit()
 
     def _hit_zone(self, pos: QtCore.QPoint) -> str:
-        """判断控件坐标命中编辑框的部位：角/边/内部/外部。"""
+        """判断控件坐标命中编辑框的部位：角/边/内部/外部（算法见 geometry.SelectionGeometry.zone）。"""
         if self._rubber is None or not self._rubber.isVisible():
             return "outside"
-        r = self._rubber.geometry()
-        m = 8  # 边缘命中容差（逻辑像素）
-        near_l = abs(pos.x() - r.left()) <= m
-        near_r = abs(pos.x() - r.right()) <= m
-        near_t = abs(pos.y() - r.top()) <= m
-        near_b = abs(pos.y() - r.bottom()) <= m
-        in_v = r.top() <= pos.y() <= r.bottom()
-        in_h = r.left() <= pos.x() <= r.right()
-        if near_l and near_t:
-            return "tl"
-        if near_r and near_t:
-            return "tr"
-        if near_l and near_b:
-            return "bl"
-        if near_r and near_b:
-            return "br"
-        if near_l and in_v:
-            return "l"
-        if near_r and in_v:
-            return "r"
-        if near_t and in_h:
-            return "t"
-        if near_b and in_h:
-            return "b"
-        if r.contains(pos):
-            return "move"
-        return "outside"
+        return self._geometry.zone(
+            (pos.x(), pos.y()), _rect_tuple(self._rubber.geometry())
+        )
 
     _ZONE_CURSORS = {
         "tl": QtCore.Qt.CursorShape.SizeFDiagCursor,
@@ -235,42 +227,19 @@ class PreviewLabel(QtWidgets.QLabel):
         self.setCursor(self._ZONE_CURSORS[zone])
 
     def _apply_adjust(self, pos: QtCore.QPoint) -> None:
-        """按当前调整部位更新编辑框几何（限制在显示区内）。"""
+        """按当前调整部位更新编辑框几何（限制在显示区内；算法见 geometry.SelectionGeometry.adjust）。"""
         if self._rubber is None or self._press_rect is None or self._press_pos is None:
             return
-        area = self._display_area()
-        p = QtCore.QPoint(
-            max(area.left(), min(pos.x(), area.right())),
-            max(area.top(), min(pos.y(), area.bottom())),
+        area = _rect_tuple(self._display_area())
+        new = self._geometry.adjust(
+            self._adjust or "",
+            _rect_tuple(self._press_rect),
+            (self._press_pos.x(), self._press_pos.y()),
+            (pos.x(), pos.y()),
+            area,
         )
-        if self._adjust == "move":
-            dx = p.x() - self._press_pos.x()
-            dy = p.y() - self._press_pos.y()
-            r = QtCore.QRect(self._press_rect)
-            r.translate(dx, dy)
-            r.moveLeft(max(area.left(), min(r.left(), area.right() - r.width() + 1)))
-            r.moveTop(max(area.top(), min(r.top(), area.bottom() - r.height() + 1)))
-            self._rubber.setGeometry(r)
-            return
-        l = self._press_rect.left()
-        t = self._press_rect.top()
-        rr = self._press_rect.right()
-        b = self._press_rect.bottom()
-        if "l" in self._adjust:
-            l = p.x()
-        if "r" in self._adjust:
-            rr = p.x()
-        if "t" in self._adjust:
-            t = p.y()
-        if "b" in self._adjust:
-            b = p.y()
-        new = QtCore.QRect(
-            QtCore.QPoint(min(l, rr), min(t, b)),
-            QtCore.QPoint(max(l, rr), max(t, b)),
-        )
-        # 过小的增量直接忽略，保持上一几何
-        if new.width() >= 4 and new.height() >= 4:
-            self._rubber.setGeometry(new)
+        if new is not None:  # 过小的增量被忽略：保持上一几何
+            self._rubber.setGeometry(_rect_from_tuple(new))
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() == QtCore.Qt.Key.Key_Escape and self._edit_rect is not None:
@@ -288,15 +257,16 @@ class PreviewLabel(QtWidgets.QLabel):
         """显示位图的逻辑几何 (宽, 高, x偏移, y偏移)；尚未就绪返回 None。"""
         if self._disp is None or self._disp.isNull():
             return None
-        dpr = self._disp.devicePixelRatio()
-        if dpr <= 0:
-            dpr = 1.0
-        dw = self._disp.width() / dpr
-        dh = self._disp.height() / dpr
-        return dw, dh, (self.width() - dw) / 2.0, (self.height() - dh) / 2.0
+        return display_geometry(
+            self._disp.width(),
+            self._disp.height(),
+            self._disp.devicePixelRatio(),
+            self.width(),
+            self.height(),
+        )
 
     def _map_to_source(self, pos: QtCore.QPoint) -> QtCore.QPoint:
-        """控件坐标 -> 预览图像素坐标（钳制在图内）。
+        """控件坐标 -> 预览图像素坐标（钳制在图内；算法见 geometry.map_to_source）。
 
         按实际显示位图的逻辑尺寸线性换算：显示位图与源位图的
         devicePixelRatio 相同，直接用原始像素宽高相除即可，
@@ -304,19 +274,12 @@ class PreviewLabel(QtWidgets.QLabel):
         """
         if self._source is None or self._source.isNull():
             return QtCore.QPoint(0, 0)
-        geo = self._display_geometry()
-        if geo is None:
-            # 尚未完成首次缩放：退化为整控件映射
-            lw = max(1, self.width())
-            lh = max(1, self.height())
-            x = round(pos.x() * self._source.width() / lw)
-            y = round(pos.y() * self._source.height() / lh)
-        else:
-            dw, dh, ox, oy = geo
-            x = round((pos.x() - ox) * self._source.width() / dw)
-            y = round((pos.y() - oy) * self._source.height() / dh)
-        x = max(0, min(x, self._source.width() - 1))
-        y = max(0, min(y, self._source.height() - 1))
+        x, y = map_to_source(
+            (pos.x(), pos.y()),
+            (self._source.width(), self._source.height()),
+            self._display_geometry(),  # None 时退化为整控件映射
+            (self.width(), self.height()),
+        )
         return QtCore.QPoint(x, y)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -476,12 +439,11 @@ class PreviewLabel(QtWidgets.QLabel):
         """
         if self._source is None or self._source.isNull():
             return pm
-        dpr = pm.devicePixelRatio()
-        if dpr <= 0:
-            dpr = 1.0
         # 源图坐标 -> 显示逻辑坐标的缩放比：带 DPR 的 QPixmap 上 QPainter 会
         # 再隐式乘 DPR，因此这里必须用逻辑宽度，否则 DPR≠1 时叠加框被放大。
-        k = (pm.width() / dpr) / max(1, self._source.width())
+        k = source_to_widget_scale(
+            pm.width() / effective_dpr(pm.devicePixelRatio()), self._source.width()
+        )
         painter = QtGui.QPainter(pm)
         overlay = QtGui.QColor(token("overlay"))
         pen = QtGui.QPen(overlay, max(1.0, 2.0 / k), QtCore.Qt.PenStyle.DashLine)
