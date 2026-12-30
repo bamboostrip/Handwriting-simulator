@@ -140,9 +140,44 @@ class BoundingBox:
         )
 
 
+# 未盖住文字的高亮框允许的最低填充率：**有高亮像素的行**上的像素密度
+# （见 _highlight_fill_ratio），阈值 0.55。
+# 阈值依据：荧光笔是整条色带——空白处实测 ≥0.90，盖住稀疏文字后 ≈0.78~0.91；
+# 而镂空的金色 logo / 彩色校徽 / 横幅式框线图形每一行都只有边缘像素，密度仅
+# 0.05~0.30。取 PR #4 的 0.55：比图形高约一倍、比真实色带低约 0.3，两侧留足余量。
+# 注意它只用于**未确认盖住文字**的框：密集文字会把合法高亮的填充率压到 0.49
+# （见 test_dense_text_highlight_survives_detection），那类框必须靠文字覆盖放行。
+HIGHLIGHT_MIN_FILL_RATIO = 0.55
+
+
+def _highlight_fill_ratio(mask: np.ndarray, box: BoundingBox) -> float:
+    """高亮框内**有高亮像素的行**上的像素密度（0~1）。"""
+    # 为什么要看填充率：logo/校徽是**镂空或不规则**的色块，外接矩形里大半是留白；
+    # 高亮则是覆盖文字的实心宽带。紧凑色块靠宽高比（≥2.8）就能排除，但横幅式
+    # logo、带框线的装饰条等**宽扁的镂空图形**宽高比与行带无异，只有填充率能把
+    # 它们和真正的高亮带区分开。实心色块（含实心 logo）填充率为 1，不归它管——
+    # 那是宽高比 / 文字覆盖判定的职责。
+    #
+    # 为什么分母只数「有内容的行」：_detect_highlight_boxes_raw 返回的是
+    # merge_close_boxes 合并后的段落框，无文本层扫描件里多行同色高亮会合成一框，
+    # 行间留白若进分母，3 行色带、pitch 65px 的段落密度只有 ≈0.44，会被误拒
+    # （HEAD 凭行带形状是保留的）。只数有色带的行后：多行高亮 ≈0.78~1.0 通过；
+    # 框线图形左右边贯穿每一行、每一行都「有内容」但像素稀疏，仍被拒；单条色带
+    # 每一行都有内容，结果与按整框面积计算完全相同。
+    sub = mask[box.min_y:box.max_y + 1, box.min_x:box.max_x + 1]
+    if sub.size == 0:
+        return 0.0
+    active_rows = int(np.count_nonzero(sub.any(axis=1)))
+    if active_rows == 0:
+        return 0.0
+    return float(np.count_nonzero(sub)) / float(active_rows * sub.shape[1])
+
+
 def detect_highlight_boxes(
     img: Image.Image | np.ndarray,
     text_boxes: Sequence[tuple[float, float, float, float]] | None = None,
+    *,
+    min_fill_ratio: float = 0.0,
 ) -> list[BoundingBox]:
     """检测图像中的高亮区域包围盒（8 邻域连通 + 噪声过滤 + 相邻合并）。
 
@@ -150,11 +185,30 @@ def detect_highlight_boxes(
     **盖住了至少一个字符**或**呈行带形状**的高亮块：荧光笔的作用是标记文字，
     而版面里的金色 logo、彩色校徽/印章同样是高饱和浅色块，仅靠颜色无法区分，
     否则会被当成高亮整块擦白，导致导出的 PDF 底图里图案凭空消失。
+
+    ``min_fill_ratio`` > 0 时，再要求**未能确认盖住文字**的框（``text_boxes``
+    为 None 时的全部框；否则为没盖住任何字符、仅凭行带形状留下的框）填充率
+    不低于该值，以排除宽扁的镂空图形（见 ``_highlight_fill_ratio``）。盖住了
+    文字的框不做此检查：密集文字会把填充率压到 0.5 以下，而那正是荧光笔的
+    本职用法。默认 0.0 即不过滤，保持旧 API 行为；生产链路传
+    ``HIGHLIGHT_MIN_FILL_RATIO``。
     """
-    boxes = _detect_highlight_boxes_raw(img)
-    if text_boxes is None:
-        return boxes
-    arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+    arr: np.ndarray
+    boxes: list[BoundingBox]
+    mask: np.ndarray | None = None
+    if min_fill_ratio > 0.0:
+        arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+        # 整页掩码只算这一次，并传给 _raw 复用（300 DPI 一页约 8.7M 像素）
+        mask = _highlight_mask(arr)
+        boxes = _detect_highlight_boxes_raw(img, mask=mask)
+        if text_boxes is None:
+            # 没有文字信息可核对，全部框都按填充率过滤
+            return [b for b in boxes if _highlight_fill_ratio(mask, b) >= min_fill_ratio]
+    else:
+        boxes = _detect_highlight_boxes_raw(img)
+        if text_boxes is None:
+            return boxes
+        arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     page_height = arr.shape[0]
     if text_boxes:
         tx = np.asarray(text_boxes, dtype=np.float64)
@@ -176,19 +230,32 @@ def detect_highlight_boxes(
         #    logo / 徽标 / 插图是紧凑色块，用宽高比与页高占比排除。
         width = box.width()
         height = box.height()
-        if height > 0 and width / height >= 2.8 and height <= page_height * 0.15:
-            kept.append(box)
+        if not (height > 0 and width / height >= 2.8 and height <= page_height * 0.15):
+            continue
+        # 3) 行带形状还不够：横幅式 logo、带框线的装饰条等宽扁镂空图形宽高比与
+        #    行带无异，再用填充率排除（min_fill_ratio 默认 0.0 即跳过）。
+        if mask is not None and _highlight_fill_ratio(mask, box) < min_fill_ratio:
+            continue
+        kept.append(box)
     return kept
 
 
-def _detect_highlight_boxes_raw(img: Image.Image | np.ndarray) -> list[BoundingBox]:
-    """纯颜色/形状检测（不做文字覆盖判定），供内部与测试使用。"""
+def _detect_highlight_boxes_raw(
+    img: Image.Image | np.ndarray,
+    *,
+    mask: np.ndarray | None = None,
+) -> list[BoundingBox]:
+    """纯颜色/形状检测（不做文字覆盖判定），供内部与测试使用。
+
+    ``mask`` 可传入调用方已算好的整页高亮掩码以避免重复计算；默认 None 时内部计算。
+    """
     arr = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
     height, width = arr.shape[:2]
     if width == 0 or height == 0:
         return []
 
-    mask = _highlight_mask(arr)
+    if mask is None:
+        mask = _highlight_mask(arr)
 
     # scipy 8 邻域连通域标记
     from scipy import ndimage
@@ -1308,6 +1375,9 @@ def pdf_to_images_with_regions(
             )
 
             # 4. 高亮色块分区：按文字覆盖/行带形状排除彩色 logo、校徽等紧凑图形；
+            #    未盖住文字的框再加填充率过滤（HIGHLIGHT_MIN_FILL_RATIO），排除
+            #    宽高比与行带无异的宽扁镂空图形——图片型/扫描 PDF 没有文本层时
+            #    page_chars 为空，全部框都只能靠形状与填充率判定，这层尤其重要。
             #    表内框不整框擦白（保表格线）、不生成区域，其残留高亮由
             #    erase_highlight_boxes 按检测框邻域一并清除。
             #    先按表格分流再换行合并：表内对角相邻的单元格高亮天然满足
@@ -1317,6 +1387,7 @@ def pdf_to_images_with_regions(
             highlight_boxes = detect_highlight_boxes(
                 arr,
                 [(c.min_x, c.min_y, c.max_x, c.max_y) for c in page_chars],
+                min_fill_ratio=HIGHLIGHT_MIN_FILL_RATIO,
             )
             _in_table, normal_boxes = _partition_highlight_boxes(
                 highlight_boxes, table_result.outer_rects

@@ -16,6 +16,7 @@ from PIL import Image
 from handwritesim.core.doc_render import (
     BoundingBox,
     ExtractedChar,
+    _detect_highlight_boxes_raw,
     classify_highlight_color,
     combine_page_regions,
     combine_page_regions_with_role_map,
@@ -145,6 +146,145 @@ def test_dense_text_highlight_survives_detection() -> None:
     boxes = detect_highlight_boxes(Image.fromarray(arr), text_boxes)
     assert len(boxes) == 1
     assert (boxes[0].min_x, boxes[0].min_y, boxes[0].max_x, boxes[0].max_y) == (50, 60, 149, 89)
+
+
+def _hollow_rect(arr: np.ndarray, y0: int, y1: int, x0: int, x1: int, rgb, ring: int = 5) -> None:
+    """画一个镂空矩形（上下边 + 左右边，内部留白），模拟横幅式 logo / 带框线的装饰条。
+
+    这类图形宽高比与高亮行带无异，但外接矩形大半留白：左右边贯穿每一行，
+    每一行都「有内容」却只有两侧 2*ring 像素，按行密度仅 0.05~0.3；
+    只有填充率能把它们和真正的色带（≥0.78）区分开。
+    """
+    arr[y0:y1, x0:x1] = rgb
+    arr[y0 + ring:y1 - ring, x0 + ring:x1 - ring] = 255
+
+
+def test_fill_ratio_rejects_wide_hollow_graphic_without_text_boxes() -> None:
+    """text_boxes=None 路径：宽扁镂空图形被填充率过滤，真正的高亮带（内含深色文字像素）保留。"""
+    arr = np.full((600, 400, 3), 255, dtype=np.uint8)
+    # 宽扁镂空横幅 300x50（填充率 ≈0.23），宽高比 6 与行带无异
+    _hollow_rect(arr, 40, 90, 50, 350, (30, 100, 200))
+    # 真实高亮带 200x30，内有稀疏深色文字像素（填充率 ≈0.79）
+    arr[200:230, 50:250] = (255, 255, 0)
+    for x in range(60, 240, 20):
+        arr[208:222, x:x + 10] = 0
+    img = Image.fromarray(arr)
+
+    kept = detect_highlight_boxes(img, None, min_fill_ratio=0.55)
+    assert len(kept) == 1, f"只应保留真实高亮带，实际 {kept}"
+    assert (kept[0].min_x, kept[0].min_y, kept[0].max_x, kept[0].max_y) == (50, 200, 249, 229)
+    assert kept[0].highlight == "yellow"
+
+    # 默认不传阈值时保持旧行为：镂空横幅仍被检出
+    assert len(detect_highlight_boxes(img)) == 2
+
+
+def test_fill_ratio_cannot_reject_solid_block_but_aspect_ratio_does() -> None:
+    """实心色块填充率为 1，填充率过滤在逻辑上拒绝不了它；紧凑实心块靠行带宽高比排除。"""
+    arr = np.full((200, 200, 3), 255, dtype=np.uint8)
+    arr[50:90, 50:90] = (255, 255, 0)  # 40x40 实心黄块（模拟实心 logo / 校徽）
+    img = Image.fromarray(arr)
+
+    # None 路径只看填充率：实心块填充率 1.0，仍被检出
+    assert len(detect_highlight_boxes(img, None, min_fill_ratio=0.55)) == 1
+    # 给出文字框列表（可为空）后走行带形状判定：宽高比 1.0 < 2.8 被排除
+    assert detect_highlight_boxes(img, [], min_fill_ratio=0.55) == []
+
+
+def test_fill_ratio_skips_text_covered_boxes_and_rejects_uncovered_hollow_graphic() -> None:
+    """有文字信息时：盖住文字的框（哪怕填充率仅 0.49）不做填充率检查；
+    未盖住文字的宽扁镂空图形被填充率排除；未盖住文字的实心空白高亮带保留。
+    这是与 PR #4 原实现（对所有框一律过滤）的关键差异。
+    """
+    arr = np.full((300, 400, 3), 255, dtype=np.uint8)
+    # 密集文字高亮 100x30：填充率 ≈0.49 < 0.55，但每个文字块都在框内
+    arr[60:90, 50:150] = (255, 255, 0)
+    text_boxes = []
+    for y in range(63, 88, 7):
+        for x in range(53, 148, 9):
+            arr[y:y + 5, x:x + 7] = 0
+            text_boxes.append((float(x), float(y), float(x + 7), float(y + 5)))
+    # 宽扁镂空横幅 350x40（填充率 ≈0.27），宽高比 8.75、高度 ≤ 页高 15%，能过行带形状
+    _hollow_rect(arr, 200, 240, 20, 370, (30, 100, 200))
+    # 空白处的实心高亮带 200x30（填充率 1.0），未盖住任何文字
+    arr[250:280, 20:220] = (0, 255, 255)
+    img = Image.fromarray(arr)
+
+    kept = detect_highlight_boxes(img, text_boxes, min_fill_ratio=0.55)
+    assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
+        (50, 60, 149, 89, "yellow"),    # 盖住文字 → 不看填充率
+        (20, 250, 219, 279, "cyan"),    # 未盖住文字 → 行带形状 + 填充率均通过
+    ], f"实际 {kept}"
+    # 默认不传阈值：镂空横幅凭行带形状漏过
+    assert len(detect_highlight_boxes(img, text_boxes)) == 3
+
+
+def test_fill_ratio_default_zero_preserves_legacy_results() -> None:
+    """回归（差分对照，非恒真）：min_fill_ratio 默认/0.0 与 HEAD 行为逐框一致。
+
+    HEAD 的 None 路径直接返回 _detect_highlight_boxes_raw；[] 路径在其上只做
+    行带形状过滤。夹具里特意放一个 40x40 实心块，让 [] 路径确实比 raw 少一框。
+    """
+    arr = np.full((600, 400, 3), 255, dtype=np.uint8)
+    _hollow_rect(arr, 40, 90, 50, 350, (30, 100, 200))
+    arr[200:230, 50:250] = (255, 255, 0)
+    for x in range(60, 240, 20):
+        arr[208:222, x:x + 10] = 0
+    arr[400:430, 50:150] = (0, 255, 255)
+    arr[500:540, 50:90] = (255, 255, 0)  # 40x40 实心块：仅凭宽高比被 [] 路径排除
+    img = Image.fromarray(arr)
+
+    raw = _detect_highlight_boxes_raw(img)
+    page_height = arr.shape[0]
+    head_list_path = [
+        b for b in raw
+        if b.height() > 0 and b.width() / b.height() >= 2.8 and b.height() <= page_height * 0.15
+    ]
+    assert len(raw) == 4 and len(head_list_path) == 3, "夹具必须让两条 HEAD 路径结果不同"
+
+    assert detect_highlight_boxes(img) == raw
+    assert detect_highlight_boxes(img, None, min_fill_ratio=0.0) == raw
+    assert detect_highlight_boxes(img, []) == head_list_path
+    assert detect_highlight_boxes(img, [], min_fill_ratio=0.0) == head_list_path
+
+
+def test_fill_ratio_rejects_outline_graphic_with_blank_interior() -> None:
+    """按「有内容的行」计密度后，框线图形（上下边 + 左右边、中间整片空白）仍必须被拒：
+    左右边贯穿每一行，每一行都算「有内容」，但每行只有两侧 10px，密度 ≈0.15。
+    这是新公式与「把空白行剔出分母」之间必须守住的边界。"""
+    arr = np.full((600, 400, 3), 255, dtype=np.uint8)
+    _hollow_rect(arr, 100, 180, 50, 350, (30, 100, 200))  # 300x80 框线，内部 70x290 整片空白
+    arr[400:430, 50:250] = (255, 255, 0)  # 真实高亮带 200x30
+    img = Image.fromarray(arr)
+
+    kept = detect_highlight_boxes(img, [], min_fill_ratio=0.55)
+    assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
+        (50, 400, 249, 429, "yellow"),
+    ], f"框线图形不应凭行带形状漏过，实际 {kept}"
+    # 默认不传阈值：框线凭宽高比 3.75、高度 80 ≤ 页高 15%（90）漏过
+    assert len(detect_highlight_boxes(img, [])) == 2
+
+
+def test_fill_ratio_keeps_multiline_highlight_without_text_layer() -> None:
+    """回归（reviewer 发现）：无文本层扫描件里 3 行同色高亮被 merge_close_boxes 合成
+    一个段落框，行间留白不能进填充率分母——否则合并框填充率 ≈0.44 < 0.55 被误拒，
+    而 HEAD 凭行带形状是保留的。
+    """
+    arr = np.full((2000, 600, 3), 255, dtype=np.uint8)
+    for top in (200, 265, 330):  # 3 行色带 30px、pitch 65px → 合并框 500x160
+        arr[top:top + 30, 50:550] = (255, 255, 0)
+        for x in range(60, 540, 20):  # 扫描件里被高亮的文字是栅格化的深色像素
+            arr[top + 8:top + 22, x:x + 10] = 0
+    img = Image.fromarray(arr)
+
+    # HEAD 行为参考：凭行带形状（宽高比 3.1、高度 ≤ 页高 15%）整段保留
+    legacy = detect_highlight_boxes(img, [])
+    assert [(b.min_x, b.min_y, b.max_x, b.max_y) for b in legacy] == [(50, 200, 549, 359)]
+
+    kept = detect_highlight_boxes(img, [], min_fill_ratio=0.55)
+    assert [(b.min_x, b.min_y, b.max_x, b.max_y, b.highlight) for b in kept] == [
+        (50, 200, 549, 359, "yellow"),
+    ], f"多行高亮合并框不应因行间留白被填充率误拒，实际 {kept}"
 
 
 def test_erase_highlight_boxes_scopes_residual_cleanup() -> None:
