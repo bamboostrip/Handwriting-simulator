@@ -334,3 +334,53 @@ def test_overlay_pdf_smask_has_semitransparent_edges_with_real_ink_color(tmp_pat
     solid = alpha == 255
     assert solid.any() and np.all(rgb[solid] == np.array([20, 40, 200]))
     assert np.all(rgb[alpha == 0] == 0)
+
+
+# ---------------------------------------------------------------------------
+# SDT 轨迹：胶囊按 1px 盒式滤波写覆盖率（uint8 覆盖层），antialias 关闭时仍为硬边 bool
+# ---------------------------------------------------------------------------
+_SDT_TEXT = "永国中一手写模拟"
+_BUNDLED = Path(__file__).resolve().parents[1] / "assets" / "sdt_trajectories.zip"
+
+
+def _sdt_params(tmp_path: Path, *, antialias: bool, **overrides) -> tuple[HandwritingParams, np.ndarray]:
+    if not _BUNDLED.is_file():
+        pytest.skip("缺少内置 SDT 轨迹包")
+    from handwritesim.core.sdt import open_for_params
+
+    params, bg = _params(tmp_path, _SDT_TEXT, antialias=antialias, sdt_enabled=True, sdt_pack_path="", **overrides)
+    store = open_for_params(params)
+    assert store is not None and all(store.contains(ch) for ch in _SDT_TEXT), "测试文字须全部被轨迹包覆盖"
+    return params, bg
+
+
+def test_sdt_strokes_get_partial_edges_only_with_antialias(tmp_path: Path) -> None:
+    """SDT 笔画随 antialias 开关：关闭时整页只有底色与墨色，开启时有半透明边缘；同 seed 确定。"""
+    for antialias, check in ((False, _is_binary_page), (True, _has_partial)):
+        params, bg = _sdt_params(tmp_path, antialias=antialias)
+        a = HandwritingEngine(seed=6).render_preview(params)
+        b = HandwritingEngine(seed=6).render_preview(params)
+        assert np.array_equal(np.asarray(a), np.asarray(b)), f"antialias={antialias} 同 seed 应确定"
+        assert check(a, bg, (0, 0, 0)), f"antialias={antialias}"
+        # 确实走了 SDT：关闭 SDT（字体回退）的渲染必须不同
+        font_only, _ = _params(tmp_path, _SDT_TEXT, antialias=antialias, sdt_enabled=False)
+        assert not np.array_equal(np.asarray(a), np.asarray(HandwritingEngine(seed=6).render_preview(font_only)))
+
+
+def test_sdt_grid_and_mixed_paths_get_partial_edges(tmp_path: Path) -> None:
+    """格子单层路径与混排分层路径的 SDT 覆盖层同样按 antialias 选 dtype（曾漏改格子路径）。"""
+    from handwritesim.core.models import HandwritingRole
+
+    for antialias, check in ((False, _is_binary_page), (True, _has_partial)):
+        grid, bg = _sdt_params(tmp_path, antialias=antialias,
+                               grid=GridLayout(x0=10, y0=10, cell_w=55, cell_h=55, row_step=55, cols=4, rows=2))
+        page = HandwritingEngine(seed=6).render_preview(grid)
+        assert check(page, bg, (0, 0, 0)), f"grid antialias={antialias}"
+        mixed, _ = _sdt_params(tmp_path, antialias=antialias, paragraphs=[
+            Paragraph(runs=[TextRun(text=_SDT_TEXT[:4], role_id=2)]),
+        ], roles=[HandwritingRole(id=2, color="#cc0000")])
+        arr = np.asarray(HandwritingEngine(seed=6).render_preview(mixed))
+        solid = np.all(arr == (204, 0, 0), axis=2)
+        other = ~np.all(arr == bg, axis=2) & ~solid
+        assert solid.any()
+        assert (other.any() if antialias else not other.any()), f"mixed antialias={antialias}"

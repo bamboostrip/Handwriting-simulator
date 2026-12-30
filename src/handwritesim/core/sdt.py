@@ -244,7 +244,16 @@ def draw_capsule(
     by: float,
     radius: float,
 ) -> None:
-    """把以 a-b 为轴线、半径 r 的胶囊置入 bool mask（点按像素中心 ch+0.5 判定）。"""
+    """把以 a-b 为轴线、半径 r 的胶囊并入 ``mask``（就地修改）。
+
+    - ``mask`` 为 **bool**：按像素中心（``+0.5``）做硬判定 ``dist <= r``，与旧版逐像素一致；
+    - ``mask`` 为 **uint8**：按 1 像素盒式滤波写入覆盖率 ``(r + 0.5 - dist) * 255``（钳制到
+      0..255），笔画边缘得到一圈半透明过渡。同一像素被多个胶囊覆盖时取**最大值**——
+      相邻笔段的圆头在关节处必然重叠，取 max 才能保持笔画粗细均匀（over 合成会让
+      每个关节出现一圈更深的环）。
+
+    包围盒按 ``± r + 0.5`` 取整，恰好覆盖所有覆盖率 > 0 的像素中心。
+    """
     height, width = mask.shape[:2]
     r = float(radius)
     if width == 0 or height == 0 or not math.isfinite(r):
@@ -268,8 +277,89 @@ def draw_capsule(
     qy = ay + t * dy
     ddx = px - qx
     ddy = py - qy
-    inside = ddx * ddx + ddy * ddy <= r * r
-    mask[min_y : max_y + 1, min_x : max_x + 1] |= inside
+    dist2 = ddx * ddx + ddy * ddy
+    window = mask[min_y : max_y + 1, min_x : max_x + 1]
+    if window.dtype == np.bool_:
+        window |= dist2 <= r * r
+        return
+    coverage = np.rint(np.clip((r + 0.5 - np.sqrt(dist2)) * 255.0, 0.0, 255.0))
+    np.maximum(window, coverage.astype(window.dtype, copy=False), out=window)
+
+
+# 向量化覆盖率路径每个分块的临时数组 ``(块段数, 高, 宽)`` 的元素上限（约 8 MB / float32 临时）
+_COVERAGE_CHUNK_ELEMENTS = 2_000_000
+
+
+def _draw_stroke_coverage(
+    mask: np.ndarray,
+    pts: np.ndarray,
+    ws: np.ndarray,
+    ox: float,
+    oy: float,
+) -> None:
+    """uint8 覆盖率路径：把整条笔画的所有分段**按块向量化**，而不是逐胶囊调用 numpy。
+
+    与逐胶囊 :func:`draw_capsule` 在数学上完全相同（每个分段各自
+    ``rint(clip((r+0.5-dist)·255))`` 后对所有分段取 max；胶囊包围盒外的覆盖率恒为 0，
+    不影响 max），算术语义也逐位镜像：分段参数先按 Python float（float64）计算再转
+    float32 数组，与逐胶囊路径里弱标量在 float32 数组运算中的提升规则一致，因此结果
+    逐像素相同。区别只在开销：笔画按 ``em/80`` 重采样，一条笔画有数百个只有几像素
+    大小的胶囊，逐胶囊时 numpy 每次调用的固定开销占主导；这里把数百次调用摊成几次。
+    零长段（``len2 <= 1e-6``）的分子恒为 0，除以 1 后 ``t=0``，与逐胶囊的 ``zeros_like``
+    等价，只需防除零。
+
+    分段按块处理，每块只在**自己的局部包围盒**上计算：常规字号下整条笔画就是一个块、
+    一次算完；超大字号（包围盒很大）时块变小，但连续分段在空间上相邻，局部窗口同样
+    很小，不会退化成"每次一段却算整个字形包围盒"。块大小按整条笔画包围盒估算，
+    使 ``(块段数, 高, 宽)`` 临时数组不超过 ``_COVERAGE_CHUNK_ELEMENTS``。
+    """
+    height, width = mask.shape
+    ax64 = pts[:-1, 0].astype(np.float64) + float(ox)
+    ay64 = pts[:-1, 1].astype(np.float64) + float(oy)
+    bx64 = pts[1:, 0].astype(np.float64) + float(ox)
+    by64 = pts[1:, 1].astype(np.float64) + float(oy)
+    r64 = np.maximum((ws[:-1].astype(np.float64) + ws[1:].astype(np.float64)) * 0.25, 0.5)
+    # 进入数组运算前转 float32（镜像弱标量在 float32 数组运算中的提升）
+    ax = ax64.astype(np.float32)[:, None, None]
+    ay = ay64.astype(np.float32)[:, None, None]
+    dx = (bx64 - ax64).astype(np.float32)[:, None, None]
+    dy = (by64 - ay64).astype(np.float32)[:, None, None]
+    len2_64 = (bx64 - ax64) * (bx64 - ax64) + (by64 - ay64) * (by64 - ay64)
+    len2 = np.where(len2_64 <= 1e-6, 1.0, len2_64).astype(np.float32)[:, None, None]
+    r_lim = (r64 + 0.5).astype(np.float32)[:, None, None]
+
+    n = ax.shape[0]
+    stroke_pad = float(r64.max()) + 0.5
+    stroke_w = min(width, int(math.ceil(float(max(ax64.max(), bx64.max())) + stroke_pad))) - max(
+        0, int(math.floor(float(min(ax64.min(), bx64.min())) - stroke_pad))
+    ) + 1
+    stroke_h = min(height, int(math.ceil(float(max(ay64.max(), by64.max())) + stroke_pad))) - max(
+        0, int(math.floor(float(min(ay64.min(), by64.min())) - stroke_pad))
+    ) + 1
+    stroke_area = max(1, stroke_w * stroke_h)
+    chunk = int(max(1, min(n, _COVERAGE_CHUNK_ELEMENTS // stroke_area)))
+    for start in range(0, n, chunk):
+        sl = slice(start, start + chunk)
+        # 该块的局部包围盒：取整规则与 draw_capsule 一致（半径按块内最大值，是其各胶囊包围盒的超集）
+        pad = float(r64[sl].max()) + 0.5
+        min_x = max(0, int(math.floor(float(min(ax64[sl].min(), bx64[sl].min())) - pad)))
+        min_y = max(0, int(math.floor(float(min(ay64[sl].min(), by64[sl].min())) - pad)))
+        max_x = min(width - 1, int(math.ceil(float(max(ax64[sl].max(), bx64[sl].max())) + pad)))
+        max_y = min(height - 1, int(math.ceil(float(max(ay64[sl].max(), by64[sl].max())) + pad)))
+        if max_x < min_x or max_y < min_y:
+            continue
+        px = (np.arange(min_x, max_x + 1, dtype=np.float32) + np.float32(0.5))[None, None, :]
+        py = (np.arange(min_y, max_y + 1, dtype=np.float32) + np.float32(0.5))[None, :, None]
+        t = ((px - ax[sl]) * dx[sl] + (py - ay[sl]) * dy[sl]) / len2[sl]
+        np.clip(t, 0.0, 1.0, out=t)
+        ddx = px - (ax[sl] + t * dx[sl])
+        ddy = py - (ay[sl] + t * dy[sl])
+        dist = np.sqrt(ddx * ddx + ddy * ddy)
+        cov = (r_lim[sl] - dist) * np.float32(255.0)
+        np.clip(cov, 0.0, 255.0, out=cov)
+        np.rint(cov, out=cov)
+        window = mask[min_y : max_y + 1, min_x : max_x + 1]
+        np.maximum(window, cov.max(axis=0), out=window, casting="unsafe")
 
 
 def draw_variable_stroke(
@@ -287,6 +377,10 @@ def draw_variable_stroke(
         draw_capsule(mask, pts[0, 0] + ox, pts[0, 1] + oy, pts[0, 0] + ox, pts[0, 1] + oy,
                      max(float(ws[0]) * 0.5, 0.5))
         return
+    if mask.dtype != np.bool_:
+        _draw_stroke_coverage(mask, pts, ws, float(ox), float(oy))
+        return
+    # bool 掩码：逐胶囊硬判定（旧路径，逐像素不变）
     for i in range(len(pts) - 1):
         r = max((float(ws[i]) + float(ws[i + 1])) * 0.25, 0.5)
         draw_capsule(
@@ -447,7 +541,11 @@ class SdtStore:
         box_h: float,
         em_size: float,
     ) -> bool:
-        """把该字轨迹画进 bool mask；可用轨迹返回 True，未覆盖/坏轨迹返回 False。"""
+        """把该字轨迹画进 ``mask``；可用轨迹返回 True，未覆盖/坏轨迹返回 False。
+
+        ``mask`` 为 bool 时硬边判定（旧版行为），为 uint8 时按 1 像素盒式滤波写入
+        0..255 覆盖率（见 :func:`draw_capsule`）。
+        """
         strokes = self.strokes(ch)
         if not strokes:
             return False

@@ -330,7 +330,7 @@ Handwriting-simulator/
 │   │   ├── engine_handright.py  # HandrightEngine：handright 经典后端
 │   │   ├── grid.py              # GridLayout/GridDetection、格子几何裁剪与 Pillow 格线识别
 │   │   ├── markdown_io.py       # Markdown → Paragraph/TextRun（标题/列表/表格/代码/公式提示）
-│   │   ├── sdt.py               # SDT 轨迹包读取（内置/自定义）与笔顺折线栅格化
+│   │   ├── sdt.py               # SDT 轨迹包读取（内置/自定义）与笔顺折线栅格化（bool 硬边 / uint8 盒式滤波覆盖率，整条笔画向量化）
 │   │   ├── ink.py               # uint8 覆盖率契约：稀疏/稠密混合、RGBA 墨迹层累积、弹性/浓淡/飞白后处理
 │   │   ├── net.py               # HTTPS 证书信任：环境变量 CA / certifi 兜底 / 证书错误文案
 │   │   ├── docx_io.py           # docx 解析：段落对齐 + 首行缩进（含样式链继承）、表格 body 元素流
@@ -361,7 +361,7 @@ Handwriting-simulator/
     ├── test_grid.py             # 格子模型/预设/纯文本与段落落格、标点/CRLF/重写/分页
     ├── test_grid_detect.py      # 内置真实稿纸与合成漏线/贴边/非等距拒绝
     ├── test_markdown_io.py      # Markdown 语法结构、公式/代码隔离、warnings
-    ├── test_sdt.py              # 自定义 SDT 轨迹包解析/安全限制/栅格化
+    ├── test_sdt.py              # 自定义 SDT 轨迹包解析/安全限制/栅格化（含覆盖率与逐胶囊逐位一致）
     ├── test_ink.py              # 墨迹 alpha 后处理核心算法与确定性
     ├── test_antialias.py        # 抗锯齿覆盖率掩码、RGBA 墨迹层、PDF 叠加半透明边缘、预览/导出一致
     ├── test_background_cache.py # 多页底图复用、失效与逐页像素一致
@@ -410,12 +410,12 @@ Handwriting-simulator/
 
 ### SDT 轨迹与墨迹后处理（实验）
 
-- **SDT**：`sdt_enabled=True` 时打开 `sdt_pack_path` 指定的轨迹包（zip/目录，`<码点>.npy`）；路径留空则自动使用资产根目录下的 `assets/sdt_trajectories.zip`。仅对手写 CJK 统一表意文字中 `contains()` 的字符用笔顺折线替代字体轮廓；绘制保留字形墨迹框（字宽/行高/分页仍由原字体布局决定），未覆盖字符/ASCII/打印体角色与区域回退字体轮廓。单个 npy ≤8MiB、包条目/解压体积有上限、损坏轨迹拒绝并回退字体。便携 zip 与本地 `build.ps1`、GitHub Actions 便携包都会带入仓库 `assets/sdt_trajectories.zip`；单文件 exe 不内嵌该数据。
+- **SDT**：`sdt_enabled=True` 时打开 `sdt_pack_path` 指定的轨迹包（zip/目录，`<码点>.npy`）；路径留空则自动使用资产根目录下的 `assets/sdt_trajectories.zip`。仅对手写 CJK 统一表意文字中 `contains()` 的字符用笔顺折线替代字体轮廓；绘制保留字形墨迹框（字宽/行高/分页仍由原字体布局决定），未覆盖字符/ASCII/打印体角色与区域回退字体轮廓。抗锯齿开启时胶囊按 1 像素盒式滤波写覆盖率（`sdt.draw_capsule` 对 uint8 掩码），整条笔画按块向量化（`_draw_stroke_coverage`，与逐胶囊逐位一致），A4 页 480 个 SDT 字约 1 s（原硬边逐胶囊路径约 3.8 s）；关闭时仍是硬边判定。单个 npy ≤8MiB、包条目/解压体积有上限、损坏轨迹拒绝并回退字体。便携 zip 与本地 `build.ps1`、GitHub Actions 便携包都会带入仓库 `assets/sdt_trajectories.zip`；单文件 exe 不内嵌该数据。
 - **墨迹后处理**：`params.ink` 启用时先把笔画扰动后的覆盖率掩码搬成 `uint8` alpha 层（抗锯齿下边缘为 1..254，二值下为 0/255），再调用 `core/ink.py` 做平滑位移场弹性形变（前向双线性 splat）、按连续墨迹行做浓淡（水平正弦 × band_gain）与概率干笔飞白（四方向渐浓 + 低分辨率纹理 n³），最后按 `blend_alpha` 以 0..255 覆盖率混合到 RGB；打印体层/区域不进入后处理但仍按覆盖率混合。关闭/无效果时与不开 ink 的渲染逐像素一致。
 
 ### 笔画抗锯齿与 RGBA 墨迹层
 
-`HandwritingParams.antialias`（默认 `True`）决定页掩码的栅格化模式：开启时字形画在 PIL `"L"` 画布上得到 0..255 覆盖率，关闭时回到 `"1"` 二值画布（与旧版逐像素一致）。两条路径产出的页掩码统一为 `uint8`（二值即 0/255），`_perturbed_positions` 做笔画扰动时覆盖率随像素一起搬运，合成统一走 `ink.blend_alpha_at`：与 `blend_alpha` / Rust 共用同一整数公式 `(fill·a + dst·(255−a) + 127)//255`，重采样碰撞的重复位置取最大覆盖率；完全覆盖的像素直接写墨色（二值模式因此与旧版直写同样快）。段落路径逐行在局部画布绘制再拼回整页，跨行重叠处用 `ink.over_coverage` 合成——该公式与 PIL `"L"` 画布上 `draw.bitmap` 的混合取整逐值一致，所以段落 / 混排路径与纯文本整页画布逐像素相同（三层以上半透明墨迹重叠处因整数取整不满足结合律允许 ±1 级）。SDT 轨迹仍是硬边胶囊栅格化，按完全覆盖计入。
+`HandwritingParams.antialias`（默认 `True`）决定页掩码的栅格化模式：开启时字形画在 PIL `"L"` 画布上得到 0..255 覆盖率，关闭时回到 `"1"` 二值画布（与旧版逐像素一致）。两条路径产出的页掩码统一为 `uint8`（二值即 0/255），`_perturbed_positions` 做笔画扰动时覆盖率随像素一起搬运，合成统一走 `ink.blend_alpha_at`：与 `blend_alpha` / Rust 共用同一整数公式 `(fill·a + dst·(255−a) + 127)//255`，重采样碰撞的重复位置取最大覆盖率；完全覆盖的像素直接写墨色（二值模式因此与旧版直写同样快）。段落路径逐行在局部画布绘制再拼回整页，跨行重叠处用 `ink.over_coverage` 合成——该公式与 PIL `"L"` 画布上 `draw.bitmap` 的混合取整逐值一致，所以段落 / 混排路径与纯文本整页画布逐像素相同（三层以上半透明墨迹重叠处因整数取整不满足结合律允许 ±1 级）。SDT 轨迹的覆盖层随同一开关选 dtype：开启时 uint8，`sdt.draw_capsule` 对每个胶囊按像素中心到轴线距离写 `rint(clip((r + 0.5 − dist)·255))` 并对重叠胶囊取 max（相邻笔段的圆头在关节处必然重叠，取 max 才不会像 over 合成那样出现深环），覆盖率 ≥ 128 的像素集合与硬判定完全相同；关闭时 bool 硬边。
 
 `FastEngine.generate_with_ink_layers(params)` 在合成的同时把每批墨迹（覆盖率 × 真实墨色）以 Porter-Duff over 累积进 `ink.InkLayer`（预乘 `uint16` 保存，`to_image()` 反预乘为 RGBA），恒有 `页面 == over(墨迹层, 底图)`（整数取整 ±1，极端多层重叠 ±2）。PDF 模板叠加导出直接消费这一层，不再由「渲染页 − 底图」差集反推 alpha：浅色墨写在深底上不会消失、半透明边缘不会被二次混合提亮、叠加结果与查看器底色渲染无关。墨迹层只在 `generate_with_ink_layers` / 模板导出时分配（300 DPI 约 60 MB/页，耗时 +11%~34%），普通 PNG 导出与预览不付出这份开销；抗锯齿本身相对旧引擎的耗时差异在 ±5% 内。
 

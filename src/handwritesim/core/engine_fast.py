@@ -46,7 +46,8 @@ _CONNECTIVITY = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
 # 掩码模式：antialias 开启时字形按 8 位覆盖率（"L"）栅格化，关闭时回到 1-bit
 # 二值掩码（"1"）。两条路径产出的页面掩码统一为 uint8：二值路径为 0/255，
 # 与旧输出逐像素一致；覆盖率路径的边缘为 1..254，经 ink.blend_alpha_at 与底色混合。
-# SDT 轨迹仍是硬边胶囊栅格化（写 bool overlay），合并时按完全覆盖（255）计入。
+# SDT 轨迹的覆盖层随模式选 dtype：开启时 uint8（胶囊按 1px 盒式滤波写覆盖率），
+# 关闭时 bool（硬边判定），由 sdt.draw_capsule 按 mask.dtype 分流。
 # ---------------------------------------------------------------------------
 def _mask_mode(params: HandwritingParams) -> str:
     return "L" if getattr(params, "antialias", True) else "1"
@@ -73,10 +74,22 @@ def _mask_u8(image: Image.Image) -> np.ndarray:
 
 
 def _merge_sdt(mask: np.ndarray, sdt_overlay: np.ndarray | None) -> np.ndarray:
-    """把 SDT 的 bool overlay 以完全覆盖并入 uint8 掩码（就地修改并返回）。"""
-    if sdt_overlay is not None and sdt_overlay.any():
+    """把 SDT 覆盖层并入 uint8 掩码（就地修改并返回）。
+
+    bool 覆盖层（抗锯齿关闭）按完全覆盖计入；uint8 覆盖层（开启）按覆盖率取最大值。
+    """
+    if sdt_overlay is None or not sdt_overlay.any():
+        return mask
+    if sdt_overlay.dtype == np.bool_:
         mask[sdt_overlay] = 255
+    else:
+        np.maximum(mask, sdt_overlay, out=mask)
     return mask
+
+
+def _sdt_layer(params: HandwritingParams, shape: tuple[int, int]) -> np.ndarray:
+    """SDT 轨迹的覆盖层：抗锯齿开启时为 uint8（胶囊按 1px 盒式滤波写覆盖率），否则为 bool 硬边。"""
+    return np.zeros(shape, dtype=np.uint8 if _mask_mode(params) == "L" else bool)
 
 
 def _stamp_max(dst: np.ndarray, ys: np.ndarray, xs: np.ndarray, values: np.ndarray) -> None:
@@ -436,7 +449,7 @@ def _layout_text(
     """
     page = Image.new(_mask_mode(params), (width, height), 0)
     ink = _ink_value(params)
-    sdt_overlay = np.zeros((height, width), dtype=bool) if sdt is not None else None
+    sdt_overlay = _sdt_layer(params, (height, width)) if sdt is not None else None
 
     def finish(consumed: int) -> Tuple[np.ndarray, int]:
         mask = _merge_sdt(_mask_u8(page), sdt_overlay)
@@ -838,7 +851,7 @@ def _layout_paragraph_plain(
         page = Image.new(_mask_mode(params), (width, local_h), 0)
         ink = _ink_value(params)
         draw = ImageDraw.Draw(page)
-        sdt_overlay = np.zeros((local_h, width), dtype=bool) if sdt is not None else None
+        sdt_overlay = _sdt_layer(params, (local_h, width)) if sdt is not None else None
         for wrong_ch, correct_ch, cx, cy_abs, size, _li, miswrite, angle, local_seed, rewrite_x in items:
             font = base_font if size == font_size_int else resolve_font(size)
             cy = int(cy_abs) - origin_y
@@ -1158,7 +1171,7 @@ def _layout_paragraph_mixed(
             if not printed and sdt is not None and _is_sdt_han(wrong_ch) and sdt.contains(wrong_ch):
                 overlay = sdt_overlays.get(key)
                 if overlay is None:
-                    overlay = np.zeros((local_h, width), dtype=bool)
+                    overlay = _sdt_layer(params, (local_h, width))
                     sdt_overlays[key] = overlay
                 used_sdt = _sdt_try_draw(sdt, wrong_ch, dx, cy, font, overlay, printed=printed)
             # 加粗：打印体 bold 用描边模拟（兼容 1-bit 模式）
@@ -1187,7 +1200,7 @@ def _layout_paragraph_mixed(
                     if not printed and sdt is not None and _is_sdt_han(correct_ch) and sdt.contains(correct_ch):
                         overlay = sdt_overlays.get(key)
                         if overlay is None:
-                            overlay = np.zeros((local_h, width), dtype=bool)
+                            overlay = _sdt_layer(params, (local_h, width))
                             sdt_overlays[key] = overlay
                         used_correct_sdt = _sdt_try_draw(
                             sdt, correct_ch, rewrite_x + shift, cy, font, overlay, printed=printed
@@ -1715,7 +1728,7 @@ def _grid_rasterize_pages(
                 ):
                     overlay = layer_overlays.get(key)
                     if overlay is None:
-                        overlay = np.zeros((height, width), dtype=bool)
+                        overlay = _sdt_layer(params, (height, width))
                         layer_overlays[key] = overlay
                 draw_one(
                     layer_draws[key], placement, overlay,
@@ -1728,7 +1741,7 @@ def _grid_rasterize_pages(
         else:
             img = Image.new(_mask_mode(params), (width, height), 0)
             draw = ImageDraw.Draw(img)
-            overlay = np.zeros((height, width), dtype=bool) if sdt is not None else None
+            overlay = _sdt_layer(params, (height, width)) if sdt is not None else None
             for placement in page:
                 draw_one(draw, placement, overlay, page_metrics, page_y0, row_base)
             yield _merge_sdt(_mask_u8(img), overlay)
@@ -2762,7 +2775,7 @@ class FastEngine:
                 if isinstance(band, dict):
                     # 混排行中取 union 作为降级（不应进入此分支）
                     if band:
-                        union = np.zeros(next(iter(band.values())).shape, dtype=bool)
+                        union = np.zeros(next(iter(band.values())).shape, dtype=np.uint8)
                         for v in band.values():
                             # band 形状已是行裁剪后，无法直接 union 需重构，此路径仅兜底
                             pass

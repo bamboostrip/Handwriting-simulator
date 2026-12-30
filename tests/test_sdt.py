@@ -13,6 +13,7 @@ from handwritesim.core.sdt import (
     MAX_GLYPH_FILE_BYTES,
     SdtError,
     SdtStore,
+    draw_capsule,
     fit_strokes,
     open_for_params,
     parse_npy_bytes,
@@ -132,6 +133,138 @@ def test_rasterize_is_deterministic(tmp_path: Path) -> None:
     assert np.array_equal(a, b)
 
 
+def _capsule_reference(px: np.ndarray, py: np.ndarray, ax: float, ay: float, bx: float, by: float, r: float) -> np.ndarray:
+    """独立复算像素中心到线段的距离与 1px 盒式滤波覆盖率（float32，与实现同精度）。"""
+    dx, dy = bx - ax, by - ay
+    len2 = dx * dx + dy * dy
+    if len2 > 1e-6:
+        t = np.clip(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0)
+    else:
+        t = np.zeros_like(px)
+    dist = np.hypot(px - (ax + t * dx), py - (ay + t * dy))
+    return np.rint(np.clip((r + 0.5 - dist) * np.float32(255.0), 0.0, 255.0)).astype(np.int32)
+
+
+@pytest.mark.parametrize(
+    "segment, has_solid",
+    [
+        ((10.3, 12.7, 60.2, 30.9, 1.2), True),
+        # 半径 0.5 的 1px 竖线恰压在两列像素之间：两列各 50%，没有完全覆盖的像素（能量守恒）
+        ((5.0, 5.0, 5.0, 40.0, 0.5), False),
+        ((20.0, 20.0, 21.0, 21.0, 3.0), True),
+    ],
+)
+def test_draw_capsule_uint8_coverage_matches_bool_threshold(segment, has_solid) -> None:
+    """uint8 掩码：覆盖率 ≥128 的像素集合与 bool 硬判定相同；边缘 1..254；值可独立复算。"""
+    ax, ay, bx, by, r = segment
+    h = w = 80
+    m_bool = np.zeros((h, w), dtype=bool)
+    m_u8 = np.zeros((h, w), dtype=np.uint8)
+    draw_capsule(m_bool, ax, ay, bx, by, r)
+    draw_capsule(m_u8, ax, ay, bx, by, r)
+    assert m_bool.any()
+    assert (int(m_u8.max()) == 255) if has_solid else (int(m_u8.max()) == 128), (
+        f"r={r}: 最大覆盖率应为 {'255' if has_solid else '128（两列各半）'}，实际 {int(m_u8.max())}"
+    )
+    assert np.array_equal(m_u8 >= 128, m_bool), "半覆盖阈值必须与硬判定一致"
+    partial = (m_u8 > 0) & (m_u8 < 255)
+    assert partial.any(), "uint8 掩码应有半透明边缘"
+    # 覆盖率 >0 的像素只能在硬判定集合外 1 像素内（包围盒 ±r+0.5 的设计依据）
+    from scipy import ndimage
+
+    assert not (m_u8 > 0)[~ndimage.binary_dilation(m_bool)].any()
+    # 独立复算
+    ys, xs = np.nonzero(m_u8)
+    expect = _capsule_reference(xs.astype(np.float32) + np.float32(0.5), ys.astype(np.float32) + np.float32(0.5), ax, ay, bx, by, r)
+    assert int(np.abs(m_u8[ys, xs].astype(np.int32) - expect).max()) <= 1
+
+
+def test_draw_capsule_uint8_collinear_joint_does_not_darken() -> None:
+    """相邻共线胶囊在关节处取 max：结果与一条整段胶囊一致，不会像 over 合成那样出现深环。"""
+    two = np.zeros((40, 80), dtype=np.uint8)
+    draw_capsule(two, 5.0, 20.0, 40.0, 20.0, 2.0)
+    draw_capsule(two, 40.0, 20.0, 75.0, 20.0, 2.0)
+    one = np.zeros((40, 80), dtype=np.uint8)
+    draw_capsule(one, 5.0, 20.0, 75.0, 20.0, 2.0)
+    assert int(np.abs(two.astype(np.int32) - one.astype(np.int32)).max()) <= 1
+    # bool 掩码仍是 OR 语义
+    two_b = np.zeros((40, 80), dtype=bool)
+    draw_capsule(two_b, 5.0, 20.0, 40.0, 20.0, 2.0)
+    draw_capsule(two_b, 40.0, 20.0, 75.0, 20.0, 2.0)
+    one_b = np.zeros((40, 80), dtype=bool)
+    draw_capsule(one_b, 5.0, 20.0, 75.0, 20.0, 2.0)
+    assert np.array_equal(two_b, one_b) and np.array_equal(two >= 128, two_b)
+
+
+def test_rasterize_char_uint8_mask_has_partial_edges_and_bool_stays_hard(tmp_path: Path) -> None:
+    """rasterize_char 按 mask.dtype 分流：bool 硬边（旧版行为），uint8 覆盖率；两者阈值一致。"""
+    store = SdtStore(_make_store_dir(tmp_path))
+    h = w = 100
+    m_bool = np.zeros((h, w), dtype=bool)
+    m_u8 = np.zeros((h, w), dtype=np.uint8)
+    assert store.rasterize_char("二", m_bool, 5.0, 5.0, 80.0, 80.0, 80.0)
+    assert store.rasterize_char("二", m_u8, 5.0, 5.0, 80.0, 80.0, 80.0)
+    assert m_bool.any() and m_u8.max() == 255
+    assert ((m_u8 > 0) & (m_u8 < 255)).any(), "uint8 掩码应带半透明边缘"
+    assert np.array_equal(m_u8 >= 128, m_bool), "多胶囊取 max / 取 OR 后阈值仍应一致"
+    m_u8b = np.zeros((h, w), dtype=np.uint8)
+    assert store.rasterize_char("二", m_u8b, 5.0, 5.0, 80.0, 80.0, 80.0)
+    assert np.array_equal(m_u8, m_u8b), "uint8 路径同样确定"
+    # 未覆盖字符不修改 uint8 掩码
+    m3 = np.zeros((h, w), dtype=np.uint8)
+    assert store.rasterize_char("三", m3, 0, 0, 80, 40, 80) is False
+    assert not m3.any()
+
+
+@pytest.mark.parametrize("chunk_elements", [None, 500])
+def test_vectorized_stroke_coverage_matches_per_capsule_bitwise(monkeypatch, chunk_elements) -> None:
+    """整条笔画向量化的 uint8 路径必须与逐胶囊 draw_capsule 逐位相同（含零长段、变宽、多块分块）。"""
+    import handwritesim.core.sdt as sdt_module
+    from handwritesim.core.sdt import _draw_stroke_coverage, draw_variable_stroke
+
+    if chunk_elements is not None:
+        # 极小预算：强制多块 + 每块局部包围盒的代码路径
+        monkeypatch.setattr(sdt_module, "_COVERAGE_CHUNK_ELEMENTS", chunk_elements)
+    rng = np.random.default_rng(0)
+    for case, n in enumerate([2, 3, 5, 17, 40, 60, 120, 600]):
+        pts = (np.cumsum(rng.normal(0.0, 1.5, (n, 2)), axis=0) + 30.0).astype(np.float32)
+        if n > 4:
+            pts[3] = pts[2]  # 零长段
+        ws = rng.uniform(0.8, 3.0, n).astype(np.float32)
+        offset = (float(rng.integers(-5, 6)), float(rng.integers(-5, 6)))
+        per = np.zeros((90, 90), dtype=np.uint8)
+        for i in range(n - 1):
+            r = max((float(ws[i]) + float(ws[i + 1])) * 0.25, 0.5)
+            draw_capsule(
+                per,
+                float(pts[i, 0]) + offset[0], float(pts[i, 1]) + offset[1],
+                float(pts[i + 1, 0]) + offset[0], float(pts[i + 1, 1]) + offset[1],
+                r,
+            )
+        vec = np.zeros((90, 90), dtype=np.uint8)
+        _draw_stroke_coverage(vec, pts, ws, offset[0], offset[1])
+        assert per.any(), f"case {case}: 参考实现应有墨"
+        assert np.array_equal(per, vec), (
+            f"case {case} (n={n}): 向量化与逐胶囊不一致，最大差 {int(np.abs(per.astype(int) - vec.astype(int)).max())}"
+        )
+        # 公开入口按 dtype 分流到同一实现
+        via_public = np.zeros((90, 90), dtype=np.uint8)
+        draw_variable_stroke(via_public, pts, ws, offset)
+        assert np.array_equal(via_public, per)
+    # 600 段的用例覆盖了分块循环（90×90 包围盒下块大小约 246）
+    # 整条笔画完全在掩码外（无操作、不报错）与跨越边界（裁剪一致）
+    pts = np.array([[200.0, 200.0], [260.0, 230.0], [300.0, 210.0]], dtype=np.float32)
+    ws = np.array([2.0, 2.0, 2.0], dtype=np.float32)
+    for offset, expect_ink in (((0.0, 0.0), False), ((-250.0, -180.0), True)):
+        per = np.zeros((90, 90), dtype=np.uint8)
+        vec = np.zeros((90, 90), dtype=np.uint8)
+        for i in range(len(pts) - 1):
+            r = max((float(ws[i]) + float(ws[i + 1])) * 0.25, 0.5)
+            draw_capsule(per, float(pts[i, 0]) + offset[0], float(pts[i, 1]) + offset[1],
+                         float(pts[i + 1, 0]) + offset[0], float(pts[i + 1, 1]) + offset[1], r)
+        _draw_stroke_coverage(vec, pts, ws, offset[0], offset[1])
+        assert np.array_equal(per, vec)
+        assert bool(per.any()) is expect_ink
 def test_zip_store_reads_coords_prefixed_entries(tmp_path: Path) -> None:
     dirp = tmp_path / "packdir"
     dirp.mkdir()
