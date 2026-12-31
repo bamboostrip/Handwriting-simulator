@@ -87,7 +87,7 @@ def test_right_panel_controls_fit_without_horizontal_overflow(panel_window, qapp
     for width, height in ((1115, 747), (960, 640)):
         window.resize(width, height)
         qapp.processEvents()
-        scroll = window.findChild(QScrollArea)
+        scroll = window.findChild(QScrollArea, "right_scroll")
         assert scroll is not None
         panel = ui.panel
         viewport = scroll.viewport()
@@ -1019,4 +1019,3 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     assert callbacks == [True, False]
     assert section.body.isHidden() is False
     assert section.header_text() == "▼ 测试组（3）"
-

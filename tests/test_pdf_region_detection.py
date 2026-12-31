@@ -18,6 +18,7 @@ from handwritesim.core.doc_render import (
     ExtractedChar,
     HIGHLIGHT_MIN_FILL_RATIO,
     _detect_highlight_boxes_raw,
+    _highlight_mask,
     classify_highlight_color,
     combine_page_regions,
     combine_page_regions_with_role_map,
@@ -54,6 +55,22 @@ def test_highlight_pixel_classifier() -> None:
     assert not is_highlight_pixel(128, 128, 128)
     assert not is_highlight_pixel(240, 240, 240)
     assert not is_highlight_pixel(200, 205, 202)  # 轻微抗锯齿灰边
+
+
+def test_highlight_mask_fast_path_matches_float_rule() -> None:
+    """整数快速路径与旧浮点除法规则在 RGB / RGBA 上都逐像素一致。"""
+    rng = np.random.default_rng(20261231)
+    for channels in (3, 4):
+        arr = rng.integers(0, 256, size=(48, 80, channels), dtype=np.uint8)
+        # 边界样本：饱和度恰好 0.20、亮度恰好 120、灰度差恰好 30
+        arr[0, 0, :3] = (120, 120, 96)
+        arr[0, 1, :3] = (125, 125, 100)
+        arr[0, 2, :3] = (100, 100, 70)
+        mx = arr.max(axis=-1).astype(np.int16)
+        mn = arr.min(axis=-1).astype(np.int16)
+        diff = mx - mn
+        expected = (diff >= 30) & (mx >= 120) & (diff / np.maximum(mx, 1) >= 0.20)
+        assert np.array_equal(_highlight_mask(arr), expected), channels
 
 
 def test_classify_highlight_color_names() -> None:

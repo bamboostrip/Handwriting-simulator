@@ -540,9 +540,11 @@ def test_failure_warning_uses_current_worker_quiet_flag_and_page_mismatch_is_rej
     calls: list[tuple] = []
     monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: calls.append(a)))
     window._auto = True             # 上次自动预览残留的旧标志
-    window._worker_quiet = False    # 本次是导出/手动任务，失败必须提示
+    window._worker_quiet = False    # 本次是导出/手动任务，失败必须在横幅提示
     window._on_failure("导出失败")
-    assert len(calls) == 1
+    assert calls == []  # 统一走错误横幅，不再弹模态框
+    assert not window._ui.error_banner.isHidden()
+    assert "导出失败" in window._ui.label_error_message.text()
 
     window._regions = [TextRegion(x=100, y=100, w=200, h=120, text="永", page=1)]
     window._editing_row = 0

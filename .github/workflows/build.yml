@@ -47,7 +47,10 @@ jobs:
       # macOS 可执行文件需 ad-hoc 签名，否则 Gatekeeper 会拦截
       - name: Ad-hoc sign (macOS)
         if: runner.os == 'macOS'
-        run: codesign --force --deep -s - "dist/${{ matrix.exe_name }}"
+        run: |
+          codesign --force --deep -s - "dist/${{ matrix.exe_name }}"
+          codesign --force -s - "dist/handwrite-cli"
+          codesign --force -s - "dist/handwrite-mcp"
 
       # 组装便携包：exe + 预设 + 背景(webp) + assets/内置 SDT 包 + 空 fonts 目录（用户自备字体）
       # 同时产出单文件 exe（老用户升级直接替换旧 exe，应用内自动更新优先使用）
@@ -60,6 +63,9 @@ jobs:
           Copy-Item -Recurse "presets/*" "staging/presets/"
           Copy-Item -Recurse "assets/*" "staging/assets/"
           Copy-Item "dist/${{ matrix.exe_name }}" "staging/"
+          # CLI / MCP 可执行文件（由 HandWriteSim.spec 生成）随便携包分发
+          Copy-Item "dist/handwrite-cli.exe" "staging/"
+          Copy-Item "dist/handwrite-mcp.exe" "staging/"
           Copy-Item "packaging/fonts-README.txt" "staging/fonts/README.txt"
           Compress-Archive -Path "staging/*" -DestinationPath "${{ matrix.artifact }}.zip" -Force
           Copy-Item "dist/${{ matrix.exe_name }}" "${{ matrix.artifact }}.exe"
@@ -74,6 +80,9 @@ jobs:
           cp -r presets/. staging/presets/
           cp -r assets/. staging/assets/
           cp "dist/${{ matrix.exe_name }}" staging/
+          # CLI / MCP 可执行文件（由 HandWriteSim.spec 生成）随便携包分发
+          cp "dist/handwrite-cli" staging/
+          cp "dist/handwrite-mcp" staging/
           cp packaging/fonts-README.txt staging/fonts/README.txt
           cd staging
           zip -r "../${{ matrix.artifact }}.zip" .

@@ -43,3 +43,23 @@ def test_stdlib_ssl_can_do_https() -> None:
     assert ctx is not None
     # OpenSSL 版本可打印即加载成功（缺 DLL 时 import/_ssl 即失败）
     assert "openssl" in ssl.OPENSSL_VERSION.lower() or "libressl" in ssl.OPENSSL_VERSION.lower()
+
+
+def test_spec_builds_agent_executables() -> None:
+    """spec 必须产出 handwrite-cli / handwrite-mcp（便携包里的 Agent 入口）。"""
+    content = _read_spec()
+    assert '_build_agent_exe("cli_entry.py", "handwrite-cli")' in content
+    assert '_build_agent_exe("mcp_entry.py", "handwrite-mcp")' in content
+
+
+def test_release_workflow_bundles_agent_executables() -> None:
+    """GitHub Release 的便携 zip 与本地 build.ps1 一样携带 CLI/MCP 可执行文件。"""
+    root = Path(__file__).resolve().parent.parent
+    workflow = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    assert 'Copy-Item "dist/handwrite-cli.exe" "staging/"' in workflow
+    assert 'Copy-Item "dist/handwrite-mcp.exe" "staging/"' in workflow
+    assert 'cp "dist/handwrite-cli" staging/' in workflow
+    assert 'cp "dist/handwrite-mcp" staging/' in workflow
+    build_ps1 = (root / "build.ps1").read_text(encoding="utf-8-sig")
+    assert "Copy-AgentExes" in build_ps1
+    assert "handwrite-cli.exe" in build_ps1 and "handwrite-mcp.exe" in build_ps1

@@ -26,6 +26,8 @@ from PyInstaller.utils.hooks import collect_submodules
 
 _IS_WIN = sys.platform.startswith("win")
 _IS_MAC = sys.platform == "darwin"
+# 默认 onefile；设置 HANDWRITESIM_ONEDIR=1 时产出文件夹版（免每次启动解包）。
+_ONEDIR = os.environ.get("HANDWRITESIM_ONEDIR") == "1"
 
 # PySide6 轮子布局：Windows 下 Qt 库/插件直接在 PySide6/ 下；
 # Linux/macOS 在 PySide6/Qt/ 下（与 PyInstaller 的 qt_rel_dir 一致）。
@@ -161,13 +163,7 @@ a.datas = TOC(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
-    [],
+_exe_kwargs = dict(
     name="HandWriteSim",
     debug=False,
     bootloader_ignore_signals=False,
@@ -183,3 +179,80 @@ exe = EXE(
     # 图标仅 Windows 支持 .ico；Linux/macOS 不指定（PyInstaller 默认图标）
     icon="ui/3d.ico" if _IS_WIN else None,
 )
+
+if _ONEDIR:
+    # 文件夹版：EXE 不内嵌依赖，依赖放在同目录 _internal/，启动无需解包。
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        **_exe_kwargs,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=not _IS_MAC,
+        upx_exclude=["python3*.dll", "api-ms-win-*.dll"],
+        name="HandWriteSim",
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.zipfiles,
+        a.datas,
+        [],
+        **_exe_kwargs,
+    )
+
+# ---------------------------------------------------------------------------
+# Agent 可执行文件（CLI / MCP）：无 Qt 的独立 console exe，随便携包分发。
+# 只在 onefile 主构建中产出（第二次 onedir 构建复用这批 exe，避免重复打包）：
+#   handwrite-cli.exe  <- packaging/cli_entry.py  (handwrite-cli 的 PyInstaller 入口)
+#   handwrite-mcp.exe  <- packaging/mcp_entry.py  (handwrite-mcp 的 PyInstaller 入口)
+# 独立 Analysis 不收集 PySide6/GUI 模块，不改变 GUI 单文件 / 文件夹产物。
+# ---------------------------------------------------------------------------
+def _build_agent_exe(script_name, exe_name):
+    """构建一个无 Qt 的 console 单文件 exe（CLI / MCP）。"""
+    agent_analysis = Analysis(
+        [os.path.join(SPECPATH, "packaging", script_name)],
+        pathex=[os.path.join(SPECPATH, "src")],
+        binaries=[],
+        datas=[],
+        hiddenimports=[],
+        hookspath=[],
+        hooksconfig={},
+        runtime_hooks=[],
+        # 排除 GUI 依赖：CLI/MCP 只走 handwritesim.core + agent_ops。
+        excludes=_excludes + ["PySide6", "PyQt5", "PyQt6", "tkinter"],
+        win_no_prefer_redirects=False,
+        win_private_assemblies=False,
+        noarchive=False,
+    )
+    agent_pyz = PYZ(agent_analysis.pure)
+    return EXE(
+        agent_pyz,
+        agent_analysis.scripts,
+        agent_analysis.binaries,
+        agent_analysis.zipfiles,
+        agent_analysis.datas,
+        [],
+        name=exe_name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=not _IS_MAC,
+        upx_exclude=["python3*.dll", "api-ms-win-*.dll"],
+        console=True,
+        disable_windowed_traceback=False,
+        icon="ui/3d.ico" if _IS_WIN else None,
+    )
+
+
+if not _ONEDIR:
+    agent_cli_exe = _build_agent_exe("cli_entry.py", "handwrite-cli")
+    agent_mcp_exe = _build_agent_exe("mcp_entry.py", "handwrite-mcp")

@@ -22,8 +22,8 @@ def app():
 
 def test_theme_qss_content() -> None:
     """验证深色与浅色 QSS 均包含关键控件样式定义与正确的配色。"""
-    assert "#181c19" in _DARK_QSS
-    assert "#f4f7f4" in _LIGHT_QSS
+    assert "#0a0e13" in _DARK_QSS
+    assert "#f3f5f7" in _LIGHT_QSS
     assert 'QLabel[hint="true"]' in _DARK_QSS
     assert 'QLabel[hint="true"]' in _LIGHT_QSS
     assert 'QPushButton[collapsible="true"]' in _DARK_QSS
@@ -178,12 +178,12 @@ def test_main_window_follows_app_level_theme_updates(app, tmp_path, monkeypatch)
     try:
         assert win.styleSheet() == ""
         assert app.styleSheet() == theme_module._LIGHT_QSS
-        assert win.grab().toImage().pixelColor(2, 2).name() == "#f4f7f4"
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#f3f5f7"
 
         # 与 app.py 的 colorSchemeChanged 回调同一路径：只做 app 级更新
         apply_theme(app, dark=True)
         app.processEvents()
-        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#0a0e13"
     finally:
         win.close()
         apply_theme(app, dark=False)
@@ -220,7 +220,7 @@ def test_theme_button_keeps_theme_at_app_level(app, tmp_path, monkeypatch) -> No
         # 模拟随后系统主题变为深色（app 级更新）：主窗口应跟随刷新
         apply_theme(app, dark=True)
         app.processEvents()
-        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#0a0e13"
     finally:
         win.close()
         theme_module.set_theme_preference("auto")
@@ -244,7 +244,7 @@ def test_standalone_window_applies_theme_at_app_level(app, tmp_path, monkeypatch
         win.show()
         apply_theme(app, dark=True)
         app.processEvents()
-        assert win.grab().toImage().pixelColor(2, 2).name() == "#181c19"
+        assert win.grab().toImage().pixelColor(2, 2).name() == "#0a0e13"
     finally:
         win.close()
         theme_module.set_theme_preference("auto")

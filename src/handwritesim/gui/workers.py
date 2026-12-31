@@ -15,8 +15,11 @@ from PIL import Image
 from PIL import ImageDraw
 from PIL import ImageQt
 
-from ..core.engine import HandwritingEngine
 from ..core.models import HandwritingParams
+
+# 延迟到首次渲染再加载重型引擎；保留模块级名字，既便于测试替换，也避免
+# GUI 启动时仅因导入 workers 就加载 scipy / img2pdf / pikepdf。
+HandwritingEngine = None
 
 Mode = Literal["preview", "export", "pdf"]
 
@@ -75,7 +78,10 @@ class RenderWorker(QThread):
         # 每次渲染都新建引擎并注入 seed：预览与导出只要 seed 相同，
         # 随机序列就从同一状态开始，笔画扰动完全一致；
         # 若共享一个引擎实例，预览会消耗随机数导致导出对不上。
-        engine = HandwritingEngine(seed=self._seed)
+        engine_cls = HandwritingEngine
+        if engine_cls is None:
+            from ..core.engine import HandwritingEngine as engine_cls
+        engine = engine_cls(seed=self._seed)
         cancelled = self.isInterruptionRequested
         try:
             if self._mode == "preview":

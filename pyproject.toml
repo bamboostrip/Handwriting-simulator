@@ -25,6 +25,7 @@ dev = [
 [project.scripts]
 handwrite-gui = "handwritesim.app:main"
 handwrite-cli = "handwritesim.cli:main"
+handwrite-mcp = "handwritesim.mcp_server:main"
 
 [build-system]
 requires = ["hatchling"]

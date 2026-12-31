@@ -64,7 +64,8 @@ def save_json(params: HandwritingParams, path: str | Path) -> None:
 
 def load_json(path: str | Path) -> HandwritingParams:
     """从 JSON 预设文件加载参数。"""
-    with open(path, "r", encoding="utf-8") as fh:
+    # utf-8-sig：接受 Windows 记事本等写出的 UTF-8 BOM 预设，无 BOM 时等价 utf-8。
+    with open(path, "r", encoding="utf-8-sig") as fh:
         data = json.load(fh)
     params_dict = data.get("params", data) if isinstance(data, dict) else {}
     return HandwritingParams.from_dict(params_dict)
@@ -72,7 +73,7 @@ def load_json(path: str | Path) -> HandwritingParams:
 
 def load_legacy(path: str | Path) -> HandwritingParams:
     """从旧版 18 行纯文本预设文件加载参数。"""
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         return HandwritingParams.from_lines(fh.readlines())
 
 

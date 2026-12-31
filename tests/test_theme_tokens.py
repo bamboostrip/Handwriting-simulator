@@ -62,7 +62,10 @@ def test_font_family_has_platform_fallbacks() -> None:
 
     qss = build_qss(False)
     assert "font-family:" in qss
-    primary = {"darwin": "Kaiti SC", "win32": "楷体"}.get(sys.platform, "Noto Sans CJK SC")
+    primary = {
+        "darwin": "PingFang SC",
+        "win32": "Microsoft YaHei UI",
+    }.get(sys.platform, "Noto Sans CJK SC")
     assert qss.split("font-family:", 1)[1].lstrip().startswith(f'"{primary}"')
     # 不允许再用覆盖整个 font 的简写（会丢掉字体栈）
     assert 'font: 10pt "楷体"' not in qss

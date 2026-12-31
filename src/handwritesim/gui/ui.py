@@ -12,6 +12,23 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+import math
+
+from .resources import resource_path
+from .viewport import (
+    ViewState,
+    clamp_view,
+    draw_rect,
+    effective_scale,
+    fit_scale,
+    focus_rect_view,
+    make_fit_view,
+    pan_by,
+    percent_of,
+    zoom_at,
+)
+from .viewport import Rect as ViewRect
+from .welcome_panel import WelcomePanel
 from ..core.paths import bundled_sdt_pack_path
 from .collapsible import CollapsibleSection
 from .geometry import (
@@ -89,22 +106,24 @@ def _rect_from_tuple(rect: Rect) -> QtCore.QRect:
 
 
 class PreviewLabel(QtWidgets.QLabel):
-    """预览区：保持宽高比缩放，随窗口尺寸自适应；支持框选文字区域。
+    """预览区：保持宽高比缩放，随窗口尺寸自适应；支持缩放/平移与框选文字区域。
 
-    框选模式下按住鼠标拖出矩形，松开后发出 region_selected 信号；
-    set_region_rects 用于临时高亮（如悬浮区域列表项时），
+    - 滚轮（含 Ctrl+滚轮 / 触控板）以光标为中心缩放，范围 [适应窗口, 400%]
+    - 中键拖拽，或非框选 / 非调整态下空白处左键拖拽平移（3px 阈值）
+    - 框选模式下按住鼠标拖出矩形，松开后发出 region_selected 信号
+    - set_region_rects 用于临时高亮（如悬浮区域列表项时）
     坐标均为预览图像素坐标（调用方负责与原始背景坐标互转）。
-    坐标换算以实际显示位图的逻辑尺寸为基准，兼容系统 DPI 缩放。
     """
 
     region_selected = QtCore.Signal(object)  # QtCore.QRect（预览图坐标）
     region_geometry_changed = QtCore.Signal(object)  # 调整后的新矩形（预览图坐标）
     region_edit_cancelled = QtCore.Signal()  # 编辑态被取消（Esc/点击框外）
+    view_changed = QtCore.Signal()  # 缩放 / 平移 / 适应窗口变化
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._source: QtGui.QPixmap | None = None
-        self._disp: QtGui.QPixmap | None = None  # 缩放后实际显示的位图
+        self._disp: QtGui.QPixmap | None = None  # 适应窗口的位图（兼容旧坐标测试）
         self._rects: list[QtCore.QRect] = []     # 临时高亮的矩形（预览图坐标）
         self._region_mode = False
         self._rubber: QtWidgets.QRubberBand | None = None
@@ -115,11 +134,179 @@ class PreviewLabel(QtWidgets.QLabel):
         self._press_rect: QtCore.QRect | None = None   # 按下时编辑框（控件坐标）
         self._geometry = SelectionGeometry()           # 命中 / 拖动缩放纯算法（容差 8、最小 4px）
         self._screen_hooked = False                    # 已挂接跨屏 DPR 变化监听
+        # 视口状态（与 Rust viewport.ts 对齐）：fit / manual
+        self._view = make_fit_view()
+        self._panning = False
+        self._pan_moved = False
+        self._pan_button = QtCore.Qt.MouseButton.NoButton
+        self._pan_start = QtCore.QPoint()
+        self._pan_base = make_fit_view()
+        self._canvas_color: str | None = None
         # 无按键移动也接收 move 事件，用于边缘/四角的光标提示
         self.setMouseTracking(True)
-        # 允许点击聚焦以接收 Esc 退出调整
+        # 允许点击聚焦以接收 Esc / 缩放快捷键
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+    # ---- 视口：适应 / 缩放 / 平移 / 聚焦区域 ----
+    def _source_logical_size(self) -> tuple[float, float]:
+        """源位图的逻辑尺寸（按 DPR 折算；测试可能构造 DPR=2 的 QPixmap）。"""
+        if self._source is None or self._source.isNull():
+            return 0.0, 0.0
+        dpr = effective_dpr(self._source.devicePixelRatio())
+        return self._source.width() / dpr, self._source.height() / dpr
+
+    def _fit_value(self) -> float:
+        lw, lh = self._source_logical_size()
+        return fit_scale(lw, lh, float(self.width()), float(self.height()))
+
+    def _draw_rect_now(self) -> Rect | None:
+        lw, lh = self._source_logical_size()
+        fit = self._fit_value()
+        if lw <= 0 or lh <= 0 or fit <= 0:
+            return None
+        return draw_rect(
+            self._view, fit, lw, lh, float(self.width()), float(self.height())
+        )
+
+    def view_state(self):
+        """当前视口状态（fit / manual）。"""
+        return self._view
+
+    def scale_factor(self) -> float:
+        """当前显示比例（CSS 像素 / 预览图像素）。"""
+        fit = self._fit_value()
+        return effective_scale(self._view, fit) if fit > 0 else 0.0
+
+    def zoom_percent(self) -> int:
+        fit = self._fit_value()
+        return percent_of(self._view, fit) if fit > 0 else 0
+
+    def is_fit_view(self) -> bool:
+        fit = self._fit_value()
+        return self._view.mode == "fit" or self.scale_factor() <= fit + 1e-6
+
+    def can_pan(self) -> bool:
+        draw = self._draw_rect_now()
+        if draw is None:
+            return False
+        return draw.w > self.width() + 0.5 or draw.h > self.height() + 0.5
+
+    def _set_view(self, view) -> None:
+        fit = self._fit_value()
+        lw, lh = self._source_logical_size()
+        if fit <= 0 or lw <= 0 or lh <= 0:
+            normalized = make_fit_view()
+        elif view.mode == "fit":
+            normalized = make_fit_view()
+        else:
+            normalized = clamp_view(
+                view, fit, lw, lh, float(self.width()), float(self.height())
+            )
+        if normalized == self._view:
+            return
+        self._view = normalized
+        self._sync_rubber_to_view()
+        self._update_base_cursor()
+        self.update()
+        self.view_changed.emit()
+
+    def reset_view(self) -> None:
+        """回到「适应窗口」。"""
+        self._set_view(make_fit_view())
+
+    def set_fit_view(self) -> None:
+        self.reset_view()
+
+    def _zoom_to(self, next_scale: float, anchor_x: float, anchor_y: float) -> None:
+        lw, lh = self._source_logical_size()
+        fit = self._fit_value()
+        if fit <= 0 or lw <= 0 or lh <= 0:
+            return
+        self._set_view(
+            zoom_at(
+                self._view, fit, lw, lh, float(self.width()), float(self.height()),
+                anchor_x, anchor_y, next_scale,
+            )
+        )
+
+    def zoom_in(self) -> None:
+        if self._fit_value() <= 0:
+            return
+        self._zoom_to(self.scale_factor() * 1.25, self.width() / 2.0, self.height() / 2.0)
+
+    def zoom_out(self) -> None:
+        fit = self._fit_value()
+        if fit <= 0 or self.is_fit_view():
+            return
+        next_scale = self.scale_factor() / 1.25
+        if next_scale <= fit * 1.001:
+            self.reset_view()
+            return
+        self._zoom_to(next_scale, self.width() / 2.0, self.height() / 2.0)
+
+    def set_actual_zoom(self) -> None:
+        """缩放到 1:1（100%，一个预览像素对应一个逻辑像素）。"""
+        if self._fit_value() <= 0:
+            return
+        self._zoom_to(1.0, self.width() / 2.0, self.height() / 2.0)
+
+    def focus_region(self, source_rect: QtCore.QRect, pad: float = 36.0) -> None:
+        """把预览图坐标中的某个区域聚焦到视口中央（上限 200%，不越界）。"""
+        lw, lh = self._source_logical_size()
+        fit = self._fit_value()
+        if fit <= 0 or lw <= 0 or lh <= 0 or source_rect.isEmpty():
+            return
+        kx = lw / max(1, self._source.width())
+        ky = lh / max(1, self._source.height())
+        self._set_view(
+            focus_rect_view(
+                ViewRect(
+                    source_rect.x() * kx,
+                    source_rect.y() * ky,
+                    max(1.0, source_rect.width() * kx),
+                    max(1.0, source_rect.height() * ky),
+                ),
+                lw, lh, float(self.width()), float(self.height()), pad,
+            )
+        )
+
+    def _normalize_view(self) -> None:
+        """窗口尺寸变化后重新钳制 manual 视口（fit 模式自动跟随）。"""
+        if self._view.mode == "fit":
+            self.update()
+            # fit 比例随控件尺寸变化：即使视口模式仍是 fit，也要通知外层刷新缩放
+            # 百分比与按钮状态（否则 resize 后显示的是旧尺寸下的百分比）。
+            self.view_changed.emit()
+            return
+        lw, lh = self._source_logical_size()
+        fit = self._fit_value()
+        if fit <= 0 or lw <= 0 or lh <= 0:
+            return
+        new_view = clamp_view(
+            self._view, fit, lw, lh, float(self.width()), float(self.height())
+        )
+        if new_view != self._view:
+            self._view = new_view
+            self.view_changed.emit()
+        self._sync_rubber_to_view()
+        self.update()
+
+    def _palette_dark(self) -> bool:
+        """按当前调色板判定深浅，避免 QSS 与绘制层在显式主题下取到不同 token。"""
+        # 取 QApplication 的调色板而非 self.palette()：PreviewLabel 的 QSS 里写了
+        # `PreviewLabel { background: ... }`，QStyleSheetStyle 会把控件自身的
+        # Window 角色解析成无效色（lightness 0），导致浅色主题也被当成深色，
+        # 预览画布误用深色 preview_bg（近黑）。主题统一在 QApplication 层下发，
+        # 那里才是可靠的判定来源。
+        app = QtWidgets.QApplication.instance()
+        palette = app.palette() if app is not None else self.palette()
+        return palette.color(QtGui.QPalette.ColorRole.Window).lightness() < 128
+
+    def set_canvas_color(self, color: str | None) -> None:
+        """设置预览画布底色（None = 跟随主题 token）。"""
+        self._canvas_color = color
+        self.update()
 
     # ---- 区域框选 ----
     def set_region_mode(self, on: bool) -> None:
@@ -127,12 +314,7 @@ class PreviewLabel(QtWidgets.QLabel):
         if on and self._edit_rect is not None:
             self._finish_edit(emit=True)
         self._region_mode = on
-        if on:
-            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-        else:
-            self.unsetCursor()
-            if self._rubber is not None:
-                self._rubber.hide()
+        self._update_base_cursor()
 
     def set_region_rects(self, rects: list[QtCore.QRect]) -> None:
         """设置临时高亮的区域矩形（预览图坐标），立即重绘；空列表清除。"""
@@ -162,6 +344,16 @@ class PreviewLabel(QtWidgets.QLabel):
             rect_to_widget(_rect_tuple(source_rect), geo, self._source.width())
         )
 
+    def _sync_rubber_to_view(self) -> None:
+        if (
+            self._edit_rect is not None
+            and self._origin is None
+            and self._adjust is None
+            and self._rubber is not None
+        ):
+            self._rubber.setGeometry(self._rect_to_widget(self._edit_rect))
+            self._rubber.show()
+
     def begin_region_edit(self, source_rect: QtCore.QRect) -> None:
         """进入调整模式：按预览图坐标显示可拖动/缩放的编辑框。"""
         if self._source is None or self._source.isNull():
@@ -187,7 +379,7 @@ class PreviewLabel(QtWidgets.QLabel):
         # 新建拖拽与编辑共用橡皮带：仅当没有进行中的新建拖拽时才隐藏
         if self._origin is None and self._rubber is not None:
             self._rubber.hide()
-        self.unsetCursor()
+        self._update_base_cursor()
         if emit and had:
             self.region_edit_cancelled.emit()
 
@@ -213,12 +405,20 @@ class PreviewLabel(QtWidgets.QLabel):
 
     def _update_cursor(self, zone: str) -> None:
         if zone == "outside":
-            if self._region_mode:
-                self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-            else:
-                self.unsetCursor()
+            self._update_base_cursor()
         else:
             self.setCursor(self._ZONE_CURSORS[zone])
+
+    def _update_base_cursor(self) -> None:
+        """没有命中编辑框 / 正在拖拽时的基础光标。"""
+        if self._panning and self._pan_moved:
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        elif self._region_mode:
+            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
+        elif self.can_pan():
+            self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
 
     def _begin_adjust(self, zone: str, pos: QtCore.QPoint) -> None:
         self._adjust = zone
@@ -246,6 +446,23 @@ class PreviewLabel(QtWidgets.QLabel):
             self._finish_edit(emit=True)
             event.accept()
             return
+        if event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
+            if event.key() == QtCore.Qt.Key.Key_0:
+                self.reset_view()
+                event.accept()
+                return
+            if event.key() == QtCore.Qt.Key.Key_1:
+                self.set_actual_zoom()
+                event.accept()
+                return
+            if event.key() in (QtCore.Qt.Key.Key_Equal, QtCore.Qt.Key.Key_Plus):
+                self.zoom_in()
+                event.accept()
+                return
+            if event.key() == QtCore.Qt.Key.Key_Minus:
+                self.zoom_out()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _dpr(self) -> float:
@@ -255,23 +472,13 @@ class PreviewLabel(QtWidgets.QLabel):
 
     def _display_geometry(self) -> tuple[float, float, float, float] | None:
         """显示位图的逻辑几何 (宽, 高, x偏移, y偏移)；尚未就绪返回 None。"""
-        if self._disp is None or self._disp.isNull():
+        draw = self._draw_rect_now()
+        if draw is None:
             return None
-        return display_geometry(
-            self._disp.width(),
-            self._disp.height(),
-            self._disp.devicePixelRatio(),
-            self.width(),
-            self.height(),
-        )
+        return draw.w, draw.h, draw.x, draw.y
 
     def _map_to_source(self, pos: QtCore.QPoint) -> QtCore.QPoint:
-        """控件坐标 -> 预览图像素坐标（钳制在图内；算法见 geometry.map_to_source）。
-
-        按实际显示位图的逻辑尺寸线性换算：显示位图与源位图的
-        devicePixelRatio 相同，直接用原始像素宽高相除即可，
-        系统缩放（DPR ≠ 1）不会引入偏差。
-        """
+        """控件坐标 -> 预览图像素坐标（钳制在图内；算法见 geometry.map_to_source）。"""
         if self._source is None or self._source.isNull():
             return QtCore.QPoint(0, 0)
         x, y = map_to_source(
@@ -282,14 +489,67 @@ class PreviewLabel(QtWidgets.QLabel):
         )
         return QtCore.QPoint(x, y)
 
+    # ---- 平移 ----
+    def _can_begin_pan(self) -> bool:
+        return (
+            self._source is not None
+            and not self._source.isNull()
+            and self.can_pan()
+            and self._origin is None
+            and self._adjust is None
+        )
+
+    def _begin_pan(self, pos: QtCore.QPoint, button) -> None:
+        self._panning = True
+        self._pan_moved = False
+        self._pan_button = button
+        self._pan_start = QtCore.QPoint(pos)
+        self._pan_base = self._view
+        self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+
+    def _apply_pan(self, pos: QtCore.QPoint) -> None:
+        fit = self._fit_value()
+        lw, lh = self._source_logical_size()
+        if fit <= 0 or lw <= 0 or lh <= 0:
+            return
+        dx = float(pos.x() - self._pan_start.x())
+        dy = float(pos.y() - self._pan_start.y())
+        if not self._pan_moved and abs(dx) + abs(dy) < 3:
+            return
+        self._pan_moved = True
+        self._set_view(
+            pan_by(
+                self._pan_base, dx, dy, fit, lw, lh,
+                float(self.width()), float(self.height()),
+            )
+        )
+
+    def _end_pan(self) -> bool:
+        was = self._panning
+        moved = self._pan_moved
+        self._panning = False
+        self._pan_moved = False
+        self._pan_button = QtCore.Qt.MouseButton.NoButton
+        self._update_base_cursor()
+        return was and moved
+
+    # ---- 交互事件 ----
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        pos = event.position().toPoint()
+        # 中键：任何模式下都可用于平移（避免与左键框选 / 调整语义冲突）
+        if event.button() == QtCore.Qt.MouseButton.MiddleButton:
+            if self._can_begin_pan():
+                self._begin_pan(pos, event.button())
+                event.accept()
+                return
+            event.accept()
+            return
         if self._source is None or self._source.isNull():
             super().mousePressEvent(event)
             return
         if event.button() != QtCore.Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        pos = event.position().toPoint()
         # 已有编辑框优先命中：抓取移动/缩放（即使处于新建模式）
         if self._edit_rect is not None:
             zone = self._hit_zone(pos)
@@ -310,10 +570,21 @@ class PreviewLabel(QtWidgets.QLabel):
         if self._edit_rect is not None:
             # 非新建模式下点击框外：结束调整
             self._finish_edit(emit=True)
+            event.accept()
+            return
+        # 放大后空白处左键拖拽平移（适应窗口时无平移余量）
+        if self._can_begin_pan():
+            self._begin_pan(pos, event.button())
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         pos = event.position().toPoint()
+        if self._panning:
+            self._apply_pan(pos)
+            event.accept()
+            return
         if self._adjust is not None:
             self._apply_adjust(pos)
             event.accept()
@@ -334,6 +605,10 @@ class PreviewLabel(QtWidgets.QLabel):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._panning:
+            moved = self._end_pan()
+            event.accept()
+            return
         if self._adjust is not None:
             rect = self._rubber.geometry() if self._rubber is not None else None
             press_rect = self._press_rect
@@ -357,9 +632,7 @@ class PreviewLabel(QtWidgets.QLabel):
             self._rubber.hide()
             rect = self._rubber.geometry()
             self._origin = None
-            # 过滤误触：按控件坐标判断拖动距离（与用户感知一致，
-            # 源坐标会随背景分辨率放大，不适合作为阈值）。
-            # QRect 宽高含端点：移动 2px 的橡皮带宽为 3，阈值取 4
+            # 过滤误触：按控件坐标判断拖动距离（与用户感知一致）
             if rect.width() < 4 or rect.height() < 4:
                 return
             tl = self._map_to_source(rect.topLeft())
@@ -371,9 +644,53 @@ class PreviewLabel(QtWidgets.QLabel):
             return
         super().mouseReleaseEvent(event)
 
-    def setPixmap(self, pixmap: QtGui.QPixmap | None) -> None:  # type: ignore[override]
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """以光标为中心缩放，指数步进；拖框 / 调整 / 平移期间不改变视口。"""
+        if self._source is None or self._source.isNull():
+            super().wheelEvent(event)
+            return
+        event.accept()
+        if (
+            self._adjust is not None
+            or self._origin is not None
+            or self._panning
+            or self._fit_value() <= 0
+        ):
+            return
+        dy = float(event.angleDelta().y())
+        if not dy:
+            dy = float(event.pixelDelta().y()) * 8.0
+        if not dy:
+            return
+        p = event.position()
+        next_scale = self.scale_factor() * math.exp(-dy * 0.0015)
+        self._zoom_to(next_scale, p.x(), p.y())
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        if (
+            event.button() == QtCore.Qt.MouseButton.LeftButton
+            and not self._region_mode
+            and self._edit_rect is None
+        ):
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def setPixmap(  # type: ignore[override]
+        self, pixmap: QtGui.QPixmap | None, *, reset_view: bool = True
+    ) -> None:
+        """设置当前页位图；reset_view=False 用于同页重渲染，保留缩放/平移视口。"""
         self._source = pixmap
+        if reset_view:
+            self._view = make_fit_view()
+        self._panning = False
+        self._pan_moved = False
         self._rescale()
+        if not reset_view:
+            self._normalize_view()
+        self._update_base_cursor()
+        self.view_changed.emit()
 
     def pixmap(self) -> QtGui.QPixmap | None:  # type: ignore[override]
         return self._source
@@ -381,6 +698,8 @@ class PreviewLabel(QtWidgets.QLabel):
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         self._rescale()
+        self._normalize_view()
+        self._update_base_cursor()
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
@@ -400,10 +719,10 @@ class PreviewLabel(QtWidgets.QLabel):
 
     def _rescale(self) -> None:
         if self._source is None or self._source.isNull():
+            self.update()
             return
-        # 按**设备像素**缩放后再标记 DPR：Retina（DPR=2）下位图分辨率等于
-        # 实际物理像素，Qt 直接 1:1 贴图；若按逻辑尺寸缩放（DPR=1），
-        # 系统会把位图再放大一倍，预览看起来就发虚。
+        # 适应窗口位图：保留 _disp 供坐标测试与叠加层断言；实际绘制直接使用源位图，
+        # 放大到 400% 时仍保持源分辨率清晰。
         dpr = self._dpr()
         target = QtCore.QSize(
             max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr))
@@ -415,37 +734,25 @@ class PreviewLabel(QtWidgets.QLabel):
         )
         disp.setDevicePixelRatio(dpr)
         self._disp = disp
-        pm = self._disp
         if self._rects:
-            pm = self._draw_rect_overlays(pm)
-        super().setPixmap(pm)
+            self._disp = self._draw_rect_overlays(self._disp)
+        self.update()
         # 编辑中的调整框跟随新的显示几何重新定位（预览重渲染/窗口缩放后）
-        if (
-            self._edit_rect is not None
-            and self._origin is None
-            and self._adjust is None
-            and self._rubber is not None
-        ):
-            self._rubber.setGeometry(self._rect_to_widget(self._edit_rect))
-            self._rubber.show()
+        if self._edit_rect is not None and self._origin is None and self._adjust is None:
+            self._sync_rubber_to_view()
 
     def _draw_rect_overlays(self, pm: QtGui.QPixmap) -> QtGui.QPixmap:
         """把高亮矩形画到缩放后的位图上（虚线框 + 浅色填充）。
 
-        位图内部没有留白偏移，源坐标按原始像素宽高等比缩放即可；
-        先对 painter 做 scale，再直接用源坐标绘制，兼容 DPR ≠ 1。
-        线宽按逻辑 2px 换算（QPainter 在带 DPR 的 QPixmap 上会再隐式乘 DPR，
-        此处不再重复计入，否则 Retina 上会粗一倍）。
+        保留给 _disp 的叠加层断言与旧坐标测试；屏幕绘制由 paintEvent 直接完成。
         """
         if self._source is None or self._source.isNull():
             return pm
-        # 源图坐标 -> 显示逻辑坐标的缩放比：带 DPR 的 QPixmap 上 QPainter 会
-        # 再隐式乘 DPR，因此这里必须用逻辑宽度，否则 DPR≠1 时叠加框被放大。
         k = source_to_widget_scale(
             pm.width() / effective_dpr(pm.devicePixelRatio()), self._source.width()
         )
         painter = QtGui.QPainter(pm)
-        overlay = QtGui.QColor(token("overlay"))
+        overlay = QtGui.QColor(token("overlay", self._palette_dark()))
         pen = QtGui.QPen(overlay, max(1.0, 2.0 / k), QtCore.Qt.PenStyle.DashLine)
         painter.setPen(pen)
         fill = QtGui.QColor(overlay)
@@ -456,6 +763,56 @@ class PreviewLabel(QtWidgets.QLabel):
             painter.drawRect(r)
         painter.end()
         return pm
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:  # noqa: N802
+        """自绘预览：圆角画布 + 源位图按视口缩放平移 + 高亮叠加。"""
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        outer = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = 16.0
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(outer, radius, radius)
+        dark = self._palette_dark()
+        bg = QtGui.QColor(self._canvas_color or token("preview_bg", dark))
+        painter.fillPath(path, bg)
+
+        if self._source is not None and not self._source.isNull():
+            geo = self._display_geometry()
+            if geo is not None:
+                dw, dh, ox, oy = geo
+                painter.save()
+                painter.setClipPath(path)
+                painter.setRenderHint(
+                    QtGui.QPainter.RenderHint.SmoothPixmapTransform, True
+                )
+                target = QtCore.QRectF(ox, oy, dw, dh)
+                painter.drawPixmap(
+                    target, self._source, QtCore.QRectF(self._source.rect())
+                )
+                if self._rects:
+                    k = dw / max(1, self._source.width())
+                    overlay = QtGui.QColor(token("overlay", dark))
+                    fill = QtGui.QColor(overlay)
+                    fill.setAlpha(28)
+                    pen = QtGui.QPen(overlay, 2.0, QtCore.Qt.PenStyle.DashLine)
+                    painter.setPen(pen)
+                    painter.setBrush(fill)
+                    for r in self._rects:
+                        painter.drawRect(
+                            QtCore.QRectF(
+                                ox + r.x() * k, oy + r.y() * k,
+                                r.width() * k, r.height() * k,
+                            )
+                        )
+                painter.restore()
+
+        border_pen = QtGui.QPen(
+            QtGui.QColor(token("border_soft", dark)), 1.0
+        )
+        painter.setPen(border_pen)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.end()
 
 
 def _hint_label(parent: QtWidgets.QWidget, text: str) -> QtWidgets.QLabel:
@@ -482,7 +839,7 @@ def _allow_compact_numeric_input(widget: QtWidgets.QAbstractSpinBox) -> None:
 class Ui_Form(object):
     def setupUi(self, Form):
         Form.setObjectName("Form")
-        Form.resize(1040, 680)
+        Form.resize(1160, 760)
         Form.setMinimumSize(QtCore.QSize(960, 640))
         icon = QtGui.QIcon()
         icon.addPixmap(QtGui.QPixmap(resource_path("ui", "3d.ico")), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
@@ -492,56 +849,202 @@ class Ui_Form(object):
         central = QtWidgets.QWidget(Form)
         central.setObjectName("central")
         Form.setCentralWidget(central)
-        root = QtWidgets.QHBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(10)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(12)
 
-        # ---- 左侧：预览区 + 翻页导航 ----
+        # ---- 顶部品牌栏：标识 + 标题 + 使用指南入口 ----
+        header = QtWidgets.QWidget(central)
+        header.setObjectName("brand_header")
+        header_row = QtWidgets.QHBoxLayout(header)
+        header_row.setContentsMargins(4, 0, 4, 0)
+        header_row.setSpacing(10)
+        self.label_brand_icon = QtWidgets.QLabel(header)
+        self.label_brand_icon.setObjectName("brand_icon")
+        self.label_brand_icon.setFixedSize(32, 32)
+        self.label_brand_icon.setScaledContents(True)
+        _brand_pix = QtGui.QPixmap(resource_path("ui", "3d.ico"))
+        if not _brand_pix.isNull():
+            self.label_brand_icon.setPixmap(
+                _brand_pix.scaled(
+                    32, 32,
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        header_row.addWidget(self.label_brand_icon)
+        brand_text = QtWidgets.QVBoxLayout()
+        brand_text.setContentsMargins(0, 0, 0, 0)
+        brand_text.setSpacing(0)
+        self.label_brand_title = QtWidgets.QLabel("手写模拟器", header)
+        self.label_brand_title.setObjectName("brand_title")
+        brand_text.addWidget(self.label_brand_title)
+        self.label_brand_sub = QtWidgets.QLabel("HandWriteSim · 把普通文字变成真实手写", header)
+        self.label_brand_sub.setObjectName("brand_sub")
+        brand_text.addWidget(self.label_brand_sub)
+        header_row.addLayout(brand_text)
+        header_row.addStretch(1)
+        self.label_live_badge = QtWidgets.QLabel("实时预览 · 本地离线", header)
+        self.label_live_badge.setObjectName("label_zoom")
+        header_row.addWidget(self.label_live_badge)
+        self.btn_guide = QtWidgets.QPushButton("使用指南", header)
+        self.btn_guide.setObjectName("btn_guide")
+        self.btn_guide.setProperty("link", True)
+        self.btn_guide.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_guide.setToolTip("打开使用指南，查看各功能用法")
+        header_row.addWidget(self.btn_guide)
+        root.addWidget(header)
+
+        # ---- 主体：左侧预览工作台 + 右侧参数面板 ----
+        body = QtWidgets.QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(16)
+        root.addLayout(body, 1)
+
         left = QtWidgets.QWidget(central)
+        left.setObjectName("preview_col")
         left_col = QtWidgets.QVBoxLayout(left)
         left_col.setContentsMargins(0, 0, 0, 0)
-        left_col.setSpacing(6)
-        self.label_11 = PreviewLabel(left)
+        left_col.setSpacing(10)
+
+        # 错误横幅：冷启动 / 参数 / 预设资源问题在此提示，可带一键处理入口
+        self.error_banner = QtWidgets.QFrame(left)
+        self.error_banner.setObjectName("error_banner")
+        error_row = QtWidgets.QHBoxLayout(self.error_banner)
+        error_row.setContentsMargins(12, 8, 8, 8)
+        error_row.setSpacing(8)
+        self.label_error_icon = QtWidgets.QLabel("!", self.error_banner)
+        self.label_error_icon.setObjectName("error_icon")
+        self.label_error_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        error_row.addWidget(self.label_error_icon)
+        self.label_error_message = QtWidgets.QLabel("", self.error_banner)
+        self.label_error_message.setObjectName("error_message")
+        self.label_error_message.setWordWrap(True)
+        self.label_error_message.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        error_row.addWidget(self.label_error_message, 1)
+        self.btn_error_action = QtWidgets.QPushButton("", self.error_banner)
+        self.btn_error_action.setObjectName("btn_error_action")
+        self.btn_error_action.setProperty("ghost", True)
+        self.btn_error_action.setVisible(False)
+        error_row.addWidget(self.btn_error_action)
+        self.btn_error_close = QtWidgets.QPushButton("×", self.error_banner)
+        self.btn_error_close.setObjectName("btn_error_close")
+        self.btn_error_close.setProperty("tool", True)
+        self.btn_error_close.setToolTip("关闭提示")
+        self.btn_error_close.setFixedWidth(28)
+        error_row.addWidget(self.btn_error_close)
+        self.error_banner.setVisible(False)
+        left_col.addWidget(self.error_banner)
+
+        # 预览卡片：顶部工具条（缩放）+ 画布 / 欢迎页 + 底部分页条
+        self.preview_card = QtWidgets.QFrame(left)
+        self.preview_card.setObjectName("preview_card")
+        card_layout = QtWidgets.QVBoxLayout(self.preview_card)
+        card_layout.setContentsMargins(12, 10, 12, 10)
+        card_layout.setSpacing(8)
+
+        topbar = QtWidgets.QFrame(self.preview_card)
+        topbar.setObjectName("preview_topbar")
+        top_row = QtWidgets.QHBoxLayout(topbar)
+        top_row.setContentsMargins(6, 0, 4, 0)
+        top_row.setSpacing(2)
+        self.label_preview_title = QtWidgets.QLabel("预览", topbar)
+        self.label_preview_title.setObjectName("preview_title")
+        top_row.addWidget(self.label_preview_title)
+        top_row.addStretch(1)
+        self.btn_zoom_out = QtWidgets.QPushButton("−", topbar)
+        self.btn_zoom_out.setObjectName("btn_zoom_out")
+        self.btn_zoom_out.setProperty("tool", True)
+        self.btn_zoom_out.setToolTip("缩小（Ctrl+-）")
+        self.btn_zoom_out.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        top_row.addWidget(self.btn_zoom_out)
+        self.btn_zoom_fit = QtWidgets.QPushButton("适应", topbar)
+        self.btn_zoom_fit.setObjectName("btn_zoom_fit")
+        self.btn_zoom_fit.setProperty("tool", True)
+        self.btn_zoom_fit.setToolTip("适应窗口（Ctrl+0）")
+        self.btn_zoom_fit.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        top_row.addWidget(self.btn_zoom_fit)
+        self.btn_zoom_actual = QtWidgets.QPushButton("1:1", topbar)
+        self.btn_zoom_actual.setObjectName("btn_zoom_actual")
+        self.btn_zoom_actual.setProperty("tool", True)
+        self.btn_zoom_actual.setToolTip("实际大小 100%（Ctrl+1）")
+        self.btn_zoom_actual.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        top_row.addWidget(self.btn_zoom_actual)
+        self.btn_zoom_in = QtWidgets.QPushButton("+", topbar)
+        self.btn_zoom_in.setObjectName("btn_zoom_in")
+        self.btn_zoom_in.setProperty("tool", True)
+        self.btn_zoom_in.setToolTip("放大（Ctrl++）")
+        self.btn_zoom_in.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        top_row.addWidget(self.btn_zoom_in)
+        self.label_zoom = QtWidgets.QLabel("100%", topbar)
+        self.label_zoom.setObjectName("label_zoom")
+        self.label_zoom.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.label_zoom.setToolTip("当前显示比例（100% = 预览图 1:1）")
+        top_row.addWidget(self.label_zoom)
+        card_layout.addWidget(topbar)
+
+        self.preview_stack = QtWidgets.QStackedWidget(self.preview_card)
+        self.preview_stack.setObjectName("preview_stage")
+        self.label_11 = PreviewLabel(self.preview_stack)
         self.label_11.setObjectName("label_11")
         self.label_11.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
         )
-        left_col.addWidget(self.label_11, 1)
-        row_nav = QtWidgets.QHBoxLayout()
-        self.btn_prev = QtWidgets.QPushButton(left)
+        self.preview_stack.addWidget(self.label_11)
+        self.welcome_panel = WelcomePanel(self.preview_stack)
+        self.preview_stack.addWidget(self.welcome_panel)
+        self.preview_stack.setCurrentWidget(self.label_11)
+        card_layout.addWidget(self.preview_stack, 1)
+
+        footer = QtWidgets.QFrame(self.preview_card)
+        footer.setObjectName("preview_footer")
+        row_nav = QtWidgets.QHBoxLayout(footer)
+        row_nav.setContentsMargins(4, 0, 4, 0)
+        row_nav.setSpacing(6)
+        self.btn_prev = QtWidgets.QPushButton("◀ 上一页", footer)
         self.btn_prev.setObjectName("btn_prev")
+        self.btn_prev.setProperty("ghost", True)
         row_nav.addWidget(self.btn_prev)
-        self.label_page = QtWidgets.QLabel(left)
+        self.label_page = QtWidgets.QLabel("第 1 / 1 页", footer)
         self.label_page.setObjectName("label_page")
         self.label_page.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        row_nav.addWidget(self.label_page, 1)
-        self.btn_next = QtWidgets.QPushButton(left)
+        row_nav.addWidget(self.label_page)
+        self.btn_next = QtWidgets.QPushButton("下一页 ▶", footer)
         self.btn_next.setObjectName("btn_next")
+        self.btn_next.setProperty("ghost", True)
         row_nav.addWidget(self.btn_next)
-        self.btn_preview_bg = QtWidgets.QPushButton(left)
+        row_nav.addStretch(1)
+        self.btn_preview_bg = QtWidgets.QPushButton("预览底色", footer)
         self.btn_preview_bg.setObjectName("btn_preview_bg")
+        self.btn_preview_bg.setProperty("ghost", True)
         row_nav.addWidget(self.btn_preview_bg)
-        self.btn_select_region = QtWidgets.QPushButton(left)
+        self.btn_select_region = QtWidgets.QPushButton("框选文字", footer)
         self.btn_select_region.setObjectName("btn_select_region")
+        self.btn_select_region.setProperty("ghost", True)
         self.btn_select_region.setCheckable(True)
         row_nav.addWidget(self.btn_select_region)
-        left_col.addLayout(row_nav)
-        root.addWidget(left, 1)
+        card_layout.addWidget(footer)
+        left_col.addWidget(self.preview_card, 1)
+        body.addWidget(left, 1)
 
-        # ---- 右侧：参数面板（可滚动） ----
+        # ---- 右侧参数面板（可滚动） ----
         scroll = QtWidgets.QScrollArea(central)
+        scroll.setObjectName("right_scroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         # 正常宽度下右栏内容完全适配（见 _allow_compact_numeric_input）；
         # 若系统字体/DPI 异常放大，仍允许横向滚动而不是把右侧控件永久裁掉。
         scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         right = QtWidgets.QWidget(central)
-        right.setFixedWidth(400)
+        right.setObjectName("right_panel")
+        right.setFixedWidth(410)
         right_col = QtWidgets.QVBoxLayout(right)
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(8)
         right_col.addWidget(scroll, 1)
-        root.addWidget(right)
+        body.addWidget(right)
         panel = QtWidgets.QWidget(scroll)
         scroll.setWidget(panel)
         self.panel = panel  # 右栏滚动内容容器（便于定位控件与测试断言）
@@ -647,9 +1150,6 @@ class Ui_Form(object):
         self.region_list.setMaximumHeight(120)
         gr.addWidget(self.region_list)
         row_region_btns = QtWidgets.QHBoxLayout()
-        self.btn_manual_regions = QtWidgets.QPushButton(self.group_regions)
-        self.btn_manual_regions.setObjectName("btn_manual_regions")
-        row_region_btns.addWidget(self.btn_manual_regions)
         self.btn_region_delete = QtWidgets.QPushButton(self.group_regions)
         self.btn_region_delete.setObjectName("btn_region_delete")
         row_region_btns.addWidget(self.btn_region_delete)
@@ -1122,24 +1622,28 @@ class Ui_Form(object):
         # 面板底部留伸缩空间：全部折叠时组头紧凑排列，不被均分拉高
         v.addStretch(1)
 
-        # 预览 / 导出
-        row_btn = QtWidgets.QHBoxLayout()
-        self.pushButton_3 = QtWidgets.QPushButton(panel)
+        # 预览 / 导出：固定在右栏底部的大号主操作区
+        self.action_bar = QtWidgets.QFrame(right)
+        self.action_bar.setObjectName("action_bar")
+        row_btn = QtWidgets.QHBoxLayout(self.action_bar)
+        row_btn.setContentsMargins(2, 8, 2, 0)
+        row_btn.setSpacing(8)
+        self.pushButton_3 = QtWidgets.QPushButton(self.action_bar)
         self.pushButton_3.setObjectName("pushButton_3")
-        self.pushButton_3.setProperty("primary", True)
-        self.pushButton_3.setMinimumHeight(34)
+        self.pushButton_3.setProperty("secondary", True)
+        self.pushButton_3.setMinimumHeight(38)
         row_btn.addWidget(self.pushButton_3, 1)
-        self.pushButton_5 = QtWidgets.QPushButton(panel)
+        self.pushButton_5 = QtWidgets.QPushButton(self.action_bar)
         self.pushButton_5.setObjectName("pushButton_5")
-        self.pushButton_5.setProperty("primary", True)
-        self.pushButton_5.setMinimumHeight(34)
+        self.pushButton_5.setProperty("secondary", True)
+        self.pushButton_5.setMinimumHeight(38)
         row_btn.addWidget(self.pushButton_5, 1)
-        self.pushButton_7 = QtWidgets.QPushButton(panel)
+        self.pushButton_7 = QtWidgets.QPushButton(self.action_bar)
         self.pushButton_7.setObjectName("pushButton_7")
         self.pushButton_7.setProperty("primary", True)
-        self.pushButton_7.setMinimumHeight(34)
+        self.pushButton_7.setMinimumHeight(38)
         row_btn.addWidget(self.pushButton_7, 1)
-        right_col.addLayout(row_btn)
+        right_col.addWidget(self.action_bar)
 
         # 右栏宽度固定 400px（视口约 390px）。数值框默认按范围最大值的完整
         # 位数计算最小宽度，排版/格子两组会把内容撑到 600px 以上；统一允许
@@ -1191,7 +1695,7 @@ class Ui_Form(object):
 
     def retranslateUi(self, Form):
         _translate = QtCore.QCoreApplication.translate
-        Form.setWindowTitle(_translate("Form", "手写模拟"))
+        Form.setWindowTitle(_translate("Form", "手写模拟器"))
         self.btn_prev.setText("◀ 上一页")
         self.btn_next.setText("下一页 ▶")
         self.btn_preview_bg.setText("预览底色")
@@ -1202,13 +1706,8 @@ class Ui_Form(object):
         )
         self.group_regions.setTitle("手写 / 打印混排")
         self.label_regions_hint.setText(
-            "「框选文字」后在预览图拖出矩形；或点「手动框选…」在整页一次画多个文本框 / 横线并逐框填字。"
-            "单击列表项可调整边框，双击可编辑文字。"
-        )
-        self.btn_manual_regions.setText("手动框选…")
-        self.btn_manual_regions.setToolTip(
-            "打开整页手动框选窗口：画多个文本框或横线基线，逐框填写文字并自动分色；"
-            "只替换本页手动标注，不影响文档自动识别出的填空区域"
+            "点「框选文字」后在预览图上拖出矩形，即可为框内文字单独设置字体与样式。"
+            "单击列表项可调整边框，双击可编辑文字；悬浮列表项会在预览图上高亮对应区域。"
         )
         self.btn_region_delete.setText("删除选中")
         self.btn_region_clear.setText("清空")

@@ -561,26 +561,28 @@ class HandwritingParams:
                 if role.perturb_theta_sigma is not None and role.perturb_theta_sigma < 0:
                     raise self.ValidationError(f"角色 {role.id} 的 perturb_theta_sigma 不能为负")
         # 校验 paragraphs（含 runs）
-        if self.paragraphs:
-            for idx, para in enumerate(self.paragraphs, start=1):
-                if para.align not in ("left", "center", "right"):
-                    raise self.ValidationError(f"段落 {idx} 的未知对齐方式：{para.align!r}")
-                _check_number(para.first_line_indent, f"段落 {idx} 的 first_line_indent")
-                if para.first_line_indent < 0:
-                    raise self.ValidationError(f"段落 {idx} 的首行缩进不能为负")
-                if para.runs is not None:
-                    for ri, run in enumerate(para.runs, start=1):
-                        if isinstance(run.role_id, bool) or not isinstance(run.role_id, int):
-                            raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 role_id 必须是整数")
-                        if run.font_size is not None:
-                            _check_number(run.font_size, f"段落 {idx} 的第 {ri} 个 Run 的 font_size")
-                            if run.font_size < 0:
-                                raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 font_size 不能为负")
-                        if run.color is not None and not isinstance(run.color, str):
-                            raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的颜色必须是字符串")
-                        if run.role_id < 0:
-                            raise self.ValidationError(f"段落 {idx} 的第 {ri} 个 Run 的 role_id 不能为负")
-                        # role 存在性不强制，渲染时回落 0
+        def _validate_paragraph(para: Paragraph, label: str) -> None:
+            if para.align not in ("left", "center", "right"):
+                raise self.ValidationError(f"{label} 的未知对齐方式：{para.align!r}")
+            _check_number(para.first_line_indent, f"{label} 的 first_line_indent")
+            if para.first_line_indent < 0:
+                raise self.ValidationError(f"{label} 的首行缩进不能为负")
+            if para.runs is not None:
+                for ri, run in enumerate(para.runs, start=1):
+                    if isinstance(run.role_id, bool) or not isinstance(run.role_id, int):
+                        raise self.ValidationError(f"{label} 的第 {ri} 个 Run 的 role_id 必须是整数")
+                    if run.font_size is not None:
+                        _check_number(run.font_size, f"{label} 的第 {ri} 个 Run 的 font_size")
+                        if run.font_size < 0:
+                            raise self.ValidationError(f"{label} 的第 {ri} 个 Run 的 font_size 不能为负")
+                    if run.color is not None and not isinstance(run.color, str):
+                        raise self.ValidationError(f"{label} 的第 {ri} 个 Run 的颜色必须是字符串")
+                    if run.role_id < 0:
+                        raise self.ValidationError(f"{label} 的第 {ri} 个 Run 的 role_id 不能为负")
+                    # role 存在性不强制，渲染时回落 0
+
+        for idx, para in enumerate(self.paragraphs or [], start=1):
+            _validate_paragraph(para, f"段落 {idx}")
         for i, region in enumerate(self.regions or [], start=1):
             for n_name in ("x", "y", "w", "h", "page", "font_size", "indent_em"):
                 _check_number(getattr(region, n_name), f"文字区域 {i} 的 {n_name}")
@@ -641,6 +643,8 @@ class HandwritingParams:
                     parse_color(region.color)
                 except ValueError as exc:
                     raise self.ValidationError(f"文字区域 {i} 的颜色格式无效：{exc}") from exc
+            for pidx, para in enumerate(region.paragraphs or [], start=1):
+                _validate_paragraph(para, f"文字区域 {i} 的段落 {pidx}")
         if self.miswrite_rewrite_mode not in ("above", "rewrite"):
             raise self.ValidationError(
                 f"未知重写方式：{self.miswrite_rewrite_mode!r}，可选 above/rewrite"

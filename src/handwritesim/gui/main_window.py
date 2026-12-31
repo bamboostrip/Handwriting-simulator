@@ -48,7 +48,7 @@ from ..core import doc_render
 from ..core import paper
 from ..core import presets
 from ..core.paper import PaperStyle
-from ..core.docx_io import load_paragraphs_with_runs, extract_roles_from_paragraphs, _is_chinese_heading, has_docx_highlights
+from ..core.preset_assets import describe_issues, resolve_asset_fallbacks
 from .role_manager import RoleManagerDialog, role_background
 from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
 from ..core.updater import (
@@ -68,6 +68,7 @@ from .background_dialog import (
 )
 from .region_dialog import RegionDialog
 from .update_dialog import UpdateDialog
+from .viewport import MAX_ABS_SCALE
 from .workers import RenderWorker
 from .ui import (
     Ui_Form,
@@ -212,23 +213,19 @@ class MainWindow(QMainWindow):
         self._preview_index = 0
         # 框选文字区域（原始背景像素坐标）与最近一次预览的降采样比例
         self._regions: list[TextRegion] = []
-        # 由「手动框选…」窗口生成的区域（WeakValueDictionary 以 id 为键、
-        # 弱引用为值：TextRegion 是未设 eq=False 的 dataclass，不可哈希；
-        # 判断时再以 `is` 校验对象身份，彻底避免 id 复用误判）
-        self._manual_regions: weakref.WeakValueDictionary[int, TextRegion] = (
-            weakref.WeakValueDictionary()
-        )
         # 由「生成文字区域」按格子批量生成的区域：重新生成/换背景/改格距时只替换这一批，
-        # 不影响手动框选与文档自动识别的区域。
+        # 不影响预览框选与文档自动识别的区域。
         self._grid_regions: weakref.WeakValueDictionary[int, TextRegion] = (
             weakref.WeakValueDictionary()
         )
-        # 预览图上「框选文字」生成的区域（`_on_region_selected`）：页序变化时与手动框选
-        # 同样按源页跟随。**不能**并入 `_manual_regions`——`_on_manual_regions` 会丢掉
-        # 空文本框并给无色框随机赋色。
+        # 预览图上「框选文字」生成的区域（`_on_region_selected`）：页序变化时按源页跟随。
         self._user_regions: weakref.WeakValueDictionary[int, TextRegion] = (
             weakref.WeakValueDictionary()
         )
+        # 错误横幅当前的一键操作回调；None 表示只展示信息 / 关闭
+        self._error_action: Callable[[], None] | None = None
+        # 横幅是否常驻（预设资源回退提示等）：常驻横幅不因下一次预览成功自动消失
+        self._error_sticky = False
         self._preview_scale = 1.0
         # 上一次的区域数量：用于「首次生成区域时自动展开文字区域组」
         self._region_count_last = 0
@@ -272,6 +269,7 @@ class MainWindow(QMainWindow):
         self._refresh_preset_combo()
         self._refresh_region_list()   # 初始化 ② 组头计数（文字区域（0））
         self._update_page_nav()
+        self._update_welcome_state()
 
         # 启动时后台异步检查更新（延迟 1.5 秒，避免阻塞启动）
         self._update_check_worker: CheckUpdateWorker | None = None
@@ -311,6 +309,164 @@ class MainWindow(QMainWindow):
         self._ui.btn_theme.setToolTip(
             f"当前主题：{label}（点击切换 跟随系统 → 浅色 → 深色）"
         )
+
+    # ------------------------------------------------------------------
+    # 视图辅助：缩放条 / 错误横幅 / 首次引导 / 使用指南
+    # ------------------------------------------------------------------
+    def _on_view_changed(self) -> None:
+        """刷新缩放条百分比与可用状态（适应 / 缩放 / 换页 / 重置都会触发）。"""
+        ui = self._ui
+        label = ui.label_11
+        pct = label.zoom_percent()
+        ui.label_zoom.setText(f"{pct}%" if pct > 0 else "—")
+        fit = label.is_fit_view()
+        ui.btn_zoom_out.setEnabled(pct > 0 and not fit)
+        ui.btn_zoom_fit.setEnabled(pct > 0 and not fit)
+        ui.btn_zoom_actual.setEnabled(pct > 0)
+        ui.btn_zoom_in.setEnabled(
+            pct > 0 and label.scale_factor() < MAX_ABS_SCALE - 1e-6
+        )
+
+    def _show_error(
+        self,
+        message: str,
+        *,
+        action_text: str = "",
+        action: Callable[[], None] | None = None,
+        sticky: bool = False,
+    ) -> None:
+        """在预览区顶部显示可操作错误横幅（比模态弹窗更轻，不打断输入）。"""
+        text = str(message or "").strip()
+        if not text:
+            self._hide_error()
+            return
+        ui = self._ui
+        ui.label_error_message.setText(text)
+        self._error_sticky = bool(sticky)
+        self._error_action = action
+        ui.btn_error_action.setText(action_text)
+        ui.btn_error_action.setVisible(bool(action_text) and action is not None)
+        ui.error_banner.setVisible(True)
+
+    def _show_param_error(self, message: str) -> None:
+        """参数校验失败：显示横幅，并按「缺字体 / 缺背景」给出一键选择入口。"""
+        text = str(message)
+        if "字体" in text:
+            self._show_error(text, action_text="选择字体…", action=self._choose_font)
+        elif "背景" in text or "底图" in text:
+            self._show_error(text, action_text="选择背景…", action=self._choose_background_dialog)
+        else:
+            self._show_error(text)
+
+    def _hide_error(self) -> None:
+        self._error_action = None
+        self._error_sticky = False
+        self._ui.btn_error_action.setVisible(False)
+        self._ui.error_banner.setVisible(False)
+
+    def _on_error_action(self) -> None:
+        action = self._error_action
+        if callable(action):
+            action()
+
+    def _show_guide(self) -> None:
+        from .guide_dialog import GuideDialog
+
+        GuideDialog(self).exec()
+
+    def _update_welcome_state(self) -> None:
+        """没有正文 / 背景 / 区域 / 预览时显示首次引导，否则显示画布。"""
+        ui = self._ui
+        if not hasattr(ui, "welcome_panel"):
+            return
+        # 只有输入了正文（或已有区域）才离开欢迎页；仅先选背景/字体时保留引导，
+        # 等预览真正产出后由 _on_preview_ready 切到画布，避免“点了背景却只剩空画布”。
+        empty = (
+            not ui.textEdit.toPlainText().strip()
+            and not self._regions
+            and not self._preview_pages
+        )
+        target = ui.welcome_panel if empty else ui.label_11
+        if ui.preview_stack.currentWidget() is not target:
+            ui.preview_stack.setCurrentWidget(target)
+
+    def _use_demo_assets(self) -> None:
+        """首次引导的「用示例素材开始」：自动挑选字体 / 纸张并填入示例文案。"""
+        root = Path(assets_root())
+        font_dirs = [root / "fonts"]
+        font_exts = {".ttf", ".ttc", ".otf"}
+        fonts: list[Path] = []
+        for folder in font_dirs:
+            if folder.is_dir():
+                fonts.extend(
+                    p for p in sorted(folder.iterdir())
+                    if p.is_file() and p.suffix.lower() in font_exts
+                )
+        bg_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        bgs: list[Path] = []
+        bg_root = root / "backgrounds"
+        if bg_root.is_dir():
+            bgs = [
+                p for p in sorted(bg_root.rglob("*"))
+                if p.is_file() and p.suffix.lower() in bg_exts
+            ]
+        if not fonts or not bgs:
+            self._show_error(
+                "没有找到可用的示例素材：请先把字体文件放进软件旁的 fonts/ 文件夹，"
+                "或直接点「选择字体…」「选择背景…」手动指定。",
+                action_text="选择字体…",
+                action=self._choose_font,
+            )
+            return
+        ui = self._ui
+        # 优先载入内置示例预设：字号 / 页边距与信纸配套，首屏即可看到自然排版
+        for preset_name in ("华阳体 实线信纸.json", "华阳体 实现信纸.json", "华阳体 白纸.json"):
+            preset_path = root / "presets" / preset_name
+            if not preset_path.is_file():
+                continue
+            if self._load_preset_with_fallback(str(preset_path)):
+                if not ui.textEdit.toPlainText().strip():
+                    ui.textEdit.setPlainText(
+                        "你好，这是一张手写稿。\n\n愿你的每一笔，都自然又好看。"
+                    )
+                ui.lineEdit_14.setText("示例素材 · 可直接预览与导出")
+                # 预设发生资源回退时 _load_preset_with_fallback 已设置 sticky 横幅；
+                # 不能在这里清掉，否则用户看不到字体/背景被替换的说明。
+                if not getattr(self, "_error_sticky", False):
+                    self._hide_error()
+                self._update_welcome_state()
+                self._preview_timer.start()
+                self._status_label.setText("已载入示例素材，正在生成预览…")
+                return
+
+        preferred_fonts = ("华阳手写体.ttf", "李国夫手写体.ttf", "青叶手写体.ttf")
+        font = next(
+            (next((p for p in fonts if p.name == name), None) for name in preferred_fonts
+            if any(p.name == name for p in fonts)),
+            fonts[0],
+        )
+        preferred_bgs = ("实线信纸.webp", "白色条纸.webp", "发黄 条纸.webp")
+        bg = next(
+            (next((p for p in bgs if p.name == name), None) for name in preferred_bgs
+            if any(p.name == name for p in bgs)),
+            bgs[0],
+        )
+        ui.lineEdit.setText(str(font))
+        ui.lineEdit_2.setText(str(bg))
+        ui.lineEdit_14.setText("示例素材 · 可直接预览与导出")
+        if not ui.textEdit.toPlainText().strip():
+            ui.textEdit.setPlainText(
+                "你好，这是一张手写稿。\n\n愿你的每一笔，都自然又好看。"
+            )
+        self._paper_style = None
+        self._doc_template = None
+        self._pdf_template = None
+        self._doc_pages = None
+        self._reset_view_pending = True
+        self._hide_error()
+        self._update_welcome_state()
+        self._preview_timer.start()
+        self._status_label.setText("已载入示例素材，正在生成预览…")
 
     def _cycle_theme(self) -> None:
         """状态栏主题按钮：三态循环并立即应用、持久化。"""
@@ -368,10 +524,23 @@ class MainWindow(QMainWindow):
         ui.btn_prev.clicked.connect(self._prev_page)
         ui.btn_next.clicked.connect(self._next_page)
         ui.btn_preview_bg.clicked.connect(self._toggle_preview_bg)
+        # 预览缩放 / 平移控制
+        ui.btn_zoom_out.clicked.connect(ui.label_11.zoom_out)
+        ui.btn_zoom_fit.clicked.connect(ui.label_11.reset_view)
+        ui.btn_zoom_actual.clicked.connect(ui.label_11.set_actual_zoom)
+        ui.btn_zoom_in.clicked.connect(ui.label_11.zoom_in)
+        ui.label_11.view_changed.connect(self._on_view_changed)
+        # 首次引导 / 错误横幅 / 使用指南
+        ui.btn_guide.clicked.connect(self._show_guide)
+        ui.btn_error_close.clicked.connect(self._hide_error)
+        ui.btn_error_action.clicked.connect(self._on_error_action)
+        ui.welcome_panel.demo_requested.connect(self._use_demo_assets)
+        ui.welcome_panel.font_requested.connect(self._choose_font)
+        ui.welcome_panel.background_requested.connect(self._choose_background_dialog)
+        ui.welcome_panel.guide_requested.connect(self._show_guide)
         # 框选文字区域
         ui.btn_select_region.toggled.connect(self._on_region_mode_toggled)
         ui.label_11.region_selected.connect(self._on_region_selected)
-        ui.btn_manual_regions.clicked.connect(self._on_manual_regions)
         ui.btn_region_delete.clicked.connect(self._delete_selected_region)
         ui.btn_region_clear.clicked.connect(self._clear_regions)
         ui.region_list.itemDoubleClicked.connect(self._edit_region)
@@ -403,7 +572,10 @@ class MainWindow(QMainWindow):
         # 段落状态提示行：段数 / 字数 / 选区字数实时刷新
         ui.textEdit.textChanged.connect(self._update_para_status)
         ui.textEdit.selectionChanged.connect(self._update_para_status)
+        ui.textEdit.textChanged.connect(self._update_welcome_state)
+        ui.lineEdit_2.textChanged.connect(self._update_welcome_state)
         self._update_para_status()
+        self._on_view_changed()
         self._connect_auto_preview()
 
     def _update_miswrite_rate_label(self, value: int) -> None:
@@ -713,6 +885,12 @@ class MainWindow(QMainWindow):
         editor.setTextCursor(cursor)
 
     def _import_docx(self) -> None:
+        from ..core.docx_io import (
+            extract_roles_from_paragraphs,
+            has_docx_highlights,
+            load_paragraphs_with_runs,
+        )
+
         path, _ = QFileDialog.getOpenFileName(self, "导入 docx", "", "Word 文档 (*.docx)")
         if not path:
             return
@@ -835,146 +1013,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 框选文字区域（手写 / 打印混排）
     # ------------------------------------------------------------------
-    def _manual_items_for_page(self, page: int) -> list[dict]:
-        """提取当前页由「手动框选…」生成的标注，供再次打开对话框恢复编辑。
-
-        每个 item 附带 ``_source``（原 TextRegion 对象）：对话框内移动标注时
-        该引用随 item 一起保留，重建区域时据此继承逐区域参数；新建标注没有
-        该键，使用默认值。不按序号/几何匹配，避免删框或移框后错配字段。
-        """
-        items: list[dict] = []
-        for region in self._regions:
-            if self._manual_regions.get(id(region)) is not region or region.page != page:
-                continue
-            items.append({
-                "kind": "line" if region.valign == "bottom" else "box",
-                "x": region.x,
-                "y": region.y,
-                "w": region.w,
-                "h": region.h,
-                "text": region.text,
-                "color": region.color or "",
-                "_source": region,
-            })
-        return items
-
-    def _drop_manual_regions(self) -> bool:
-        """移除手动框选生成的区域并清空跟踪状态（自动识别区域保留）。"""
-        if not self._manual_regions:
+    def _drop_user_regions(self) -> bool:
+        """移除预览图上「框选文字」生成的区域（保留格线生成与文档自动识别区域）。"""
+        if not self._user_regions:
             return False
         kept = [
             r for r in self._regions
-            if self._manual_regions.get(id(r)) is not r
+            if self._user_regions.get(id(r)) is not r
         ]
         removed = len(kept) != len(self._regions)
         self._regions = kept
-        self._manual_regions.clear()
+        self._user_regions.clear()
         if removed:
             self._cancel_region_edit()
             self._refresh_region_list()
         return removed
-
-    def _on_manual_regions(self) -> None:
-        """整页手动框选：一次画出多个文本框 / 横线基线并逐框填写内容。
-
-        只替换当前页由本窗口生成的手动标注；文档底图导入时自动识别出的
-        高亮 / 表格填空区域原样保留（规避 PR #4 中手动区域非空时吞掉自动
-        区域、导致底图已擦字却无手写内容的问题）。
-        """
-        from ..core.models import parse_color
-        from .manual_region_dialog import ManualRegionDialog, next_color
-
-        page = self._preview_index + 1
-        bg_path = self._ui.lineEdit_2.text().strip()
-        # 多页文档底图：lineEdit_2 始终是首页路径，必须按预览页取对应底图，
-        # 否则会在第 2 页上对着第 1 页画框，坐标与页面内容全错位。
-        if self._doc_pages and 0 <= self._preview_index < len(self._doc_pages):
-            bg_path = self._doc_pages[self._preview_index]
-        if not (bg_path and Path(bg_path).is_file()):
-            QMessageBox.information(self, "手动框选", "请先选择有效的背景图片。")
-            return
-        try:
-            with Image.open(bg_path) as bg:
-                bw, bh = bg.size
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "手动框选", f"读取背景图片失败：{exc}")
-            return
-        line_height = max(
-            24, self._int_of(self._ui.lineEdit_9, 36)
-            + self._int_of(self._ui.lineEdit_8, 48)
-        )
-        grid = self._grid_from_ui() if self._ui.checkBox_grid.isChecked() else None
-        existing = self._manual_items_for_page(page)
-        dlg = ManualRegionDialog(
-            self,
-            page_path=bg_path,
-            page_label=f"第 {page} 页",
-            items=existing,
-            line_height=line_height,
-            grid=grid,
-        )
-        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            return
-        items = dlg.items
-
-        def _as_int(value: object, default: int) -> int:
-            try:
-                return int(value)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
-                return default
-
-        from dataclasses import fields as dataclass_fields
-
-        used_colors = [str(item.get("color") or "") for item in items]
-        # 逐区域参数（字体/字号/角色/边距/扰动覆盖等）随 item 继承，仅坐标、文字、
-        # 颜色、纵向对齐与页码以本次对话框结果为准；新建标注无 _source 走默认值。
-        inherit_excluded = {"x", "y", "w", "h", "text", "color", "valign", "page"}
-        inherit_fields = [
-            f.name for f in dataclass_fields(TextRegion) if f.name not in inherit_excluded
-        ]
-        new_regions: list[TextRegion] = []
-        for item in items:
-            text = str(item.get("text") or "").strip()
-            if not text:
-                continue
-            color = str(item.get("color") or "")
-            try:
-                parse_color(color)
-            except ValueError:
-                color = next_color(used_colors)
-                used_colors.append(color)
-            x = max(0, min(_as_int(item.get("x"), 0), max(0, bw - 8)))
-            y = max(0, min(_as_int(item.get("y"), 0), max(0, bh - 8)))
-            w = max(8, min(_as_int(item.get("w"), 8), bw - x))
-            h = max(8, min(_as_int(item.get("h"), 8), bh - y))
-            inherited: dict[str, object] = {}
-            source = item.get("_source")
-            if isinstance(source, TextRegion):
-                for name in inherit_fields:
-                    inherited[name] = copy.deepcopy(getattr(source, name))
-            new_regions.append(
-                TextRegion(
-                    x=x, y=y, w=w, h=h,
-                    text=text,
-                    page=page,
-                    color=color,
-                    valign="bottom" if item.get("kind") == "line" else "top",
-                    **inherited,
-                )
-            )
-        if items and not new_regions:
-            QMessageBox.information(self, "手动框选", "请至少在其中一个框内填写文字。")
-            return
-        kept = [
-            r for r in self._regions
-            if not (self._manual_regions.get(id(r)) is r and r.page == page)
-        ]
-        self._regions = kept + new_regions
-        for region in new_regions:
-            self._manual_regions[id(region)] = region
-        self._cancel_region_edit()
-        self._refresh_region_list()
-        self._preview_timer.start()
 
     def _on_region_mode_toggled(self, checked: bool) -> None:
         """预览区进入 / 退出框选模式。"""
@@ -1069,7 +1122,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _region_color_icon(color: str) -> QtGui.QIcon | None:
-        """区域列表里的墨色小色块（与手动框选画布色块、手写墨色一致）。"""
+        """区域列表里的墨色小色块（与手写墨色一致）。"""
         from ..core.models import parse_color
         from PySide6.QtWidgets import QApplication
 
@@ -1109,7 +1162,7 @@ class MainWindow(QMainWindow):
                     item.setIcon(icon)
                 tips.append(f"墨色：{region.color}")
             if region.valign == "bottom":
-                tips.append("文字贴住框底基线（横线区域）")
+                tips.append("文字贴住框底基线（按行生成 / 自动区域）")
             if tips:
                 item.setToolTip("\n".join(tips))
             lst.addItem(item)
@@ -1122,6 +1175,7 @@ class MainWindow(QMainWindow):
         if self._regions and self._region_count_last == 0:
             section.set_collapsed(False, notify=False)
         self._region_count_last = len(self._regions)
+        self._update_welcome_state()
 
     def apply_font_to_table(
         self, table_index: int, font_path: str, font_size: int
@@ -1206,10 +1260,13 @@ class MainWindow(QMainWindow):
             self._show_page(region.page - 1)
         self._editing_row = row
         s = self._preview_scale_now()
-        self._ui.label_11.begin_region_edit(QRect(
+        preview_rect = QRect(
             round(region.x / s), round(region.y / s),
             max(1, round(region.w / s)), max(1, round(region.h / s)),
-        ))
+        )
+        self._ui.label_11.begin_region_edit(preview_rect)
+        # 单击列表项时把该区域聚焦到预览中央（上限 200%，不越界），方便微调
+        self._ui.label_11.focus_region(preview_rect)
 
     def _on_region_geometry_changed(self, rect) -> None:
         """预览图上拖动/缩放完成：写回区域坐标并自动刷新预览。"""
@@ -1268,7 +1325,6 @@ class MainWindow(QMainWindow):
         if not self._regions:
             return
         self._regions.clear()
-        self._manual_regions.clear()
         self._user_regions.clear()
         self._grid_regions.clear()
         self._editing_row = None
@@ -1452,15 +1508,15 @@ class MainWindow(QMainWindow):
             or self._doc_template is not None
         )
         if changed:
-            # 背景更换：旧背景上的自动 / 手动 / 批量区域全部失效
+            # 背景更换：旧背景上的自动 / 框选 / 批量区域全部失效
             self._regions.clear()
-            self._manual_regions.clear()
             self._user_regions.clear()
             self._grid_regions.clear()
             self._editing_row = None
             ui.label_11.end_region_edit()
             self._show_region_highlight(None)
             self._refresh_region_list()
+            self._reset_view_pending = True
         if pages != old_pages:
             # 页面序列变化（含首图不变、仅增删/调序后续页）：逐页上边距与格子基准失效
             self._invalidate_background_grid_state()
@@ -1529,7 +1585,7 @@ class MainWindow(QMainWindow):
         1. 不同文档（含首次应用）：清空跟踪，只保留请求的自动区域，不计丢弃；
         2. 同文档、页序 / 处理方式都没变：原样重应用保留当前列表（含对自动区域的改字 /
            删条目）；安全网按「列表为空」启发式恢复请求里的自动区域；
-        3. 同文档但页序 / 处理方式变了：自动区域按请求重建，手动 / 预览框选区域经
+        3. 同文档但页序 / 处理方式变了：自动区域按请求重建，预览框选区域经
            `_carry_user_regions` 按源页跟随 / 复制，被移除的计数；格线区域随格子基准失效
            （仅切处理方式而页面路径相同时格距基准保留，但格线区域仍清空）。
         已知限制：删掉某条自动区域后原样重应用不恢复（列表非空，安全网不触发）。
@@ -1538,7 +1594,6 @@ class MainWindow(QMainWindow):
         old = self._doc_template
         new = request.template
         if old is None or not old.same_document_as(new):
-            self._manual_regions.clear()
             self._user_regions.clear()
             self._grid_regions.clear()
             return request_regions, 0
@@ -1557,35 +1612,29 @@ class MainWindow(QMainWindow):
     def _carry_user_regions(
         self, old_sources: list[int], new_sources: list[int]
     ) -> tuple[list[TextRegion], int]:
-        """页序 / 处理方式变化时，手动与预览框选区域按「旧模板页 → 源页 → 新模板页」跟随。
+        """页序 / 处理方式变化时，预览框选区域按「旧模板页 → 源页 → 新模板页」跟随。
 
         返回 (保留的区域, 丢弃数)。同一源页的旧页面副本按出现顺序与新副本一一配对，
         该页上的全部跟踪区域整体迁移；多出的新副本复制最后一个带跟踪区域的已配对旧页，
         被取消的旧副本整页丢弃并计数；源页取消勾选 / 旧页越界的同样丢弃并计数。
-        原对象与克隆按来源重新登记回 `_manual_regions` / `_user_regions`。
+        原对象与克隆重新登记回 `_user_regions`。
         """
-        manual, user = self._manual_regions, self._user_regions
-        # 先按旧模板页固化每个跟踪区域与来源：下一轮会就地改写 page，不能再从 page 反推。
-        # 同一页上的多个框必须一起迁移 / 复制，不能按区域逐个消耗目标页副本。
-        entries: list[tuple[TextRegion, int, str]] = []
-        by_old_page: dict[int, list[tuple[TextRegion, str]]] = {}
+        user = self._user_regions
+        entries: list[tuple[TextRegion, int]] = []
+        by_old_page: dict[int, list[TextRegion]] = {}
         seen: set[int] = set()
         dropped = 0
         for region in self._regions:
-            if manual.get(id(region)) is region:
-                origin = "manual"
-            elif user.get(id(region)) is region:
-                origin = "user"
-            else:
+            if user.get(id(region)) is not region:
                 continue
             if id(region) in seen:
                 continue
             seen.add(id(region))
             if not 1 <= region.page <= len(old_sources):
-                dropped += 1  # 旧模板页越界：无法归属源页，丢弃
+                dropped += 1
                 continue
-            entries.append((region, region.page, origin))
-            by_old_page.setdefault(region.page, []).append((region, origin))
+            entries.append((region, region.page))
+            by_old_page.setdefault(region.page, []).append(region)
 
         old_pages_by_source: dict[int, list[int]] = {}
         for page, source in enumerate(old_sources, start=1):
@@ -1594,8 +1643,6 @@ class MainWindow(QMainWindow):
         for page, source in enumerate(new_sources, start=1):
             new_pages_by_source.setdefault(source, []).append(page)
 
-        # 旧模板页 → 新模板页（同源页按出现顺序一一配对）；多出的新副本从最后一个
-        # 有跟踪区域的已配对旧页整体复制，克隆追加顺序按新模板页序排列。
         old_to_new: dict[int, int] = {}
         clone_plan: list[tuple[int, int]] = []
         for source, new_pages in new_pages_by_source.items():
@@ -1603,8 +1650,6 @@ class MainWindow(QMainWindow):
             paired = min(len(old_pages), len(new_pages))
             for index in range(paired):
                 old_to_new[old_pages[index]] = new_pages[index]
-            # 配对顺序不保证最后一个旧副本有框；取最后一个带跟踪区域的已配对旧页作为
-            # 复制源，保持旧实现「复制页各带一份」的语义，避免新副本空框。
             clone_base = next(
                 (
                     old_pages[index]
@@ -1619,25 +1664,22 @@ class MainWindow(QMainWindow):
                 )
         clone_plan.sort(key=lambda item: item[1])
 
-        # 身份与来源已固化：跟踪在此按原对象 / 克隆重建
-        manual.clear()
         user.clear()
         carried: list[TextRegion] = []
-        for region, old_page, origin in entries:
+        for region, old_page in entries:
             new_page = old_to_new.get(old_page)
             if new_page is None:
-                dropped += 1  # 该旧页面副本在新模板中已不存在：整页丢弃并计数
+                dropped += 1
                 continue
             region.page = new_page
             carried.append(region)
-            (manual if origin == "manual" else user)[id(region)] = region
+            user[id(region)] = region
         for old_page, new_page in clone_plan:
-            # 新页序里多出的页面副本复制该旧页上的全部跟踪区域
-            for region, origin in by_old_page.get(old_page, ()):
+            for region in by_old_page.get(old_page, ()):
                 clone = copy.deepcopy(region)
                 clone.page = new_page
                 carried.append(clone)
-                (manual if origin == "manual" else user)[id(clone)] = clone
+                user[id(clone)] = clone
         return carried, dropped
 
     def _apply_document_request(
@@ -1653,6 +1695,7 @@ class MainWindow(QMainWindow):
             # 模板页序列变化但首图不变时 setText 不发 textChanged，
             # 必须显式让旧格距 / 逐页上边距失效。
             self._invalidate_background_grid_state()
+            self._reset_view_pending = True
         regions = list(request.regions or [])
         if regions:
             self._sync_detected_roles(regions)
@@ -1672,7 +1715,7 @@ class MainWindow(QMainWindow):
         self._background_dpi = float(request.dpi or 200.0)
         label = request.label or f"{Path(request.path).name}（模板 {len(pages)} 页）"
         if dropped:
-            # 页序变化导致手动 / 框选区域被移除：在摘要上提示（换文档时的清空属预期，不计）
+            # 页序变化导致框选区域被移除：在摘要上提示（换文档时的清空属预期，不计）
             label += f" · 已移除 {dropped} 处框选区域"
         ui.lineEdit_14.setText(label)
         # 模板已换：旧预览快照对应旧底图 / 旧页序，不能与新的叠加参数混用
@@ -2006,7 +2049,7 @@ class MainWindow(QMainWindow):
         )
 
     def _drop_grid_regions(self, *, only_empty: bool = False) -> bool:
-        """移除由「生成文字区域」批量生成的区域（保留手动框选与自动识别区域）。
+        """移除由「生成文字区域」批量生成的区域（保留预览框选与自动识别区域）。
 
         only_empty=True 时只清理尚未填写文字的占位区域，已填内容的区域保留，
         避免改格距 / 重新识别时静默丢掉用户输入。
@@ -2054,6 +2097,8 @@ class MainWindow(QMainWindow):
         """换背景时旧格子结果失效：无论当前是否启用都清空旧格距，避免再启用时套新纸。"""
         if self._applying_params:
             return
+        # 背景路径变化（含用户直接编辑路径框）：下一次预览完成回到适应窗口
+        self._reset_view_pending = True
         new_bg = self._ui.lineEdit_2.text().strip()
         grid_stale = self._grid_background_path is not None and self._grid_background_path != new_bg
         margins_stale = self._page_top_margins is not None and (
@@ -2244,11 +2289,11 @@ class MainWindow(QMainWindow):
                 self,
                 "生成文字区域",
                 f"上次生成的区域中有 {filled} 个已填写文字，\n"
-                "重新生成将替换它们（手动框选与自动识别区域不受影响）。\n是否继续？",
+                "重新生成将替换它们（预览框选与自动识别区域不受影响）。\n是否继续？",
             )
             if ret != QMessageBox.StandardButton.Yes:
                 return
-        # 只替换上次由本功能生成的区域；手动框选与文档自动识别区域原样保留。
+        # 只替换上次由本功能生成的区域；预览框选与文档自动识别区域原样保留。
         self._drop_grid_regions()
         self._regions.extend(new_regions)
         for region in new_regions:
@@ -2291,6 +2336,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import Qt
         from PySide6.QtGui import QTextCharFormat
 
+        from ..core.docx_io import _is_chinese_heading
         from ..core.models import Paragraph, TextRun
 
         # 背景色到 role_id 的反向映射（与 _role_bg、role_background 保持一致）
@@ -2515,11 +2561,12 @@ class MainWindow(QMainWindow):
         self._background_dpi = float(p.background_dpi)
         ui.lineEdit_2.setText(p.background_path)
         # 预设换背景：_applying_params=True 时 _on_background_changed 会直接返回，
-        # 这里必须显式让旧背景上的手动标注 / 文档模板状态失效，否则旧坐标或旧模板
+        # 这里必须显式让旧背景上的框选区域 / 文档模板状态失效，否则旧坐标或旧模板
         # 会被带入新背景。
         if p.background_path.strip() != old_background:
-            self._drop_manual_regions()
+            self._drop_user_regions()
             self._drop_grid_regions()
+            self._reset_view_pending = True
             self._doc_template = None
             self._pdf_template = None
             self._paper_style = None
@@ -2608,13 +2655,17 @@ class MainWindow(QMainWindow):
     # 按钮事件
     # ------------------------------------------------------------------
     def _on_preview(self) -> None:
+        # worker 忙时不重算降采样：共享预览缓存（bg_preview.png）被并发覆盖会读坏图
+        if self._worker is not None and self._worker.isRunning():
+            QMessageBox.information(self, "提示", "任务进行中，请稍候")
+            return
         raw = self.collect_params()
         params = self._downsample_preview(raw)
         try:
             # 允许纯背景预览：只要背景就绪即可预览，方便用户空背景框选
             params.validate(require_text=False)
         except HandwritingParams.ValidationError as exc:
-            QMessageBox.information(self, "参数检查", str(exc))
+            self._show_param_error(str(exc))
             return
         self._auto = False
         seed = self._new_seed()
@@ -2623,12 +2674,24 @@ class MainWindow(QMainWindow):
 
     def _on_auto_preview(self) -> None:
         """防抖触发的自动预览：参数不完整时静默跳过。"""
+        if self._worker is not None and self._worker.isRunning():
+            return  # 渲染中不覆盖共享预览缓存，等下一次输入防抖再触发
         raw = self.collect_params()
         params = self._downsample_preview(raw)
         try:
             # 与手动预览一致：纯背景（无文字）也允许自动预览
             params.validate(require_text=False)
-        except HandwritingParams.ValidationError:
+        except HandwritingParams.ValidationError as exc:
+            # 首次引导阶段缺字体/背景：在横幅里给出下一步，而不是静默失败让界面停住。
+            # 完全空白的初始状态不报错；已有 sticky 预设回退提示时不覆盖它。
+            ui = self._ui
+            has_input = bool(
+                ui.textEdit.toPlainText().strip()
+                or ui.lineEdit_2.text().strip()
+                or self._regions
+            )
+            if has_input and not getattr(self, "_error_sticky", False):
+                self._show_param_error(str(exc))
             return
         self._auto = True
         # 连续输入时上一次渲染可能仍在进行，静默跳过本次，避免弹窗打断输入；
@@ -2658,7 +2721,7 @@ class MainWindow(QMainWindow):
         try:
             params.validate(require_text=True)
         except HandwritingParams.ValidationError as exc:
-            QMessageBox.information(self, "参数检查", str(exc))
+            self._show_param_error(str(exc))
             return
         self._start_worker(params, "export", seed=self._preview_seed)
 
@@ -2668,7 +2731,7 @@ class MainWindow(QMainWindow):
         try:
             params.validate(require_text=True)
         except HandwritingParams.ValidationError as exc:
-            QMessageBox.information(self, "参数检查", str(exc))
+            self._show_param_error(str(exc))
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "导出 PDF", str(self._out_dir / "handwrite.pdf"), "PDF (*.pdf)"
@@ -2700,6 +2763,53 @@ class MainWindow(QMainWindow):
         self._refresh_preset_combo(select=path)
         QMessageBox.information(self, "完成", "预设已保存")
 
+    def _load_preset_with_fallback(self, path: str) -> bool:
+        """载入预设；缺字体 / 背景等资源时沿用当前资产并在错误横幅中说明。"""
+        try:
+            loaded = presets.load(path)
+        except Exception as exc:  # noqa: BLE001
+            self._applying_params = False
+            self._applying_grid = False
+            self._show_error(f"载入预设失败：{exc}")
+            return False
+        ui = self._ui
+        try:
+            resolved, report = resolve_asset_fallbacks(
+                loaded,
+                current_font_path=ui.lineEdit.text().strip(),
+                current_background_path=ui.lineEdit_2.text().strip(),
+                # SDT 路径输入框为空时实际生效的是便携包内置轨迹包，回退也应把
+                # 它当作当前可用资产（与 apply_params 的回填逻辑一致）。
+                current_sdt_pack_path=(
+                    ui.lineEdit_sdt_pack.text().strip() or bundled_sdt_pack_path()
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 类型错误等畸形预设需转为横幅提示
+            self._applying_params = False
+            self._applying_grid = False
+            self._show_error(f"载入预设失败：{exc}")
+            return False
+        if report.issues:
+            text = describe_issues(report.issues)
+            self._show_error("无法完整载入预设，当前设置保持不变：\n" + text)
+            return False
+        try:
+            self.apply_params(resolved)
+        except Exception as exc:  # noqa: BLE001
+            self._applying_params = False
+            self._applying_grid = False
+            self._show_error(f"载入预设失败：{exc}")
+            return False
+        if report.has_fallbacks:
+            self._show_error(
+                "已载入预设；部分资源不可用，已自动沿用当前资产：\n"
+                + describe_issues(report.fallbacks),
+                sticky=True,
+            )
+        else:
+            self._hide_error()
+        return True
+
     def _on_load_preset(self) -> None:
         # 默认打开 exe 旁的 presets/ 目录，也允许选择任意位置
         start_dir = str(Path(assets_root()) / "presets")
@@ -2708,12 +2818,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            self.apply_params(presets.load(path))
-        except Exception as exc:  # noqa: BLE001
-            self._applying_params = False
-            self._applying_grid = False
-            QMessageBox.warning(self, "载入失败", str(exc))
+        if not self._load_preset_with_fallback(path):
             return
         # 载入的预设位于预设文件夹内时，同步高亮下拉框
         if _is_under_assets(Path(path)):
@@ -2754,12 +2859,10 @@ class MainWindow(QMainWindow):
         path = self._ui.combo_preset.itemData(index)
         if not path or not Path(path).is_file():
             return
-        try:
-            self.apply_params(presets.load(path))
-        except Exception as exc:  # noqa: BLE001
-            self._applying_params = False
-            self._applying_grid = False
-            QMessageBox.warning(self, "载入失败", str(exc))
+        if not self._load_preset_with_fallback(path):
+            # 载入失败时当前设置保持不变：下拉框回退到占位项，避免停在失败项上
+            # 让用户以为已选中（再次选择同一项也不会触发信号）。
+            self._ui.combo_preset.setCurrentIndex(0)
 
     # ------------------------------------------------------------------
     # 预览降采样
@@ -3119,43 +3222,82 @@ class MainWindow(QMainWindow):
         if self._close_pending:
             return
         # 预览全部页已生成，在主线程将 PIL.Image 安全转换为 QPixmap
-        if self._editing_row is not None:
-            self._cancel_region_edit()
-        self._preview_pages = [
+        old_pages = self._preview_pages
+        old_index = self._preview_index
+        old_pixmap = self._ui.label_11.pixmap()
+        new_pages = [
             ImageQt.toqpixmap(p) if isinstance(p, Image.Image) else p
             for p in pages
         ]
-        self._preview_index = 0
-        self._show_page(0)
+        if not new_pages:
+            self._preview_pages = []
+            self._reset_view_pending = False
+            self._preview_index = 0
+            self._update_page_nav()
+            self._update_welcome_state()
+            return
+        # 同页重渲染保留当前缩放 / 平移与调整框；仅首次预览、背景/模板变化、
+        # 当前页消失或页面尺寸变化时回到「适应窗口」。
+        reset_pending = bool(getattr(self, "_reset_view_pending", False))
+        self._reset_view_pending = False
+        new_index = old_index if 0 <= old_index < len(new_pages) else 0
+        new_pixmap = new_pages[new_index]
+        size_changed = (
+            old_pixmap is not None
+            and not old_pixmap.isNull()
+            and old_pixmap.size() != new_pixmap.size()
+        )
+        reset_view = (
+            not old_pages
+            or reset_pending
+            or size_changed
+            or new_index != old_index
+        )
+        self._preview_pages = new_pages
+        self._show_page(new_index, reset_view=reset_view)
+        self._update_welcome_state()
+        # 从欢迎页切换到画布后，label 才拥有真实尺寸；补刷一次缩放百分比，
+        # 否则 _show_page 里按隐藏状态（100x30）算出的 1% 会留在标签上。
+        self._on_view_changed()
+        if not getattr(self, "_error_sticky", False):
+            self._hide_error()
         if self._preview_pages:
             self._status_label.setText(f"预览完成：共 {len(self._preview_pages)} 页")
 
-    def _show_page(self, index: int) -> None:
-        """显示指定页并更新翻页状态。"""
+    def _show_page(self, index: int, *, reset_view: bool = True) -> None:
+        """显示指定页并更新翻页状态。
+
+        reset_view=False 用于同页自动重渲染：只替换位图，保留缩放/平移视口与
+        正在调整的区域框；换页或背景变化（默认）回到「适应窗口」。
+        """
         if not self._preview_pages:
             self._update_page_nav()
             return
         index = max(0, min(index, len(self._preview_pages) - 1))
         if index != self._preview_index and self._editing_row is not None:
             self._cancel_region_edit()
+        old_pixmap = self._ui.label_11.pixmap()
+        new_pixmap = self._preview_pages[index]
+        preserve = (
+            not reset_view
+            and index == self._preview_index
+            and old_pixmap is not None
+            and not old_pixmap.isNull()
+            and old_pixmap.size() == new_pixmap.size()
+        )
         self._preview_index = index
-        # PreviewLabel 内部已按比例缩放，直接设置原图即可
-        self._ui.label_11.setPixmap(self._preview_pages[index])
+        self._ui.label_11.setPixmap(new_pixmap, reset_view=not preserve)
         self._update_page_nav()
+        self._on_view_changed()
 
-    # 预览底色候选：一浅一深差异大，背景图撞色时可切换区分
-    _PREVIEW_BG_COLORS = ("#c8d0ca", "#565b56", "#242c27")
+    # 预览底色候选：None = 跟随主题；其余为浅灰 / 深色，背景图撞色时可切换区分
+    _PREVIEW_BG_COLORS: tuple[str | None, ...] = (None, "#aeb8c0", "#11171e")
 
     def _toggle_preview_bg(self) -> None:
-        """循环切换预览区底色，避免背景图与底色撞色时边界不可辨。"""
+        """循环切换预览画布底色，避免背景图与底色撞色时边界不可辨。"""
         idx = (getattr(self, "_preview_bg_idx", 0) + 1) % len(self._PREVIEW_BG_COLORS)
         self._preview_bg_idx = idx
-        color = self._PREVIEW_BG_COLORS[idx]
-        border_color = token("border_soft", effective_dark())
-        self._ui.label_11.setStyleSheet(
-            f"PreviewLabel {{ background: {color};"
-            f" border: 1px solid {border_color}; border-radius: 6px; }}"
-        )
+        self._ui.label_11.set_canvas_color(self._PREVIEW_BG_COLORS[idx])
 
     def _prev_page(self) -> None:
         self._show_page(self._preview_index - 1)
@@ -3181,6 +3323,9 @@ class MainWindow(QMainWindow):
             return
         self._set_busy(False)
         if files:
+            # 导出成功：清掉上一次非预设回退类错误横幅
+            if not getattr(self, "_error_sticky", False):
+                self._hide_error()
             if Path(files[0]).suffix.lower() == ".pdf":
                 QMessageBox.information(self, "完成", f"PDF 已导出：{files[0]}")
             else:
@@ -3191,8 +3336,16 @@ class MainWindow(QMainWindow):
         if self._close_pending:
             return
         self._set_busy(False)
-        if not getattr(self, "_worker_quiet", False):
-            QMessageBox.warning(self, "失败", message)
+        if getattr(self, "_worker_quiet", False):
+            # 自动预览失败保持安静：不弹框，也不覆盖预设回退等 sticky 提示
+            self._status_label.setText("自动预览未更新：请检查字体 / 背景或参数")
+            if not getattr(self, "_error_sticky", False):
+                # 没有 sticky 提示时仍用横幅说明原因（如字体文件损坏），
+                # 否则用户只看到状态栏文字，画布还停留在旧预览。
+                self._show_error(f"处理失败：{message}")
+            return
+        # 统一走预览区顶部错误横幅，不再同时弹模态框（避免同一错误提示两次）
+        self._show_error(f"处理失败：{message}")
 
     def _show_about(self) -> None:
         """显示关于对话框。"""

@@ -744,7 +744,9 @@ def test_result_dialogs_suppressed_while_close_is_pending(
     win._close_pending = False
     win._on_failure("渲染失败")
     win._on_success([str(tmp_path / "0.png")])
-    assert shown == ["warning", "info"]
+    # 失败提示改走错误横幅（不再弹模态框）；完成提示仍走原有信息框
+    assert shown == ["info"]
+    assert "渲染失败" in win._ui.label_error_message.text()
     win._close_pending = True  # 恢复暂缓态，teardown 不再走完整关窗等待
 
 

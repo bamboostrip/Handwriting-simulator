@@ -51,6 +51,7 @@ def test_guide_content_mentions_key_features(qapp) -> None:
         "SSL_CERT_FILE",
     ):
         assert keyword in joined, f"使用指南缺少关键词：{keyword}"
+    assert "手动框选" not in joined
 
 
 def test_about_dialog_has_guide_entry(qapp, monkeypatch) -> None:

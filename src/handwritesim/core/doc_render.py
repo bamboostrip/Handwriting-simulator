@@ -94,6 +94,16 @@ def is_highlight_pixel(r: int, g: int, b: int) -> bool:
 
 def _highlight_mask(arr: np.ndarray) -> np.ndarray:
     """整图高亮像素掩码（向量化版 is_highlight_pixel）。"""
+    # RGB 快速路径：先在 int16 中按通道求 max/min，再用整数乘法判断饱和度
+    # （diff / mx >= 0.20 ⇔ diff * 5 >= mx）。与原 float 除法路径逐像素等价，
+    # 但省去逐通道取整、浮点除法和 where；300 DPI 一页可省下可观时间。
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        a = arr.astype(np.int16)
+        mx = np.maximum(np.maximum(a[..., 0], a[..., 1]), a[..., 2])
+        mn = np.minimum(np.minimum(a[..., 0], a[..., 1]), a[..., 2])
+        diff = mx - mn
+        return (diff >= 30) & (mx >= 120) & (diff * 5 >= mx)
+    # 其他通道布局保留原语义（极少数调用方可能传入 RGBA 等）
     mx = arr.max(axis=-1).astype(np.int16)
     mn = arr.min(axis=-1).astype(np.int16)
     diff = mx - mn
