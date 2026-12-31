@@ -1222,6 +1222,158 @@ def test_reapply_restores_auto_regions_and_carries_preview_regions(
     win.close()
 
 
+def test_carry_user_regions_moves_all_regions_of_a_page(qapp, tmp_path) -> None:
+    """同一页多个框按页整体迁移：调序不丢框、复制页复制整页、取消页按框数计数。"""
+    from handwritesim.gui import main_window as mw_mod
+
+    win = mw_mod.MainWindow(out_dir=tmp_path / "out")
+    p1, p2, p3 = [_image(tmp_path / f"p{i}.png") for i in range(1, 4)]
+    r1, r2, r3 = [_image(tmp_path / f"r{i}.png", "gray") for i in range(1, 4)]
+    source = str(tmp_path / "doc.pdf")
+
+    def _template(selected: list[int], *, mode: str = "extract") -> DocTemplate:
+        return DocTemplate(
+            source=source,
+            pages=[p1, p2, p3],
+            raw_pages=[r1, r2, r3],
+            regions=[],
+            selected=selected,
+            mode=mode,
+            dpi=200.0,
+        )
+
+    def _apply(selected: list[int], *, mode: str = "extract") -> None:
+        win._apply_background_request(document_request(_template(selected, mode=mode)))
+
+    def _add(page: int, text: str, *, preview: bool = False) -> TextRegion:
+        region = TextRegion(
+            x=2, y=3, w=20, h=20, text=text, page=page,
+            color="" if preview else "#1f6feb",
+        )
+        win._regions.append(region)
+        trackers = win._user_regions if preview else win._manual_regions
+        trackers[id(region)] = region
+        return region
+
+    def _state() -> list[tuple[str, int]]:
+        return [(region.text, region.page) for region in win._regions]
+
+    _apply([1, 2, 3])
+    m1 = _add(1, "页1手动A")
+    m2 = _add(1, "页1手动B")
+    u1 = _add(1, "页1预览", preview=True)
+    m3 = _add(2, "页2手动")
+    u2 = _add(3, "页3预览", preview=True)
+    before = list(win._regions)
+
+    # 调序：页 1 的三个框整体跟随到模板页 2，不被逐个分配 / 丢弃
+    _apply([2, 1, 3])
+    assert _state() == [
+        ("页1手动A", 2), ("页1手动B", 2), ("页1预览", 2),
+        ("页2手动", 1), ("页3预览", 3),
+    ]
+    assert all(a is b for a, b in zip(win._regions, before))
+    assert "已移除" not in win._ui.lineEdit_14.text()
+    assert len(win._manual_regions) == 3 and len(win._user_regions) == 2
+
+    # 仅切换处理方式：所有框原样保留，不复制、不丢失
+    _apply([2, 1, 3], mode="keep")
+    assert _state() == [
+        ("页1手动A", 2), ("页1手动B", 2), ("页1预览", 2),
+        ("页2手动", 1), ("页3预览", 3),
+    ]
+    assert all(a is b for a, b in zip(win._regions, before))
+    assert "已移除" not in win._ui.lineEdit_14.text()
+
+    # 复制源页 1（含两个手动 + 一个预览框）：新副本得到整页三个克隆
+    _apply([2, 1, 1, 3])
+    assert _state() == [
+        ("页1手动A", 2), ("页1手动B", 2), ("页1预览", 2),
+        ("页2手动", 1), ("页3预览", 4),
+        ("页1手动A", 3), ("页1手动B", 3), ("页1预览", 3),
+    ]
+    clone_m1, clone_m2, clone_u1 = win._regions[5:]
+    assert all(clone is not source for clone, source in (
+        (clone_m1, m1), (clone_m2, m2), (clone_u1, u1),
+    ))
+    assert win._manual_regions.get(id(clone_m1)) is clone_m1
+    assert win._manual_regions.get(id(clone_m2)) is clone_m2
+    assert win._user_regions.get(id(clone_u1)) is clone_u1
+    assert len(win._manual_regions) == 5 and len(win._user_regions) == 3
+
+    # 取消源页 1：该源页两个模板副本上的 6 个框全部丢弃，摘要按框数而非页数提示
+    _apply([2, 2, 3])
+    assert _state() == [
+        ("页2手动", 1), ("页3预览", 3), ("页2手动", 2),
+    ]
+    assert win._ui.lineEdit_14.text().endswith("· 已移除 6 处框选区域")
+    assert len(win._manual_regions) == 2 and len(win._user_regions) == 1
+    assert not any(
+        r is m1 or r is m2 or r is u1 or r is clone_m1 or r is clone_m2 or r is clone_u1
+        for r in win._regions
+    )
+
+    # 副本减少：只丢掉多余副本上的框，并正确计数
+    _apply([2, 3])
+    assert _state() == [("页2手动", 1), ("页3预览", 2)]
+    assert win._ui.lineEdit_14.text().endswith("· 已移除 1 处框选区域")
+    assert win._manual_regions.get(id(m3)) is m3
+    assert win._user_regions.get(id(u2)) is u2
+    win.close()
+
+
+def test_carry_user_regions_clone_base_and_order(qapp, tmp_path) -> None:
+    """新增复制页要从有框的已配对旧页取克隆源，且克隆按新模板页序追加。"""
+    from handwritesim.gui import main_window as mw_mod
+
+    win = mw_mod.MainWindow(out_dir=tmp_path / "out")
+    p1, p2 = [_image(tmp_path / f"p{i}.png") for i in (1, 2)]
+    r1, r2 = [_image(tmp_path / f"r{i}.png", "gray") for i in (1, 2)]
+    source = str(tmp_path / "doc.pdf")
+
+    def _apply(selected: list[int]) -> None:
+        template = DocTemplate(
+            source=source,
+            pages=[p1, p2],
+            raw_pages=[r1, r2],
+            regions=[],
+            selected=selected,
+            mode="extract",
+            dpi=200.0,
+        )
+        win._apply_background_request(document_request(template))
+
+    def _add(page: int, text: str) -> TextRegion:
+        region = TextRegion(
+            x=2, y=3, w=20, h=20, text=text, page=page, color="#1f6feb"
+        )
+        win._regions.append(region)
+        win._manual_regions[id(region)] = region
+        return region
+
+    def _state() -> list[tuple[str, int]]:
+        return [(region.text, region.page) for region in win._regions]
+
+    # 两个源页各有两个旧副本，只在旧模板页 2 / 4（各自最后一个副本）加框：
+    # 新页序多出的复制页都要克隆，并按新页序（5 → 6）追加。
+    _apply([1, 1, 2, 2])
+    _add(2, "A")
+    _add(4, "B")
+    _apply([1, 2, 1, 2, 2, 1])
+    assert _state() == [("A", 3), ("B", 4), ("B", 5), ("A", 6)]
+
+    # 旧模板 [1,1] 只有第一个副本有框、第二个空；新增第三个副本仍要继承该框，
+    # 原来的空副本保持无框。
+    win._clear_regions()
+    _apply([1, 1])
+    _add(1, "C")
+    _apply([1, 1, 1])
+    assert _state() == [("C", 1), ("C", 3)]
+    assert win._regions[1] is not win._regions[0]
+    assert win._manual_regions.get(id(win._regions[1])) is win._regions[1]
+    win.close()
+
+
 def test_preview_region_selection_registers_user_region_only(qapp, tmp_path, monkeypatch) -> None:
     """预览图上「框选文字」生成的区域只进 _user_regions（页序变化时跟随），不进 _manual_regions。"""
     from dataclasses import replace

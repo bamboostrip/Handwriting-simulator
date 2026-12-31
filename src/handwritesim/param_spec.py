@@ -79,13 +79,23 @@ class ParamField:
             raise ValueError(f"param_spec: field {self.field!r} 必须是非空的合法 Python 标识符")
         # flag 是必填项：argdest / add_cli_arguments 都不处理无 flag 条目，None 一并拒绝
         if not (
-            isinstance(self.flag, str) and self.flag.startswith("--") and len(self.flag) > 2
+            isinstance(self.flag, str)
+            and self.flag.startswith("--")
+            and len(self.flag) > 2
+            and self.flag[2].isalnum()
+            and all(ch.isalnum() or ch in "-_" for ch in self.flag[2:])
         ):
-            raise ValueError(f"param_spec: 字段 {self.field} 的 flag {self.flag!r} 必须是以 -- 开头的非空长选项")
+            raise ValueError(
+                f"param_spec: 字段 {self.field} 的 flag {self.flag!r} 必须是以 -- 开头的合法长选项"
+            )
         if (self.widget is None) != (self.gui_kind is None):
             raise ValueError(f"param_spec: 字段 {self.field} 的 widget 与 gui_kind 必须同时给出或同时省略")
-        if self.widget is not None and not self.widget:
-            raise ValueError(f"param_spec: 字段 {self.field} 的 widget 不能为空串")
+        if self.widget is not None and not (
+            isinstance(self.widget, str) and self.widget.isidentifier()
+        ):
+            raise ValueError(
+                f"param_spec: 字段 {self.field} 的 widget {self.widget!r} 不能为空串且必须是合法标识符"
+            )
         if self.gui_kind is not None and self.gui_kind not in _GUI_IO:
             raise ValueError(
                 f"param_spec: 字段 {self.field} 的 gui_kind {self.gui_kind!r} 未登记"

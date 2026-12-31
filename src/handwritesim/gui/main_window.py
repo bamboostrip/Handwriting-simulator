@@ -1559,18 +1559,17 @@ class MainWindow(QMainWindow):
     ) -> tuple[list[TextRegion], int]:
         """页序 / 处理方式变化时，手动与预览框选区域按「旧模板页 → 源页 → 新模板页」跟随。
 
-        返回 (保留的区域, 丢弃数)。同一源页的旧副本按出现顺序与新副本一一配对（沿用原对象），
-        多出的新副本以最后就位的旧副本为底深拷贝；源页取消勾选 / 旧页越界的丢弃并计数。
+        返回 (保留的区域, 丢弃数)。同一源页的旧页面副本按出现顺序与新副本一一配对，
+        该页上的全部跟踪区域整体迁移；多出的新副本复制最后一个带跟踪区域的已配对旧页，
+        被取消的旧副本整页丢弃并计数；源页取消勾选 / 旧页越界的同样丢弃并计数。
         原对象与克隆按来源重新登记回 `_manual_regions` / `_user_regions`。
         """
         manual, user = self._manual_regions, self._user_regions
-        # 源页 → 新模板页列表（复制页可重复出现）
-        targets: dict[int, list[int]] = {}
-        for page, source in enumerate(new_sources, start=1):
-            targets.setdefault(source, []).append(page)
-        # 按对象 id 固化 (区域, 源页, 来源)：下一轮会就地改写 page，不能再从 page 反推源页；
-        # 同一对象重复出现在列表里也只处理一次。
-        pinned: dict[int, tuple[TextRegion, int, str]] = {}
+        # 先按旧模板页固化每个跟踪区域与来源：下一轮会就地改写 page，不能再从 page 反推。
+        # 同一页上的多个框必须一起迁移 / 复制，不能按区域逐个消耗目标页副本。
+        entries: list[tuple[TextRegion, int, str]] = []
+        by_old_page: dict[int, list[tuple[TextRegion, str]]] = {}
+        seen: set[int] = set()
         dropped = 0
         for region in self._regions:
             if manual.get(id(region)) is region:
@@ -1579,34 +1578,64 @@ class MainWindow(QMainWindow):
                 origin = "user"
             else:
                 continue
-            if id(region) in pinned:
+            if id(region) in seen:
                 continue
+            seen.add(id(region))
             if not 1 <= region.page <= len(old_sources):
                 dropped += 1  # 旧模板页越界：无法归属源页，丢弃
                 continue
-            pinned[id(region)] = (region, old_sources[region.page - 1], origin)
-        # 身份与来源已固化进 pinned：跟踪在此按原对象 / 克隆重建
+            entries.append((region, region.page, origin))
+            by_old_page.setdefault(region.page, []).append((region, origin))
+
+        old_pages_by_source: dict[int, list[int]] = {}
+        for page, source in enumerate(old_sources, start=1):
+            old_pages_by_source.setdefault(source, []).append(page)
+        new_pages_by_source: dict[int, list[int]] = {}
+        for page, source in enumerate(new_sources, start=1):
+            new_pages_by_source.setdefault(source, []).append(page)
+
+        # 旧模板页 → 新模板页（同源页按出现顺序一一配对）；多出的新副本从最后一个
+        # 有跟踪区域的已配对旧页整体复制，克隆追加顺序按新模板页序排列。
+        old_to_new: dict[int, int] = {}
+        clone_plan: list[tuple[int, int]] = []
+        for source, new_pages in new_pages_by_source.items():
+            old_pages = old_pages_by_source.get(source, [])
+            paired = min(len(old_pages), len(new_pages))
+            for index in range(paired):
+                old_to_new[old_pages[index]] = new_pages[index]
+            # 配对顺序不保证最后一个旧副本有框；取最后一个带跟踪区域的已配对旧页作为
+            # 复制源，保持旧实现「复制页各带一份」的语义，避免新副本空框。
+            clone_base = next(
+                (
+                    old_pages[index]
+                    for index in range(paired - 1, -1, -1)
+                    if by_old_page.get(old_pages[index])
+                ),
+                None,
+            )
+            if clone_base is not None:
+                clone_plan.extend(
+                    (clone_base, page) for page in new_pages[paired:]
+                )
+        clone_plan.sort(key=lambda item: item[1])
+
+        # 身份与来源已固化：跟踪在此按原对象 / 克隆重建
         manual.clear()
         user.clear()
         carried: list[TextRegion] = []
-        placed: dict[int, int] = {}
-        last: dict[int, tuple[TextRegion, str]] = {}
-        for region, source, origin in pinned.values():
-            pages = targets.get(source) or []
-            index = placed.get(source, 0)
-            if index >= len(pages):
-                dropped += 1  # 新页序里该源页已无副本可对应（取消勾选 / 副本减少）：丢弃
+        for region, old_page, origin in entries:
+            new_page = old_to_new.get(old_page)
+            if new_page is None:
+                dropped += 1  # 该旧页面副本在新模板中已不存在：整页丢弃并计数
                 continue
-            region.page = pages[index]
-            placed[source] = index + 1
+            region.page = new_page
             carried.append(region)
-            last[source] = (region, origin)
             (manual if origin == "manual" else user)[id(region)] = region
-        for source, (region, origin) in last.items():
-            # 新页序里多出的复制页各带一份深拷贝（以最后就位的旧副本为底）
-            for page in targets.get(source, [])[placed.get(source, 0):]:
+        for old_page, new_page in clone_plan:
+            # 新页序里多出的页面副本复制该旧页上的全部跟踪区域
+            for region, origin in by_old_page.get(old_page, ()):
                 clone = copy.deepcopy(region)
-                clone.page = page
+                clone.page = new_page
                 carried.append(clone)
                 (manual if origin == "manual" else user)[id(clone)] = clone
         return carried, dropped
