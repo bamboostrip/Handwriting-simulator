@@ -111,7 +111,7 @@ def test_build_ps1_keeps_utf8_bom_for_windows_powershell() -> None:
 def test_spec_keeps_qt_svg_and_filters_plugin_binaries() -> None:
     """打包版必须保留 Qt6Svg.dll 与 qsvg/qsvgicon 插件，否则主题里的 SVG 箭头全部消失。
 
-    根因（v0.7.0）：spec 的二进制剔除清单误删 Qt6Svg.dll，同时 Qt 插件在
+    根因（此前打包版）：spec 的二进制剔除清单误删 Qt6Svg.dll，同时 Qt 插件在
     PyInstaller 6 里进入 a.binaries 而不是 a.datas，只过滤 a.datas 的
     ``_keep_qt_plugins`` 形同虚设——qsvg.dll / qsvgicon.dll 留在包里却缺少
     Qt6Svg.dll 依赖，折叠箭头、下拉箭头、翻页箭头与关闭图标全部不显示。

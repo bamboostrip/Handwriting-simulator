@@ -138,7 +138,7 @@ a = Analysis(
 # - Qt6Network（Qt 网络模块；本应用网络走 Python 标库 urllib，不走 QtNetwork）
 # **不能剔除 Qt6Svg.dll**：主题 QSS 用 qproperty-icon / image: url(*.svg) 绘制折叠
 # 箭头、下拉箭头、翻页箭头与关闭图标，qsvg 插件 / qsvgicon 图标引擎都依赖它；
-# v0.7.0 打包版曾误删 Qt6Svg.dll，导致打包版所有 SVG 图标全部消失（折叠分组只剩
+# 此前打包版曾误删 Qt6Svg.dll，导致打包版所有 SVG 图标全部消失（折叠分组只剩
 # 空白，用户看不出可以展开），见 tests/test_build_spec.py。
 # 注意：仅 Windows 实测可安全移除（文件名固定为 *.dll）；Linux/macOS 的
 # 动态链接关系未经实测，保留原文件避免启动失败。
@@ -157,7 +157,7 @@ if _IS_WIN:
 # 按需过滤：iconengines 只保留 qsvgicon（QSS 的 qproperty-icon 走 SVG 图标引擎），
 # imageformats 只留 jpeg/webp/ico/svg（PNG 为 Qt 内置格式无需插件）。
 # Qt 插件在 PyInstaller 6 里进入 a.binaries 而非 a.datas，两处都要过滤，
-# 否则清单形同虚设、插件全量进包（v0.7.0 的 dist 里 qgif/qti 等就全都还在）。
+# 否则清单形同虚设、插件全量进包（此前 dist 里 qgif/qti 等就全都还在）。
 def _keep_qt_plugins(name: str) -> bool:
     """按需保留 Qt 插件，返回 False 表示剔除。"""
     if "plugins" not in name:
