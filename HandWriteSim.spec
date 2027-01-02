@@ -13,8 +13,9 @@ UI 资源（ui/3d.ico）一并打入，窗口图标直接嵌入可执行文件�
 体积优化：
 - excludes 排除 PyInstaller hook 全量收集的未使用模块（scipy 仅用 ndimage
   及其依赖链 special/linalg；PySide6 仅用 QtCore/QtGui/QtWidgets）
-- Qt 平台插件按需收集，imageformats 只保留 png/jpeg/ico
-- Windows 下剔除未使用的 Qt6Pdf/Qt6Svg DLL 与 opengl32sw 软件渲染器
+- Qt 平台插件按需收集，imageformats 只保留 jpeg/webp/ico/svg，iconengines 只保留 svg
+- Windows 下剔除未使用的 Qt6Pdf/Qt6Network DLL 与 opengl32sw 软件渲染器；
+  **Qt6Svg 必须保留**（QSS 里的折叠 / 翻页 / 下拉 / 关闭 SVG 图标依赖它）
   （QWidgets 光栅渲染不需要 OpenGL）
 """
 import os
@@ -67,8 +68,9 @@ for _sub in (
 # imageformats 按需收集，文件名随平台不同：
 # Windows: qjpeg.dll / qico.dll；Linux: libqjpeg.so；macOS: libqjpeg.dylib。
 # PNG 为 Qt 内置格式无需插件；qico 仅 Windows 需要（ico 窗口图标）；
-# qwebp 用于 webp 背景（内置背景素材已统一为 webp 格式）。
-_keep_images = {"qjpeg", "qwebp"}
+# qwebp 用于 webp 背景（内置背景素材已统一为 webp 格式）；
+# qsvg 用于主题 QSS 的 SVG 图标（折叠 / 翻页 / 下拉 / 关闭箭头）。
+_keep_images = {"qjpeg", "qwebp", "qsvg"}
 if _IS_WIN:
     _keep_images.add("qico")
 
@@ -132,9 +134,13 @@ a = Analysis(
 )
 
 # 从收集结果中剔除未使用的 Qt DLL（Qt6Gui/Qt6Widgets 不依赖它们）：
-# - Qt6Pdf（PDF 模块）、Qt6Svg（SVG 模块）
+# - Qt6Pdf（PDF 模块）
 # - opengl32sw（Qt 软件 OpenGL 渲染器，QWidgets 光栅渲染不需要）
 # - Qt6Network（Qt 网络模块；本应用网络走 Python 标库 urllib，不走 QtNetwork）
+# **不能剔除 Qt6Svg.dll**：主题 QSS 用 qproperty-icon / image: url(*.svg) 绘制折叠
+# 箭头、下拉箭头、翻页箭头与关闭图标，qsvg 插件 / qsvgicon 图标引擎都依赖它；
+# v0.7.0 打包版曾误删 Qt6Svg.dll，导致打包版所有 SVG 图标全部消失（折叠分组只剩
+# 空白，用户看不出可以展开），见 tests/test_build_spec.py。
 # 注意：仅 Windows 实测可安全移除（文件名固定为 *.dll）；Linux/macOS 的
 # 动态链接关系未经实测，保留原文件避免启动失败。
 # 警告：绝不能剔除 libssl-3-x64.dll / libcrypto-3-x64.dll——它们是 CPython
@@ -145,23 +151,31 @@ if _IS_WIN:
         (name, path, typecode)
         for name, path, typecode in a.binaries
         if os.path.basename(name)
-        not in ("Qt6Pdf.dll", "Qt6Svg.dll", "opengl32sw.dll", "Qt6Network.dll")
+        not in ("Qt6Pdf.dll", "opengl32sw.dll", "Qt6Network.dll")
     )
 
 # hook 默认全量收集 Qt 插件（imageformats 十余个、iconengines 等），
-# 按需过滤：iconengines 全删（依赖已移除的 Qt6Svg），
-# imageformats 只留 jpeg（Windows 另加 ico；PNG 为 Qt 内置格式无需插件）
+# 按需过滤：iconengines 只保留 qsvgicon（QSS 的 qproperty-icon 走 SVG 图标引擎），
+# imageformats 只留 jpeg/webp/ico/svg（PNG 为 Qt 内置格式无需插件）。
+# Qt 插件在 PyInstaller 6 里进入 a.binaries 而非 a.datas，两处都要过滤，
+# 否则清单形同虚设、插件全量进包（v0.7.0 的 dist 里 qgif/qti 等就全都还在）。
 def _keep_qt_plugins(name: str) -> bool:
     """按需保留 Qt 插件，返回 False 表示剔除。"""
     if "plugins" not in name:
         return True
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
     if "iconengines" in name:
-        return False
+        return _img_stem(base) == "qsvgicon"
     if "imageformats" in name:
-        return _img_stem(os.path.basename(name)) in _keep_images
+        return _img_stem(base) in _keep_images
     return True
 
 
+a.binaries = TOC(
+    (name, path, typecode)
+    for name, path, typecode in a.binaries
+    if _keep_qt_plugins(name)
+)
 a.datas = TOC(
     (name, path, typecode)
     for name, path, typecode in a.datas

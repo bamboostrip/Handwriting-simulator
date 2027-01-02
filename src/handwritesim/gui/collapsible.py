@@ -66,6 +66,26 @@ class CollapsibleSection(QtWidgets.QWidget):
         self.btn_header.clicked.connect(self.toggle)
         layout.addWidget(self.btn_header)
 
+        # 右侧状态标签：明确显示「展开 / 收起」，不依赖小箭头也能看懂可点击性。
+        # 作为按钮子控件覆盖在右侧，不改变 btn_header.text()（标题 + 计数）语义；
+        # 鼠标事件穿透到按钮，点击标签同样触发折叠。
+        self.state_label = QtWidgets.QLabel(self.btn_header)
+        self.state_label.setObjectName(
+            f"section_state_{key}" if key else "section_state"
+        )
+        self.state_label.setProperty("sectionToggle", True)
+        self.state_label.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        self.state_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        header_row = QtWidgets.QHBoxLayout(self.btn_header)
+        header_row.setContentsMargins(0, 0, 14, 0)
+        header_row.setSpacing(0)
+        header_row.addStretch(1)
+        header_row.addWidget(
+            self.state_label, 0, QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+
         # 内容容器：折叠时仅隐藏，不销毁
         self.body = QtWidgets.QWidget(self)
         self.body.setObjectName(f"section_body_{key}" if key else "section_body")
@@ -134,16 +154,25 @@ class CollapsibleSection(QtWidgets.QWidget):
         """标题按钮当前文本（标题 + 计数；折叠图标由 QSS 的 SVG icon 提供）。"""
         return self.btn_header.text()
 
+    def state_text(self) -> str:
+        """右侧状态标签当前文本（折叠态「展开」，展开态「收起」）。"""
+        return self.state_label.text()
+
     def _update_header(self) -> None:
         text = self._title
         if self._count is not None:
             text = f"{text}（{self._count}{self._count_suffix}）"
         self.btn_header.setText(text)
-        # 折叠态只是动态属性：QSS 按 collapsible + collapsed 选择对应 SVG 箭头
+        # 折叠态只是动态属性：QSS 按 collapsible + collapsed 选择对应 SVG 箭头与状态标签配色
         set_dynamic_property(self.btn_header, "collapsed", self._collapsed)
-        action = "展开" if self._collapsed else "折叠"
-        self.btn_header.setToolTip(f"点击{action}「{text}」")
+        state = "展开" if self._collapsed else "收起"
+        self.state_label.setText(state)
+        set_dynamic_property(self.state_label, "collapsed", self._collapsed)
+        self.btn_header.setToolTip(f"点击{state}「{text}」")
         self.btn_header.setAccessibleName(text)
+        self.btn_header.setAccessibleDescription(
+            f"当前已{'收起' if self._collapsed else '展开'}，点击{state}"
+        )
 
 
 __all__ = ["CollapsibleSection"]

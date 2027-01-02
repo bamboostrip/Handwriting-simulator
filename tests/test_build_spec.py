@@ -75,3 +75,37 @@ def test_release_workflow_bundles_agent_executables() -> None:
     assert "Copy-AgentExes $staging" in build_ps1
     assert "Copy-AgentExes $fast" in build_ps1
     assert "HANDWRITESIM_ONEDIR" in build_ps1
+
+
+def test_spec_keeps_qt_svg_and_filters_plugin_binaries() -> None:
+    """打包版必须保留 Qt6Svg.dll 与 qsvg/qsvgicon 插件，否则主题里的 SVG 箭头全部消失。
+
+    根因（v0.7.0）：spec 的二进制剔除清单误删 Qt6Svg.dll，同时 Qt 插件在
+    PyInstaller 6 里进入 a.binaries 而不是 a.datas，只过滤 a.datas 的
+    ``_keep_qt_plugins`` 形同虚设——qsvg.dll / qsvgicon.dll 留在包里却缺少
+    Qt6Svg.dll 依赖，折叠箭头、下拉箭头、翻页箭头与关闭图标全部不显示。
+    """
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    content = _read_spec()
+    code = "\n".join(line.split("#", 1)[0] for line in content.splitlines())
+    # Qt6Svg.dll 不得出现在剔除规则中（注释里说明原因可以）
+    assert re.search(r'not\s+in\s*\([^)]*"Qt6Svg\.dll"', code) is None
+    assert "Qt6Svg.dll" not in code
+    # imageformats 保留 qsvg；iconengines 保留 qsvgicon
+    assert '"qsvg"' in content
+    assert '"qsvgicon"' in content
+    # 插件过滤必须同时作用于 binaries（PyInstaller 6 的 Qt 插件所在位置）
+    binary_blocks = re.findall(r"a\.binaries\s*=\s*TOC\((.*?)\n\s*\)", content, re.S)
+    assert any("_keep_qt_plugins(name)" in block for block in binary_blocks), (
+        "a.binaries 未经过 _keep_qt_plugins 过滤：Qt 插件会全量进包"
+    )
+    # 当前 PySide6 自带 Qt6Svg.dll 与 qsvg/qsvgicon 插件，确保打包源文件存在
+    import PySide6
+
+    qt_root = Path(PySide6.__file__).resolve().parent
+    if (qt_root / "Qt6Svg.dll").exists():
+        assert (qt_root / "Qt6Svg.dll").is_file()
+        assert (qt_root / "plugins" / "imageformats" / "qsvg.dll").is_file()
+        assert (qt_root / "plugins" / "iconengines" / "qsvgicon.dll").is_file()

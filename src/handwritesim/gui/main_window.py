@@ -445,6 +445,9 @@ class MainWindow(QMainWindow):
         target = ui.welcome_panel if empty else ui.label_11
         if ui.preview_stack.currentWidget() is not target:
             ui.preview_stack.setCurrentWidget(target)
+        # 滚轮缩放提示只在真实画布可见时显示（欢迎页的滚轮用于滚动引导内容）
+        if hasattr(ui, "label_zoom_hint"):
+            ui.label_zoom_hint.setVisible(target is ui.label_11)
 
     def _use_demo_assets(self) -> None:
         """首次引导的「用示例素材开始」：自动挑选字体 / 纸张并填入示例文案。"""

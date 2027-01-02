@@ -81,6 +81,11 @@ def test_icon_tokens_resolve_to_existing_theme_assets() -> None:
     assert "QPushButton#btn_error_close" in light_qss
     assert 'QPushButton[collapsible="true"][collapsed="true"]' in light_qss
     assert 'QPushButton[collapsible="true"][collapsed="false"]' in light_qss
+    # 折叠分组右侧状态标签（展开 / 收起）的两态样式也走同一套 token
+    assert 'QLabel[sectionToggle="true"]' in light_qss
+    assert 'QLabel[sectionToggle="true"][collapsed="true"]' in light_qss
+    assert 'QLabel[sectionToggle="true"][collapsed="false"]' in light_qss
+    assert 'QLabel[sectionToggle="true"][collapsed="true"]' in dark_qss
 
 
 def test_spec_bundles_svg_icons_used_by_theme() -> None:

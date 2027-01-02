@@ -73,7 +73,8 @@ def test_wheel_zoom_keeps_anchor_and_respects_fit(qapp) -> None:
     assert label.is_fit_view() and label.zoom_percent() == 50
     pos = QPointF(300, 250)
     before = label._map_to_source(pos.toPoint())
-    label.wheelEvent(_wheel(label, pos, -240))
+    # Qt 的 angleDelta.y() 向上滚为正：向上滚放大，向下滚缩小（与 Rust 版一致）
+    label.wheelEvent(_wheel(label, pos, 240))
     assert label.zoom_percent() > 50
     after = label._map_to_source(pos.toPoint())
     assert abs(after.x() - before.x()) <= 2
@@ -81,9 +82,35 @@ def test_wheel_zoom_keeps_anchor_and_respects_fit(qapp) -> None:
 
     # 连续缩小到适应窗口以下会回到 fit 模式
     for _ in range(12):
-        label.wheelEvent(_wheel(label, pos, 240))
+        label.wheelEvent(_wheel(label, pos, -240))
     assert label.is_fit_view()
     assert label.zoom_percent() == 50
+
+
+def test_wheel_event_delivered_to_preview_zooms_and_updates_toolbar(window, qapp) -> None:
+    """真实事件派发下，预览控件直接接收滚轮缩放（无需 Ctrl）并刷新缩放条。"""
+    ui = window._ui
+    ui.label_11.setPixmap(_preview_pixmap())
+    ui.preview_stack.setCurrentWidget(ui.label_11)
+    qapp.processEvents()
+    label = ui.label_11
+    before = label.zoom_percent()
+    pos = QPointF(label.width() / 2.0, label.height() / 2.0)
+    # 通过 QApplication.sendEvent 走真实事件派发，覆盖「事件被上层截获 / 控件透明」的回归
+    # 向上滚（angleDelta.y() 为正）放大；从适应窗口反向滚轮缩回
+    QApplication.sendEvent(label, _wheel(label, pos, 120))
+    qapp.processEvents()
+    assert label.zoom_percent() > before
+    assert not label.is_fit_view()
+    assert ui.label_zoom.text() == f"{label.zoom_percent()}%"
+    assert ui.btn_zoom_fit.isEnabled()
+    # 工具条上有滚轮缩放提示，用户能发现此能力
+    assert ui.label_zoom_hint.text() == "滚轮缩放"
+    assert "滚轮" in ui.label_zoom_hint.toolTip()
+    # 反向滚轮可缩回适应窗口
+    QApplication.sendEvent(label, _wheel(label, pos, -120 * 20))
+    qapp.processEvents()
+    assert label.is_fit_view()
 
 
 def test_zoom_controls_pan_and_focus_region(qapp) -> None:

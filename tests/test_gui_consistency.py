@@ -752,6 +752,9 @@ def test_panel_six_sections_default_state(panel_window: MainWindow) -> None:
         assert section.is_collapsed() is collapsed, key
         assert section.body.isHidden() is collapsed, key
         assert section.btn_header.property("collapsible") is True, key
+        # 每个分组头都带明确的状态标签（折叠 →「展开」，展开 →「收起」）
+        assert section.state_text() == ("展开" if collapsed else "收起"), key
+        assert section.state_label.property("collapsed") is collapsed, key
     # 折叠组的控件仍挂在面板内（Qt 只隐藏、不销毁，保住焦点/悬浮态/编辑器状态）
     for widget in (
         ui.textEdit,
@@ -774,9 +777,11 @@ def test_collapse_state_persisted_and_restored(
     """折叠态写入 QSettings(panel/collapse)，重建窗口后读回上次状态。"""
     ui = panel_window._ui
     ui.sections["sim"].set_collapsed(False)     # 用户展开「笔迹仿真与版式」
+    assert ui.sections["sim"].state_text() == "收起"
     assert ui.sections["preset"].is_collapsed() is False
     ui.sections["preset"].btn_header.click()    # 用户点组头折叠「预设」
     assert ui.sections["preset"].is_collapsed() is True
+    assert ui.sections["preset"].state_text() == "展开"
     ui.sections["preset"].btn_header.click()    # 再展开，持久化最终选择
     assert ui.sections["preset"].is_collapsed() is False
 
@@ -1007,12 +1012,22 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     assert section.is_collapsed() is False
     assert section.header_text() == "测试组"
     assert section.btn_header.property("collapsed") is False
+    # 右侧明确状态标签：展开态显示「收起」，折叠态显示「展开」，不依赖小箭头也能看懂
+    assert section.state_text() == "收起"
+    assert section.state_label.property("collapsed") is False
+    assert section.state_label.isVisibleTo(section.btn_header)
+    assert "收起" in section.btn_header.toolTip()
+    assert "已展开" in section.btn_header.accessibleDescription()
     section.set_count(3)
     assert "测试组（3）" in section.header_text()
 
     section.toggle()
     assert section.is_collapsed() is True
     assert section.btn_header.property("collapsed") is True
+    assert section.state_text() == "展开"
+    assert section.state_label.property("collapsed") is True
+    assert "展开" in section.btn_header.toolTip()
+    assert "已收起" in section.btn_header.accessibleDescription()
     assert callbacks == [True]
     assert section.body.isHidden() is True
     assert section.body.isAncestorOf(label)  # 折叠不销毁内容控件
@@ -1022,3 +1037,5 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     assert section.body.isHidden() is False
     assert section.header_text() == "测试组（3）"
     assert section.btn_header.property("collapsed") is False
+    assert section.state_text() == "收起"
+    assert section.state_label.property("collapsed") is False

@@ -9,6 +9,19 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Changed
+
+- **折叠分组状态更明确**：右栏六组折叠标题右侧新增状态标签——折叠时高亮显示「展开」（薄荷绿描边），展开时弱化显示「收起」；折叠箭头由 13px 放大到 15px，悬停 / 键盘焦点时边框高亮为强调色；状态标签与 tooltip、无障碍描述同步（「点击展开 / 收起」）。`CollapsibleSection` 新增 `state_text()` 与 `state_label`，原 `header_text()` 仍只返回标题 + 计数。
+- **分组卡片标题内嵌对齐**：`QGroupBox` 标题从卡片上边框外悬浮改为卡片内顶部标题（与组内控件左内边距对齐），取消 `margin-top` 造出的空档，分组卡片与「文字颜色」等外层控件左边缘对齐；同步覆盖右栏「排版参数 / 格子对齐 / SDT / 墨迹后处理 / 笔画扰动 / 写错字 / 边距」及区域设置、角色管理等弹窗内的分组。
+- **预览工具条增加缩放提示**：在预览卡片顶部工具条显示「滚轮缩放」弱提示（tooltip 说明以光标为中心缩放、拖拽平移、双击适应窗口），让滚轮缩放能力可见。
+
+### Fixed
+
+- **打包版 SVG 图标全部丢失**：`HandWriteSim.spec` 误将 `Qt6Svg.dll` 从二进制中剔除，且 Qt 插件过滤只作用于 `a.datas`（PyInstaller 6 中 Qt 插件位于 `a.binaries`），导致 `qsvg.dll` / `qsvgicon.dll` 留在包内却缺少依赖而无法加载，打包版折叠箭头、下拉箭头、翻页箭头与关闭图标全部消失（也是折叠分组看不出可以展开的直接原因）。现在保留 `Qt6Svg.dll`，`imageformats` 仅保留 jpeg/webp/ico/svg、`iconengines` 仅保留 qsvgicon，并同时过滤 binaries 与 datas；新增 `tests/test_build_spec.py` 回归用例，`tests/test_gui_consistency.py` / `tests/test_theme_tokens.py` 覆盖状态标签。
+- **预览滚轮缩放方向反转**：`PreviewLabel.wheelEvent` 沿用浏览器 `wheel.deltaY` 的符号习惯计算缩放，而 Qt `angleDelta().y()` 向上滚为正、方向相反，导致把鼠标滚轮向上推时只会缩小并撞上「适应窗口」下限（在默认适应窗口下看起来完全没反应），向下滚反而放大。现改为向上滚放大、向下滚缩小（与 Rust 版习惯一致），并新增事件派发级回归测试覆盖真实滚轮事件与工具条百分比刷新。
+
 ## [0.7.0] - 2027-01-02
 
 ### Added

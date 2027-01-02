@@ -663,7 +663,10 @@ class PreviewLabel(QtWidgets.QLabel):
         if not dy:
             return
         p = event.position()
-        next_scale = self.scale_factor() * math.exp(-dy * 0.0015)
+        # 注意符号：Qt 的 angleDelta().y() 向上滚（远离用户）为正，与浏览器
+        # wheel.deltaY（向下为正）相反。对齐 Rust 版习惯：向上滚放大、向下滚缩小；
+        # 否则在「适应窗口」下向上滚只会撞下限、看起来像滚轮缩放没生效。
+        next_scale = self.scale_factor() * math.exp(dy * 0.0015)
         self._zoom_to(next_scale, p.x(), p.y())
 
     def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -954,6 +957,16 @@ class Ui_Form(object):
         self.label_preview_title.setObjectName("preview_title")
         top_row.addWidget(self.label_preview_title)
         top_row.addStretch(1)
+        # 缩放能力提示：滚轮缩放无需按 Ctrl，放在工具条上让用户一眼能看到
+        self.label_zoom_hint = QtWidgets.QLabel("滚轮缩放", topbar)
+        self.label_zoom_hint.setObjectName("label_zoom_hint")
+        self.label_zoom_hint.setProperty("hint", True)
+        self.label_zoom_hint.setToolTip(
+            "在预览区滚动鼠标滚轮即可放大 / 缩小（以光标为中心，适应窗口 ~ 400%）；"
+            "放大后按住空白处或中键拖拽平移；双击预览区回到适应窗口"
+        )
+        top_row.addWidget(self.label_zoom_hint)
+        top_row.addSpacing(6)
         self.btn_zoom_out = QtWidgets.QPushButton("−", topbar)
         self.btn_zoom_out.setObjectName("btn_zoom_out")
         self.btn_zoom_out.setProperty("tool", True)

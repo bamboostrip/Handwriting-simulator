@@ -230,15 +230,38 @@ QPushButton[collapsible="true"] {
 }
 QPushButton[collapsible="true"]:hover {
     background: ${surface_alt};
-    border-color: ${border};
+    border-color: ${accent_border};
+}
+QPushButton[collapsible="true"]:pressed {
+    background: ${btn_pressed};
+}
+QPushButton[collapsible="true"]:focus {
+    border-color: ${accent_border};
 }
 QPushButton[collapsible="true"][collapsed="true"] {
     qproperty-icon: url("${arrow_right}");
-    qproperty-iconSize: 13px 13px;
+    qproperty-iconSize: 15px 15px;
 }
 QPushButton[collapsible="true"][collapsed="false"] {
     qproperty-icon: url("${arrow_down}");
-    qproperty-iconSize: 13px 13px;
+    qproperty-iconSize: 15px 15px;
+}
+/* 折叠分组右侧的状态标签：折叠时高亮「展开」，展开时弱化显示「收起」 */
+QLabel[sectionToggle="true"] {
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QLabel[sectionToggle="true"][collapsed="true"] {
+    background: ${accent_soft};
+    color: ${checked_fg};
+    border: 1px solid ${accent_border};
+}
+QLabel[sectionToggle="true"][collapsed="false"] {
+    background: ${surface_alt};
+    color: ${text_muted};
+    border: 1px solid ${border_soft};
 }
 /* 状态栏文字入口（版本 / 关于与更新、主题切换、使用指南）：链接风格 */
 QPushButton[link="true"] {
@@ -336,16 +359,17 @@ QGroupBox {
     background: ${surface};
     border: 1px solid ${border_soft};
     border-radius: 12px;
-    margin-top: 14px;
-    padding: 18px 10px 10px 10px;
+    margin-top: 0;
+    padding: 34px 10px 10px 10px;
     font-weight: 600;
     color: ${text};
 }
 QGroupBox::title {
-    subcontrol-origin: margin;
+    subcontrol-origin: padding;
     subcontrol-position: top left;
-    left: 12px;
-    padding: 0 6px;
+    left: 19px;
+    top: 10px;
+    padding: 0;
     background: transparent;
     color: ${group_title_fg};
     font-size: 9.5pt;
