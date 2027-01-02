@@ -87,7 +87,7 @@ def _flush_and_hard_exit(code: int, reason: str) -> None:
 
 
 def _close_splash() -> None:
-    """关闭 PyInstaller 单文件版的启动画面；源码 / 文件夹版没有该模块时静默跳过。"""
+    """关闭 PyInstaller 单文件版的启动画面；源码 / 非打包运行没有该模块时静默跳过。"""
     try:
         import pyi_splash  # type: ignore[import-not-found]
 

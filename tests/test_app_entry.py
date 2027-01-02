@@ -59,4 +59,4 @@ def test_close_splash_calls_pyi_splash(monkeypatch) -> None:
 
 def test_close_splash_is_noop_without_module(monkeypatch) -> None:
     monkeypatch.delitem(sys.modules, "pyi_splash", raising=False)
-    app_module._close_splash()  # 源码 / 文件夹版不得因缺少 pyi_splash 报错
+    app_module._close_splash()  # 源码 / 非打包运行不得因缺少 pyi_splash 报错

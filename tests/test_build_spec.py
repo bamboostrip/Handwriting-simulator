@@ -53,28 +53,50 @@ def test_spec_builds_agent_executables() -> None:
 
 
 def test_release_workflow_bundles_agent_executables() -> None:
-    """GitHub Release 的单文件 zip 与 fast 便携 zip 都携带 CLI/MCP 可执行文件。"""
+    """GitHub Release 只发布单文件版，Windows 便携 zip 与单文件 exe 都携带 CLI/MCP。"""
     root = Path(__file__).resolve().parent.parent
     workflow = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
-    assert "HANDWRITESIM_ONEDIR" in workflow
-    assert "HandWriteSim-fast-windows-x86_64" in workflow
+    assert "HANDWRITESIM_ONEDIR" not in workflow
+    assert "HandWriteSim-fast" not in workflow
+    assert "dist-onedir" not in workflow
     assert 'Copy-Item "dist/handwrite-cli.exe" "staging/"' in workflow
     assert 'Copy-Item "dist/handwrite-mcp.exe" "staging/"' in workflow
-    assert 'Copy-Item "dist/handwrite-cli.exe" "staging-fast/"' in workflow
-    assert 'Copy-Item "dist/handwrite-mcp.exe" "staging-fast/"' in workflow
-    # 单文件版与快速启动版都继续发布，各自的上传步骤缺一不可
+    assert "staging-fast" not in workflow
+    # 单文件便携 zip 与单文件升级 exe 的上传步骤缺一不可
     assert "Upload single-file exe (Windows)" in workflow
     assert "path: ${{ matrix.artifact }}.exe" in workflow
-    assert "Upload fast-start portable bundle (Windows)" in workflow
-    assert "HandWriteSim-fast-windows-x86_64.zip" in workflow
+    assert "Upload fast-start" not in workflow
     assert 'cp "dist/handwrite-cli" staging/' in workflow
     assert 'cp "dist/handwrite-mcp" staging/' in workflow
     build_ps1 = (root / "build.ps1").read_text(encoding="utf-8-sig")
     assert "Copy-AgentExes" in build_ps1
     assert "handwrite-cli.exe" in build_ps1 and "handwrite-mcp.exe" in build_ps1
     assert "Copy-AgentExes $staging" in build_ps1
-    assert "Copy-AgentExes $fast" in build_ps1
-    assert "HANDWRITESIM_ONEDIR" in build_ps1
+    assert "Copy-AgentExes $fast" not in build_ps1
+    assert "HANDWRITESIM_ONEDIR" not in build_ps1
+    assert "HandWriteSim-fast" not in build_ps1
+    assert "dist-onedir" not in build_ps1
+
+
+def test_only_single_file_build_is_configured() -> None:
+    """已移除快速启动文件夹版：spec / build.ps1 / workflow / Release 说明只剩单文件版。"""
+    root = Path(__file__).resolve().parent.parent
+    spec = _read_spec()
+    assert "HANDWRITESIM_ONEDIR" not in spec
+    assert "COLLECT(" not in spec
+    assert "exclude_binaries=True" not in spec
+    assert "_ONEDIR" not in spec
+    build_ps1 = (root / "build.ps1").read_text(encoding="utf-8-sig")
+    assert "HandWriteSim-fast" not in build_ps1
+    assert "dist-onedir" not in build_ps1
+    assert "build-onedir" not in build_ps1
+    workflow = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    assert "onedir" not in workflow
+    assert "fast-start" not in workflow
+    release_body = (root / "packaging" / "release-body.md").read_text(encoding="utf-8")
+    assert "HandWriteSim-fast" not in release_body
+    assert "快速启动" not in release_body
+    assert "HandWriteSim-windows-x86_64.exe" in release_body
 
 
 def test_spec_keeps_qt_svg_and_filters_plugin_binaries() -> None:

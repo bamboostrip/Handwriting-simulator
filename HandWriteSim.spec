@@ -27,8 +27,7 @@ from PyInstaller.utils.hooks import collect_submodules
 
 _IS_WIN = sys.platform.startswith("win")
 _IS_MAC = sys.platform == "darwin"
-# 默认 onefile；设置 HANDWRITESIM_ONEDIR=1 时产出文件夹版（免每次启动解包）。
-_ONEDIR = os.environ.get("HANDWRITESIM_ONEDIR") == "1"
+# 仅产出 onefile 单文件版：启动画面（splash）已在解压阶段提供加载反馈。
 
 # PySide6 轮子布局：Windows 下 Qt 库/插件直接在 PySide6/ 下；
 # Linux/macOS 在 PySide6/Qt/ 下（与 PyInstaller 的 qt_rel_dir 一致）。
@@ -186,7 +185,7 @@ pyz = PYZ(a.pure)
 
 # Windows 单文件版启动画面：onefile 自解压期间立即显示品牌窗口 + Tcl 转圈动画，
 # 解压完成进入主界面后由 app.py 调用 pyi_splash.close() 关闭。
-# 文件夹版（onedir）启动已经很快，不显示 splash；macOS 不支持 PyInstaller splash。
+# macOS 不支持 PyInstaller splash。
 _SPLASH_SPINNER_TCL = r"""
 set _spinner_angle 0
 .root.canvas create arc 40 227 62 249 -start 0 -extent 100 -style arc -outline "#2ee6a6" -width 2 -tags spinner
@@ -200,7 +199,7 @@ after 80 _hw_spin
 """
 
 _splash = None
-if _IS_WIN and not _ONEDIR:
+if _IS_WIN:
     try:
         from PyInstaller.building.splash import Splash
 
@@ -247,43 +246,23 @@ _exe_kwargs = dict(
     icon="ui/3d.ico" if _IS_WIN else None,
 )
 
-if _ONEDIR:
-    # 文件夹版：EXE 不内嵌依赖，依赖放在同目录 _internal/，启动无需解包。
-    exe = EXE(
-        pyz,
-        a.scripts,
-        [],
-        exclude_binaries=True,
-        **_exe_kwargs,
-    )
-    coll = COLLECT(
-        exe,
-        a.binaries,
-        a.datas,
-        strip=False,
-        upx=not _IS_MAC,
-        upx_exclude=["python3*.dll", "api-ms-win-*.dll"],
-        name="HandWriteSim",
-    )
-else:
-    _splash_args = [_splash, _splash.binaries] if _splash is not None else []
-    exe = EXE(
-        pyz,
-        a.scripts,
-        a.binaries,
-        a.zipfiles,
-        a.datas,
-        *_splash_args,
-        [],
-        **_exe_kwargs,
-    )
+_splash_args = [_splash, _splash.binaries] if _splash is not None else []
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    *_splash_args,
+    [],
+    **_exe_kwargs,
+)
 
 # ---------------------------------------------------------------------------
 # Agent 可执行文件（CLI / MCP）：无 Qt 的独立 console exe，随便携包分发。
-# 只在 onefile 主构建中产出（第二次 onedir 构建复用这批 exe，避免重复打包）：
 #   handwrite-cli.exe  <- packaging/cli_entry.py  (handwrite-cli 的 PyInstaller 入口)
 #   handwrite-mcp.exe  <- packaging/mcp_entry.py  (handwrite-mcp 的 PyInstaller 入口)
-# 独立 Analysis 不收集 PySide6/GUI 模块，不改变 GUI 单文件 / 文件夹产物。
+# 独立 Analysis 不收集 PySide6/GUI 模块，不改变 GUI 单文件产物。
 # ---------------------------------------------------------------------------
 def _build_agent_exe(script_name, exe_name):
     """构建一个无 Qt 的 console 单文件 exe（CLI / MCP）。"""
@@ -322,6 +301,5 @@ def _build_agent_exe(script_name, exe_name):
     )
 
 
-if not _ONEDIR:
-    agent_cli_exe = _build_agent_exe("cli_entry.py", "handwrite-cli")
-    agent_mcp_exe = _build_agent_exe("mcp_entry.py", "handwrite-mcp")
+agent_cli_exe = _build_agent_exe("cli_entry.py", "handwrite-cli")
+agent_mcp_exe = _build_agent_exe("mcp_entry.py", "handwrite-mcp")

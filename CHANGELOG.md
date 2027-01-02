@@ -16,6 +16,7 @@
 - **折叠分组状态更明确**：右栏六组折叠标题右侧新增状态标签——折叠时高亮显示「展开」（薄荷绿描边），展开时弱化显示「收起」；折叠箭头由 13px 放大到 15px，悬停 / 键盘焦点时边框高亮为强调色；状态标签与 tooltip、无障碍描述同步（「点击展开 / 收起」）。`CollapsibleSection` 新增 `state_text()` 与 `state_label`，原 `header_text()` 仍只返回标题 + 计数。
 - **分组卡片标题内嵌对齐**：`QGroupBox` 标题从卡片上边框外悬浮改为卡片内顶部标题（与组内控件左内边距对齐），取消 `margin-top` 造出的空档，分组卡片与「文字颜色」等外层控件左边缘对齐；同步覆盖右栏「排版参数 / 格子对齐 / SDT / 墨迹后处理 / 笔画扰动 / 写错字 / 边距」及区域设置、角色管理等弹窗内的分组。
 - **预览工具条增加缩放提示**：在预览卡片顶部工具条显示「滚轮缩放」弱提示（tooltip 说明以光标为中心缩放、拖拽平移、双击适应窗口），让滚轮缩放能力可见。
+- **仅保留单文件版**：Windows 启动画面已提供解压阶段的加载反馈，因此移除快速启动文件夹版（onedir / `HandWriteSim-fast`）的构建、打包与自动更新路径：`build.ps1`、`HandWriteSim.spec`、GitHub Actions 工作流、`core/updater.py`、`gui/update_dialog.py`、Release 说明与 README 统一收敛为 onefile 单文件版；`dist/` 只产出 `HandWriteSim.exe`、单文件便携 zip 与 CLI/MCP。应用内自动更新只接受单文件 `.exe`（校验大小 / SHA-256 / PE 头后覆盖自身）；此前使用过 `HandWriteSim-fast` 目录版的用户可按 README 将 `fonts/`、`backgrounds/`、`presets/`、`output/` 迁移到单文件便携包。
 
 ### Fixed
 

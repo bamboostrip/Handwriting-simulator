@@ -818,11 +818,12 @@ def test_packaging_declares_cli_and_mcp_entries() -> None:
     assert "handwrite-cli.exe" in build_ps1 and "handwrite-mcp.exe" in build_ps1
     assert "function Copy-AgentExes" in build_ps1
     assert "Copy-AgentExes $staging" in build_ps1
-    assert "Copy-AgentExes $fast" in build_ps1
-    # 保留 GUI 单文件 / onedir 两套流程与产物名
+    assert "Copy-AgentExes $fast" not in build_ps1
+    # 只保留 GUI 单文件流程与产物名
     assert "HandWriteSim.exe" in build_ps1
-    assert "HANDWRITESIM_ONEDIR" in build_ps1
-    assert "HANDWRITESIM_ONEDIR" in spec_text
+    assert "HANDWRITESIM_ONEDIR" not in build_ps1
+    assert "HANDWRITESIM_ONEDIR" not in spec_text
+    assert "COLLECT(" not in spec_text
 
     for entry in ("packaging/cli_entry.py", "packaging/mcp_entry.py"):
         path = _REPO / entry

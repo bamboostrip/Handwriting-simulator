@@ -38,7 +38,7 @@
 > 两个版本功能保持同步（PDF 导出、错字率模拟 Python 版已对齐）。
 > 由于 Rust 版性能优异，部分新功能可能由 Rust 版先行实现，随后同步到 Python 版。
 >
-> **Python v0.7.0 已对齐 Rust v0.6.3**：同步了 Rust 版的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，便携包随附轨迹包）、墨迹级后处理（实验）与多页底图复用**；并在此基础上补齐**预览缩放 / 平移 / 区域聚焦、首次引导与错误横幅、预设资源回退、Agent CLI 与 MCP stdio 服务**。公式排版 / 符号图形标注仍列为后续独立排期。便携 zip 已按负责人要求附带 `assets/sdt_trajectories.zip`，可直接启用，也支持自定义轨迹包。Windows 同时提供**单文件版**（方便携带、直接打开）与**快速启动文件夹版**，应用内更新会按安装形态选择对应升级包。
+> **Python v0.7.0 已对齐 Rust v0.6.3**：同步了 Rust 版的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，便携包随附轨迹包）、墨迹级后处理（实验）与多页底图复用**；并在此基础上补齐**预览缩放 / 平移 / 区域聚焦、首次引导与错误横幅、预设资源回退、Agent CLI 与 MCP stdio 服务**。公式排版 / 符号图形标注仍列为后续独立排期。便携 zip 已按负责人要求附带 `assets/sdt_trajectories.zip`，可直接启用，也支持自定义轨迹包。Windows 仅提供**单文件版**（启动时显示带转圈动画的启动画面），应用内更新直接替换单文件 exe。
 
 ## 技术栈
 
@@ -53,7 +53,7 @@
 | PDF 栅格化 | pypdfium2（PDF 文档底图逐页渲染） |
 | docx 解析 | python-docx |
 | 测试 | pytest |
-| 打包 | PyInstaller（Windows 快速启动 onedir 文件夹版；Linux/macOS onefile；`HandWriteSim.spec`） |
+| 打包 | PyInstaller（onefile 单文件版，Windows 带启动画面；`HandWriteSim.spec`） |
 
 ## 功能特性
 
@@ -512,25 +512,21 @@ uv run pytest tests/test_presets.py -v
 ## 打包发布
 
 ```powershell
-# Windows（同时构建单文件版与快速启动文件夹版）
+# Windows（构建单文件版与便携 zip）
 powershell -ExecutionPolicy Bypass -File build.ps1
 
 # macOS / Linux（等价命令）
 uv run --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 ```
 
-> 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），Windows 产出单文件便携 zip + 单文件升级 exe + 快速启动便携 zip，Linux / macOS 产出便携 zip + 单文件升级包，打标签时自动发布到 Release。
+> 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），Windows 产出单文件便携 zip + 单文件升级 exe，Linux / macOS 产出便携 zip + 单文件升级包，打标签时自动发布到 Release。
 
 - Windows 产物：
-  - `dist/HandWriteSim.exe`（单文件 GUI，方便携带、直接打开；启动时自解压所以稍慢）与 `dist/HandWriteSim-windows-x86_64.zip`（单文件便携包）
-  - `dist/HandWriteSim-fast-windows-x86_64.zip`（快速启动文件夹版，解压即用，内含 `HandWriteSim.exe`、`_internal/` 运行库、CLI/MCP、预设 / 背景 / SDT 轨迹包，启动无需解包）
-- Linux / macOS 产物：便携 zip 与单文件升级包（替换旧二进制即可）；自动更新界面在 Windows 上按安装形态匹配资产。
-- **自动更新（按运行形态严格匹配，互不覆盖）**：
-  - **单文件版**（含 ≤ v0.6.3 的旧更新器）只匹配 `HandWriteSim-windows-x86_64.exe` / `HandWriteSim.exe`，覆盖自身 exe 后重启，继续使用单文件版；不会下载 fast zip。
-  - **快速启动文件夹版**只匹配 `HandWriteSim-fast-windows-x86_64.zip`；校验大小、SHA-256、zip 布局后，退出时替换 `_internal/`、主程序与 CLI/MCP，并合并 `fonts/`、`backgrounds/`、`presets/`、`assets/`（保留用户新增文件与 `output/`），失败回滚旧代码。它不会下载单文件 exe。
-  - 找不到与当前形态匹配的资产，或下载到的包形态不匹配时，界面回退浏览器下载并拒绝自动替换。
-- **单文件用户想改用快速启动版**（可选）：手动下载 `HandWriteSim-fast-windows-x86_64.zip` 解压到新目录，再把旧目录的 `fonts/`、`backgrounds/`、`presets/`、`output/` 拷到新目录；不迁移则继续自动更新单文件版。
-- Windows 单文件版启动时会立即显示带转圈动画的品牌启动画面，解压完成、主窗口就绪后自动关闭；文件夹版启动已足够快，不显示启动画面。
+  - `dist/HandWriteSim.exe`（单文件 GUI，方便携带、直接打开；启动时自解压并显示带转圈动画的启动画面）与 `dist/HandWriteSim-windows-x86_64.zip`（单文件便携包，内含 CLI/MCP 与预设 / 背景 / SDT 轨迹包）
+- Linux / macOS 产物：便携 zip 与单文件升级包（替换旧二进制即可）。
+- **自动更新**：仅提供单文件版，因此只匹配 `HandWriteSim-windows-x86_64.exe` / `HandWriteSim.exe`，校验大小、SHA-256 与 PE 头后覆盖自身 exe 并重启；找不到 `.exe` 资产或下载到的包不是单文件 exe 时，界面回退浏览器下载并拒绝自动替换。
+- **旧文件夹版迁移**：此前使用过 `HandWriteSim-fast` 目录版（含 `_internal/`）的用户，请下载 `HandWriteSim-windows-x86_64.zip` 解压到新目录，再把旧目录的 `fonts/`、`backgrounds/`、`presets/`、`output/` 拷到新目录。
+- Windows 单文件版启动时会立即显示带转圈动画的品牌启动画面，解压完成、主窗口就绪后自动关闭。
 - 便携模式：首次运行自动创建 `fonts/`、`backgrounds/`、`presets/` 目录，把资源放进去即可，整个文件夹可随意拷贝
 - 打包配置见 `HandWriteSim.spec`，已按 `sys.platform` 跨平台适配：
   - imageformats 插件按平台文件名收集（`qjpeg.dll` / `libqjpeg.so` / `libqjpeg.dylib`）

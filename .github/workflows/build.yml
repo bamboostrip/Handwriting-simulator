@@ -44,13 +44,6 @@ jobs:
       - name: Build (PyInstaller onefile)
         run: uv run --python 3.15 --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 
-      - name: Build Windows fast-start folder (onedir)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:HANDWRITESIM_ONEDIR = "1"
-          uv run --python 3.15 --extra dev pyinstaller --noconfirm --clean --workpath build-onedir --distpath dist-onedir HandWriteSim.spec
-
       # macOS 可执行文件需 ad-hoc 签名，否则 Gatekeeper 会拦截
       - name: Ad-hoc sign (macOS)
         if: runner.os == 'macOS'
@@ -59,8 +52,8 @@ jobs:
           codesign --force -s - "dist/handwrite-cli"
           codesign --force -s - "dist/handwrite-mcp"
 
-      # 组装便携包：exe + 预设 + 背景(webp) + assets/内置 SDT 包 + 空 fonts 目录（用户自备字体）
-      # 同时产出单文件 exe（老用户升级直接替换旧 exe，应用内自动更新优先使用）
+      # 组装便携包：单文件 exe + 预设 + 背景(webp) + assets/内置 SDT 包 + 空 fonts 目录（用户自备字体）
+      # 同时产出单文件 exe（老用户升级直接替换旧 exe，应用内自动更新使用）
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -76,21 +69,6 @@ jobs:
           Copy-Item "packaging/fonts-README.txt" "staging/fonts/README.txt"
           Compress-Archive -Path "staging/*" -DestinationPath "${{ matrix.artifact }}.zip" -Force
           Copy-Item "dist/${{ matrix.exe_name }}" "${{ matrix.artifact }}.exe"
-
-      # Windows 另出一份快速启动文件夹版（onedir）；旧单文件版继续保留给喜欢便携的用户
-      - name: Package Windows fast-start (onedir)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force "staging-fast/fonts", "staging-fast/backgrounds", "staging-fast/presets", "staging-fast/assets" | Out-Null
-          Copy-Item -Recurse "dist-onedir/HandWriteSim/*" "staging-fast/"
-          Copy-Item -Recurse "backgrounds/*" "staging-fast/backgrounds/"
-          Copy-Item -Recurse "presets/*" "staging-fast/presets/"
-          Copy-Item -Recurse "assets/*" "staging-fast/assets/"
-          Copy-Item "dist/handwrite-cli.exe" "staging-fast/"
-          Copy-Item "dist/handwrite-mcp.exe" "staging-fast/"
-          Copy-Item "packaging/fonts-README.txt" "staging-fast/fonts/README.txt"
-          Compress-Archive -Path "staging-fast/*" -DestinationPath "HandWriteSim-fast-windows-x86_64.zip" -Force
 
       - name: Package (Linux / macOS)
         if: runner.os != 'Windows'
@@ -127,14 +105,6 @@ jobs:
         with:
           name: ${{ matrix.artifact }}-exe
           path: ${{ matrix.artifact }}.exe
-          if-no-files-found: error
-
-      - name: Upload fast-start portable bundle (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: HandWriteSim-fast-windows-x86_64
-          path: HandWriteSim-fast-windows-x86_64.zip
           if-no-files-found: error
 
       - name: Upload single-file binary (Linux / macOS)
@@ -194,6 +164,6 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          # 资产：Windows 单文件 zip + fast zip + 单文件 exe，Linux/macOS 各 zip + 单文件（共 7 个）
+          # 资产：Windows 单文件 zip + 单文件 exe，Linux/macOS 各 zip + 单文件（共 6 个）
           files: artifacts/**/*
           body_path: release-notes.md
