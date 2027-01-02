@@ -16,6 +16,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.models import Paragraph, parse_color
+from .theme import set_dynamic_property
 from .ui import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
 
 
@@ -514,8 +515,8 @@ class RegionDialog(QtWidgets.QDialog):
             or self.region_margin_right
         )
         tag = "已自定义" if has_custom else "跟随主设置"
-        arrow = "▼" if self._adv_expanded else "▶"
-        self.btn_toggle_adv.setText(f"{arrow} 排版与扰动覆盖 ({tag})")
+        self.btn_toggle_adv.setText(f"排版与扰动覆盖 ({tag})")
+        set_dynamic_property(self.btn_toggle_adv, "collapsed", not self._adv_expanded)
         self.widget_adv.setVisible(self._adv_expanded)
 
     def _on_role_changed(self) -> None:

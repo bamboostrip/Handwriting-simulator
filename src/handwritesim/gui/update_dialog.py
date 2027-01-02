@@ -11,10 +11,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Signal
 
 from ..core.updater import (
+    INSTALL_MODE_ONEDIR,
     UpdateInfo,
+    apply_onedir_update_and_restart,
     apply_portable_update_and_restart,
+    detect_install_mode,
     download_file,
     set_skipped_version,
+    verify_downloaded_asset,
 )
 
 
@@ -28,10 +32,16 @@ class DownloadWorker(QtCore.QObject):
     progress = Signal(int, int)  # received, total
     finished = Signal(bool, str)  # success, file_path_or_err
 
-    def __init__(self, download_url: str, dest_path: Path) -> None:
+    def __init__(
+        self,
+        download_url: str,
+        dest_path: Path,
+        asset_info: UpdateInfo | None = None,
+    ) -> None:
         super().__init__()
         self._url = download_url
         self._dest_path = dest_path
+        self._asset_info = asset_info
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -67,9 +77,19 @@ class DownloadWorker(QtCore.QObject):
             cancel_event=self._cancel_event,
         )
         if ok and self._dest_path.exists():
-            self.finished.emit(True, str(self._dest_path))
-        else:
-            self.finished.emit(False, "下载未完成或已被取消")
+            error = None
+            if self._asset_info is not None:
+                error = verify_downloaded_asset(self._asset_info, self._dest_path)
+            if error is None:
+                self.finished.emit(True, str(self._dest_path))
+                return
+            try:
+                self._dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.finished.emit(False, error)
+            return
+        self.finished.emit(False, "下载未完成或已被取消")
 
 
 class UpdateDialog(QtWidgets.QDialog):
@@ -206,7 +226,7 @@ class UpdateDialog(QtWidgets.QDialog):
         target_name = self._info.asset_name or f"HandWriteSim_{self._info.version}.exe"
         dest_path = temp_dir / target_name
 
-        self._worker = DownloadWorker(self._info.asset_url, dest_path)
+        self._worker = DownloadWorker(self._info.asset_url, dest_path, self._info)
         self._worker.progress.connect(self._on_download_progress)
         self._worker.finished.connect(self._on_download_finished)
         self._worker.start()
@@ -231,13 +251,47 @@ class UpdateDialog(QtWidgets.QDialog):
         self.btn_browser.setEnabled(True)
 
         if success:
-            self.lbl_progress.setText("✅ 下载完成，准备重启并应用新版本...")
-            QtWidgets.QMessageBox.information(
-                self,
-                "更新下载完成",
-                "新版本已准备就绪，点击「确定」后程序将自动重启并升级至新版本。",
+            asset_kind = self._info.asset_kind or (
+                "zip"
+                if self._info.asset_name.lower().endswith(".zip")
+                else "exe"
+                if self._info.asset_name.lower().endswith(".exe")
+                else ""
             )
-            apply_portable_update_and_restart(Path(path_or_err))
+            running_mode = detect_install_mode()
+            expected_kind = "zip" if running_mode == INSTALL_MODE_ONEDIR else "exe"
+            if asset_kind != expected_kind:
+                self.lbl_progress.setText("❌ 更新包与当前安装形态不匹配")
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "更新已取消",
+                    "当前安装形态与下载到的更新包不匹配。\n"
+                    "快速启动文件夹版只能使用 fast zip（含 _internal/），单文件版只能使用单文件 exe。\n"
+                    "为避免覆盖后启动变慢或文件冲突，已取消自动替换。\n"
+                    "请点击「浏览器下载」前往 Release 页面手动下载对应版本。",
+                )
+                return
+            if asset_kind == "zip":
+                self.lbl_progress.setText("✅ 下载完成，正在准备快速启动版更新...")
+                try:
+                    apply_onedir_update_and_restart(Path(path_or_err))
+                except Exception as exc:  # noqa: BLE001 - 更新准备失败不得退出程序
+                    self.lbl_progress.setText(f"❌ 准备更新失败：{exc}")
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "更新准备失败",
+                        f"未能准备快速启动版更新：{exc}\n"
+                        "当前版本未被修改，可点击「浏览器下载」手动更新。",
+                    )
+                    return
+            else:
+                self.lbl_progress.setText("✅ 下载完成，准备重启并应用新版本...")
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "更新下载完成",
+                    "新版本已准备就绪，点击「确定」后程序将自动重启并升级至新版本。",
+                )
+                apply_portable_update_and_restart(Path(path_or_err))
             QtWidgets.QApplication.quit()
             os._exit(0)
         else:

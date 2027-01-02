@@ -929,7 +929,7 @@ class Ui_Form(object):
         self.btn_error_action.setProperty("ghost", True)
         self.btn_error_action.setVisible(False)
         error_row.addWidget(self.btn_error_action)
-        self.btn_error_close = QtWidgets.QPushButton("×", self.error_banner)
+        self.btn_error_close = QtWidgets.QPushButton("", self.error_banner)
         self.btn_error_close.setObjectName("btn_error_close")
         self.btn_error_close.setProperty("tool", True)
         self.btn_error_close.setToolTip("关闭提示")
@@ -1003,7 +1003,7 @@ class Ui_Form(object):
         row_nav = QtWidgets.QHBoxLayout(footer)
         row_nav.setContentsMargins(4, 0, 4, 0)
         row_nav.setSpacing(6)
-        self.btn_prev = QtWidgets.QPushButton("◀ 上一页", footer)
+        self.btn_prev = QtWidgets.QPushButton("上一页", footer)
         self.btn_prev.setObjectName("btn_prev")
         self.btn_prev.setProperty("ghost", True)
         row_nav.addWidget(self.btn_prev)
@@ -1011,7 +1011,7 @@ class Ui_Form(object):
         self.label_page.setObjectName("label_page")
         self.label_page.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         row_nav.addWidget(self.label_page)
-        self.btn_next = QtWidgets.QPushButton("下一页 ▶", footer)
+        self.btn_next = QtWidgets.QPushButton("下一页", footer)
         self.btn_next.setObjectName("btn_next")
         self.btn_next.setProperty("ghost", True)
         row_nav.addWidget(self.btn_next)
@@ -1696,8 +1696,8 @@ class Ui_Form(object):
     def retranslateUi(self, Form):
         _translate = QtCore.QCoreApplication.translate
         Form.setWindowTitle(_translate("Form", "手写模拟器"))
-        self.btn_prev.setText("◀ 上一页")
-        self.btn_next.setText("下一页 ▶")
+        self.btn_prev.setText("上一页")
+        self.btn_next.setText("下一页")
         self.btn_preview_bg.setText("预览底色")
         self.btn_select_region.setText("框选文字")
         self.btn_select_region.setToolTip(

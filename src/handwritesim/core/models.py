@@ -11,7 +11,6 @@ from dataclasses import dataclass, asdict, fields
 from pathlib import Path
 from typing import Any, Iterable
 
-from .grid import GridLayout
 from .paths import resolve_sdt_pack_path
 
 
@@ -658,6 +657,8 @@ class HandwritingParams:
             if not isinstance(value, int) or not 0 <= value <= 255:
                 raise self.ValidationError(f"{name} 必须在 0-255 之间")
         if self.grid is not None:
+            from .grid import GridLayout
+
             if not isinstance(self.grid, GridLayout):
                 raise self.ValidationError("grid 必须是 GridLayout 或 None")
             error = self.grid.validation_error()
@@ -798,6 +799,8 @@ class HandwritingParams:
         clean: dict[str, Any] = {k: v for k, v in data.items() if k in known}
         # grid / ink：旧预设缺字段按 None；对象先转 dict、严格校验未知字段。
         if clean.get("grid") is not None:
+            from .grid import GridLayout
+
             try:
                 clean["grid"] = GridLayout.from_dict(clean["grid"])
             except (TypeError, ValueError) as exc:

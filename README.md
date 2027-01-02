@@ -38,13 +38,13 @@
 > 两个版本功能保持同步（PDF 导出、错字率模拟 Python 版已对齐）。
 > 由于 Rust 版性能优异，部分新功能可能由 Rust 版先行实现，随后同步到 Python 版。
 >
-> **Python v0.6.3 已对齐 Rust v0.6.3**：同步了 Rust 版的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，便携包随附轨迹包）、墨迹级后处理（实验）与多页底图复用**；并在此基础上补齐**预览缩放 / 平移 / 区域聚焦、首次引导与错误横幅、预设资源回退、Agent CLI 与 MCP stdio 服务**。公式排版 / 符号图形标注仍列为后续独立排期。便携 zip 已按负责人要求附带 `assets/sdt_trajectories.zip`，可直接启用，也支持自定义轨迹包。
+> **Python v0.7.0 已对齐 Rust v0.6.3**：同步了 Rust 版的**格子对齐与识别、Markdown 导入、SDT 轨迹渲染（实验，便携包随附轨迹包）、墨迹级后处理（实验）与多页底图复用**；并在此基础上补齐**预览缩放 / 平移 / 区域聚焦、首次引导与错误横幅、预设资源回退、Agent CLI 与 MCP stdio 服务**。公式排版 / 符号图形标注仍列为后续独立排期。便携 zip 已按负责人要求附带 `assets/sdt_trajectories.zip`，可直接启用，也支持自定义轨迹包。Windows 同时提供**单文件版**（方便携带、直接打开）与**快速启动文件夹版**，应用内更新会按安装形态选择对应升级包。
 
 ## 技术栈
 
 | 类别 | 选型 |
 | --- | --- |
-| 语言 / 运行时 | Python 3.14（`.python-version` 锁定） |
+| 语言 / 运行时 | Python 3.15（`.python-version` 与 `requires-python` 锁定） |
 | 依赖管理 | uv（`pyproject.toml` + `uv.lock`） |
 | 界面 | PySide6（PySide6-Essentials，纯 Qt 控件 + 自动布局，无背景图片依赖） |
 | 渲染引擎 | numpy + scipy（FastEngine，默认）；handright 8.2.0（可选经典后端） |
@@ -53,7 +53,7 @@
 | PDF 栅格化 | pypdfium2（PDF 文档底图逐页渲染） |
 | docx 解析 | python-docx |
 | 测试 | pytest |
-| 打包 | PyInstaller（onefile 单文件，跨 Windows/macOS/Linux，`HandWriteSim.spec`） |
+| 打包 | PyInstaller（Windows 快速启动 onedir 文件夹版；Linux/macOS onefile；`HandWriteSim.spec`） |
 
 ## 功能特性
 
@@ -89,7 +89,7 @@
 - **墨迹级后处理（实验，默认关闭）**：弹性形变、逐行墨色浓淡与干笔飞白；打印体角色/区域不参与后处理，固定 seed 可复现；关闭时与旧路径逐像素一致。
 - **右栏六组折叠布局**：参数面板分为「预设 / 文本内容 / 文字区域 / 笔迹角色 / 导入素材 / 笔迹仿真与版式」六组；高频的「预设」置顶并默认展开（旧版底部折叠记录迁移一次，之后仍按用户选择记忆），组头带箭头、计数徽标与折叠记忆（`QSettings`）；导入入口（Word / Markdown 正文、背景与底图、字体）统一收进「导入素材」组并配语义说明；「选区角色」标记条仅在编辑器选中文字时出现
 - **首次引导与冷启动兜底**：没有正文 / 背景 / 区域 / 预览时，预览区展示欢迎引导（三步说明 + 「用示例素材开始」「选择字体」「选择背景」「查看使用指南」）；「用示例素材开始」会优先载入内置示例预设并填入示例文案，开箱即可看到自然排版。缺少字体 / 背景 / 预设资源等问题改为预览区顶部可操作的**错误横幅**（带一键「选择字体 / 选择背景」入口），不再只能用模态弹窗提示。
-- **现代主题与状态栏**：界面采用参考 motty 的炭灰 / 冷灰白基底 + 薄荷绿强调 + 圆角卡片布局（品牌顶栏、预览卡片、卡片化折叠分组、固定底部导出操作区）；底部状态栏左侧为「v{版本} · 关于与更新」，右侧一键轮转「跟随系统 / 浅色 / 深色」主题并即时生效、重启后保持（语义色 token 单一来源，深浅主题共用一份 QSS 模板，并通过 `QPalette` 让原生菜单 / 工具提示 / 文件对话框同步跟随；字体栈按平台优先使用现代无衬线字体：Windows 微软雅黑 / macOS 苹方 / Linux Noto Sans CJK）
+- **现代主题与状态栏**：界面采用参考 motty 的炭灰 / 冷灰白基底 + 薄荷绿强调 + 圆角卡片布局（品牌顶栏、预览卡片、卡片化折叠分组、固定底部导出操作区）；底部状态栏左侧为「v{版本} · 关于与更新」，右侧一键轮转「跟随系统 / 浅色 / 深色」主题并即时生效、重启后保持（语义色 token 单一来源，深浅主题共用一份 QSS 模板，并通过 `QPalette` 让原生菜单 / 工具提示 / 文件对话框同步跟随）；界面字体直接使用系统原生 UI 字体（不写死 `font-family`），翻页 / 折叠 / 关闭 / 内置角色等图标使用随包 SVG。
 - **文档模板 PDF 矢量叠加导出**：使用 PDF 文档模板导出 PDF 时，不再把整页重新栅格化，而是只把透明墨迹层盖到原始 PDF 页面上——模板的矢量 logo、文字、表格线与页面尺寸原样保留（按模板选页顺序输出，支持重复页、CropBox 与 0/90/180/270° 旋转）。墨迹层由引擎在合成时直接累积（字形覆盖率 × 真实墨色），抗锯齿的半透明边缘原样进入 PDF，浅色墨写在深底上也不会丢失。`extract` 模式擦除了高亮 / 表格印刷字、源文件不是 PDF，或文字溢出模板页数时自动退回位图导出，避免被擦内容“复活”或页序错乱
 - **一键导出**：全部页面导出为 `0.png`、`1.png`……到所选目录（默认 `output/`），或一键导出 PDF——PDF 文档模板走矢量叠加，其余情况为 **300 DPI 位图层 PDF**（img2pdf，PNG 无损嵌入）
 
@@ -140,7 +140,7 @@ MCP 客户端（Claude Desktop / Cursor 等）配置示例（便携包解压后�
 ## 环境要求与安装
 
 - 操作系统：Windows（x64 / ARM64）、macOS 13+（Intel / Apple Silicon）、Linux（x86_64 glibc ≥ 2.34、aarch64 glibc ≥ 2.39）
-- Python 3.12+（项目锁定 3.14）
+- Python 3.15+（项目锁定 3.15）
 - 包管理器：[uv](https://docs.astral.sh/uv/)
 
 ```powershell
@@ -159,7 +159,7 @@ uv sync --extra dev
 | numpy | >=2.5.1 | 向量化渲染计算 |
 | scipy | >=1.18.0 | 连通区域标记等 |
 | pillow | >=11,<13 | 图像绘制与读写 |
-| PySide6-Essentials | >=6.11,<6.12 | 图形界面（Qt6 绑定；6.11 系列支持 macOS 13+ 与 Python 3.14，6.12+ 需 macOS 14+） |
+| PySide6-Essentials | >=6.11,<6.12 | 图形界面（Qt6 绑定；6.11 系列支持 macOS 13+ 与 Python 3.15，6.12+ 需 macOS 14+） |
 | python-docx | >=1.2.0 | docx 解析 |
 | img2pdf | >=0.6.3 | PDF 位图层导出 |
 | pikepdf | >=10.0 | PDF 文档模板矢量叠加导出 |
@@ -331,7 +331,7 @@ Handwriting-simulator/
 ├── main.py                      # GUI 启动入口（uv run python main.py）
 ├── pyproject.toml               # 项目元数据、依赖声明、脚本入口、uv 依赖覆盖
 ├── uv.lock                      # 依赖锁定文件
-├── .python-version              # Python 版本锁定（3.14）
+├── .python-version              # Python 版本锁定（3.15）
 ├── HandWriteSim.spec            # PyInstaller 打包配置（onefile，跨平台）
 ├── build.ps1                    # Windows 一键打包脚本
 ├── backgrounds/                 # 内置背景素材（随仓库分发，可自行替换）
@@ -512,24 +512,32 @@ uv run pytest tests/test_presets.py -v
 ## 打包发布
 
 ```powershell
-# Windows
+# Windows（同时构建单文件版与快速启动文件夹版）
 powershell -ExecutionPolicy Bypass -File build.ps1
 
 # macOS / Linux（等价命令）
 uv run --extra dev pyinstaller --noconfirm --clean HandWriteSim.spec
 ```
 
-> 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），会自动在 Windows / Linux / macOS 三平台打包并组装便携 zip + 单文件升级包（exe + 预设 + 背景 + fonts 目录），打标签时自动发布到 Release。
+> 也可以直接在 GitHub Actions 中构建：推送 `v*` 标签或手动触发 `Build and Release` workflow（`.github/workflows/build.yml`），Windows 产出单文件便携 zip + 单文件升级 exe + 快速启动便携 zip，Linux / macOS 产出便携 zip + 单文件升级包，打标签时自动发布到 Release。
 
-- 产物：`dist/HandWriteSim`（**单文件**。Windows 实测：启用 UPX 约 65 MB，未启用约 76 MB——GitHub Actions 构建机未安装 UPX，Release 里的单文件即后者；Linux 产物明显更大、macOS 更小，以 Release 页面各平台产物大小为准）；Release 中每个平台另有**便携 zip**（首次使用，解压即用，含 `assets/sdt_trajectories.zip` 等资源）与**单文件升级包**（老用户直接替换旧可执行文件即可，应用内自动更新用的就是这个文件；不含独立的 `assets/` 轨迹包）
+- Windows 产物：
+  - `dist/HandWriteSim.exe`（单文件 GUI，方便携带、直接打开；启动时自解压所以稍慢）与 `dist/HandWriteSim-windows-x86_64.zip`（单文件便携包）
+  - `dist/HandWriteSim-fast-windows-x86_64.zip`（快速启动文件夹版，解压即用，内含 `HandWriteSim.exe`、`_internal/` 运行库、CLI/MCP、预设 / 背景 / SDT 轨迹包，启动无需解包）
+- Linux / macOS 产物：便携 zip 与单文件升级包（替换旧二进制即可）；自动更新界面在 Windows 上按安装形态匹配资产。
+- **自动更新（按运行形态严格匹配，互不覆盖）**：
+  - **单文件版**（含 ≤ v0.6.3 的旧更新器）只匹配 `HandWriteSim-windows-x86_64.exe` / `HandWriteSim.exe`，覆盖自身 exe 后重启，继续使用单文件版；不会下载 fast zip。
+  - **快速启动文件夹版**只匹配 `HandWriteSim-fast-windows-x86_64.zip`；校验大小、SHA-256、zip 布局后，退出时替换 `_internal/`、主程序与 CLI/MCP，并合并 `fonts/`、`backgrounds/`、`presets/`、`assets/`（保留用户新增文件与 `output/`），失败回滚旧代码。它不会下载单文件 exe。
+  - 找不到与当前形态匹配的资产，或下载到的包形态不匹配时，界面回退浏览器下载并拒绝自动替换。
+- **单文件用户想改用快速启动版**（可选）：手动下载 `HandWriteSim-fast-windows-x86_64.zip` 解压到新目录，再把旧目录的 `fonts/`、`backgrounds/`、`presets/`、`output/` 拷到新目录；不迁移则继续自动更新单文件版。
+- Windows 单文件版启动时会立即显示带转圈动画的品牌启动画面，解压完成、主窗口就绪后自动关闭；文件夹版启动已足够快，不显示启动画面。
 - 便携模式：首次运行自动创建 `fonts/`、`backgrounds/`、`presets/` 目录，把资源放进去即可，整个文件夹可随意拷贝
-- 打包配置见 `HandWriteSim.spec`（PyInstaller onefile 模式），已按 `sys.platform` 跨平台适配：
+- 打包配置见 `HandWriteSim.spec`，已按 `sys.platform` 跨平台适配：
   - imageformats 插件按平台文件名收集（`qjpeg.dll` / `libqjpeg.so` / `libqjpeg.dylib`）
   - 未使用 Qt DLL 的剔除清单仅 Windows 生效，其余平台保留避免启动失败
   - 图标仅 Windows 支持 `.ico`，Linux/macOS 使用默认图标
   - UPX 压缩仅非 macOS 平台启用（不破坏签名）
-- 首次启动时单文件会自解压到系统临时目录，启动稍慢属正常现象
-- 首次运行若被杀毒软件（如 Windows Defender）实时扫描拦截，等待扫描完成或将其加入白名单后即可正常启动（PyInstaller 单文件程序的共性现象，并非程序问题）
+- 首次运行若被杀毒软件（如 Windows Defender）实时扫描拦截，等待扫描完成或将其加入白名单后即可正常启动（PyInstaller 打包程序的常见现象，并非程序问题）
 
 ## 常见问题
 

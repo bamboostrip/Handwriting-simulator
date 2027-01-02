@@ -9,10 +9,11 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.7.0] - 2027-01-02
 
 ### Added
 
+- **Windows 双形态发布与按架构自动更新**：继续保留并发布**单文件版**（`HandWriteSim.exe`、单文件便携 zip、`HandWriteSim-windows-x86_64.exe` 升级包，方便携带、直接打开；旧版与单文件更新器继续下载 `.exe` 覆盖自身），同时产出**快速启动文件夹版**（`HandWriteSim-fast-windows-x86_64.zip`，`HandWriteSim.exe` + `_internal/` + CLI/MCP + 资源，启动无需解包）。`build.ps1` 与 GitHub Actions 均产出两套资产；`core/updater.py` 新增安装形态检测、按形态选择更新资产（单文件版只匹配 `.exe`，快速启动版只匹配 fast zip）与目录级更新脚本（替换 `_internal/` 和主程序、合并资源并保留用户新增文件与 `output/`，失败时回滚旧代码）。两种形态互不覆盖；单文件用户想改用快速版可按 README 手动迁移。
 - **预览缩放 / 平移 / 聚焦区域**：新增纯函数 `gui/viewport.py`（与 Rust 版 `src/viewport.ts` 语义一致：fit/manual 模式、锚点缩放、基于按下状态的累计平移、focus 区域上限 200%、边界钳制、百分比；`tests/test_viewport.py` 覆盖 116 项并与 Rust 58 个场景逐值对照）。`PreviewLabel` 接入视口：滚轮 / Ctrl+滚轮以光标为中心缩放（适应窗口 ~ 400%）、中键或空白处左键拖拽平移、双击 / Ctrl+0 适应窗口、Ctrl+1 100%、Ctrl++/- 缩放；缩放条实时显示百分比与可用状态。换页 / 换背景回到适应窗口，同页重渲染保留视口；单击区域列表项自动聚焦该区域并进入调整框。绘制直接使用源位图，400% 下保持清晰。新增 `tests/test_preview_zoom.py`。
 - **首次引导与错误横幅**：新增 `gui/welcome_panel.py`，空白工作区显示三步引导与「用示例素材开始 / 选择字体 / 选择背景 / 查看使用指南」；示例素材优先载入内置示例预设并填入示例文案。参数校验失败、预览失败、导出失败与预设资源问题改为预览区顶部可操作错误横幅（缺字体 / 背景时一键跳转对应选择入口）；顶部品牌栏与状态栏均可打开使用指南。
 - **预设资源校验与回退**：新增无 Qt 依赖的 `core/preset_assets.py`：校验字体 / 背景 / 分页背景 / SDT 包 / 角色字体 / 区域字体，缺失时回退当前资产并生成可操作中文报告；GUI 载入预设走 `_load_preset_with_fallback`，能回退时保留当前资产并在横幅说明，无法解决时保持当前设置不变。新增 `tests/test_preset_assets.py` 与回退集成用例。
@@ -32,6 +33,9 @@
 
 ### Changed
 
+- **Windows 单文件版启动画面**：onefile 构建接入 PyInstaller Splash：在 bootloader 自解压阶段立即显示 `ui/splash.png` 品牌启动画面与 Tcl 转圈动画（不伪造百分比、不显示解压文件名），主窗口首帧绘制后由 `app.py` 调用 `pyi_splash.close()` 关闭；文件夹版启动已足够快，不显示 splash。新增 `ui/splash.png`、spec 配置测试与 `_close_splash()` 单元测试。
+- **运行时升级到 Python 3.15.3**：`.python-version`、`pyproject.toml` 的 `requires-python`（`>=3.15`）与 GitHub Actions 全部切到 Python 3.15；`uv.lock` 升级到带 3.15 预编译 wheel 的版本：numpy 2.6.0、scipy 1.18.1、lxml 6.2.1、pikepdf 10.21.0、pypdfium2 5.16.1、PyInstaller 6.22.3、pytest 9.2.0 等。旧锁的 lxml 6.1.1 在 3.15 下没有 wheel，会退回源码编译并因缺少 libxml2 头文件失败；刷新后全量安装、1021 项测试与 PyInstaller 双形态打包均在 3.15.3 下验证通过。
+- **启动性能优化（SVG 图标 + 系统原生字体 + 延迟导入）**：移除主题 QSS 中 `QWidget` / `QMenuBar` 的固定 `font-family` 字体栈，改用 Qt / 系统默认 UI 字体，不再强制平台字体；`◀/▶/▼/×/🔒` 等依赖字体回退的符号改为随包 SVG 图标（翻页、折叠/展开、错误关闭、内置角色锁）：`CollapsibleSection` 与 `RegionDialog` 通过 `collapsed` 动态属性切换箭头 SVG，新增浅/深色 `arrow_left` / `arrow_right` / `close` SVG 与 `lock.svg` 并加入 PyInstaller 数据。启动路径改为延迟导入 numpy / Pillow / 文档渲染 / 背景与更新弹窗 / 更新器（设置命名空间常量拆到 `core/app_settings.py`，`GRID_REGION_LIMIT` 拆到 `core/grid_constants.py`）；`models` 的 `GridLayout` 校验与各功能方法按需导入，并通过 `main_window` 模块级 `__getattr__` 与惰性类解析保持旧测试/调用兼容。源码环境实测「导入→窗口可见」约由 2.6s 降至 0.85s（本机热启动）；新增 `tests/test_startup_imports.py` 守护启动不加载重型模块。
 - **界面视觉重做（参考 motty）**：主题 token 与 QSS 全面更新为炭灰 / 冷灰白基底 + 薄荷绿强调 + 圆角卡片 + 细描边；新增品牌顶栏、预览卡片（顶部缩放工具条 + 底部翻页条）、卡片化折叠分组与固定底部导出操作区，导出 PDF 作为主按钮；界面字体栈由楷体换为现代无衬线（Windows 微软雅黑 / macOS 苹方 / Linux Noto Sans CJK）；深色模式同步重做。
 - **移除整页手动框选与横线基线工具**：按产品评估，整页手动框选与预览框选高度重复，「文本框 / 横线」两套工具增加心智与维护成本，因此删除 `gui/manual_region_dialog.py`、`_on_manual_regions` / `_manual_regions` 跟踪与 UI 入口；预览框选、文档自动识别区域、格子「每行一个」批量生成（仍使用 `valign="bottom"` 贴底基线）保留。模板页序变化时统一用 `_user_regions` 跟踪预览框选区域做跟随 / 复制 / 丢弃；测试与使用指南同步移除手动框选内容，并保留 `valign` 引擎基线回归。
 - **参数字段单一来源 `param_spec.py`（吸收 PR #4 的 param_spec 设计，按 main 现状重做）**：新增 `handwritesim/param_spec.py`——`PARAM_FIELDS` 按 `--help` 顺序声明 20 个 CLI flag（名 / 类型 / choices / help / action；**不含默认值**，默认以 `models.py::HandwritingParams` 为唯一真理）以及 13 个规整数值字段（排版 7 / 扰动 6）的 GUI 控件绑定；`cli.py` 的 `add_argument` 注册与 `explicit` 覆盖、`main_window.py` 的 `collect_params` / `_apply_params_impl` 改走 `add_cli_arguments` / `apply_cli_args` / `read_into` / `write_into`（两文件合计净减 76 行）。`--help` 与 `detect-grid --help` 输出逐字节不变，控件 / 布局 / 信号未动；`--no-antialias` 以 `store_true` 进表，仅显式给出时置 `False`。颜色（三字段共用一控件）、错字率（滑块 ×1e-5）、重写 / 涂改（下拉框下标映射）等含联动的字段，以及 `--font` 与输入项，按「零行为变化」保留手写并在模块 docstring 列明。**不含 PR #4 的 `fixed_advance`**。`ParamField.__post_init__` 收紧录入校验：`field` 须为合法标识符、`flag` 必填且为 `--` 开头的长选项、`widget` / `gui_kind` 成对且 `gui_kind` 须登记在读写表、`cli_action` 仅允许 `store_true`（`store_false` / `count` 会被 `apply_cli_args` 反转语义，直接拒绝）。新增 `tests/test_param_spec.py` 26 项（字段集合 ⊆ 模型、类型与注解一致、CLI parse→apply 往返、缺省不覆盖预设、`--help` 快照、假控件读写往返、真实 `Ui_Form` 控件名往返、13 类非法条目被拒、20 条字段全部通过校验）。
@@ -48,6 +52,7 @@
 
 ### Fixed
 
+- **更新包架构不匹配与不完整下载**：`download_file` 校验 `Content-Length` 实际收齐，截断即失败；`verify_downloaded_asset` 校验资产大小、GitHub `sha256:` 摘要、zip 布局（必须含 `HandWriteSim.exe` 与 `_internal/`）或 exe 的 `MZ` 头；`extract_onedir_update_archive` 拒绝越界路径与符号链接。更新对话框对形态不匹配的资产（快速启动版收到单文件 exe、单文件版收到 fast zip）均拒绝自动替换并提示浏览器下载，避免跨架构覆盖；单文件/文件夹更新的 VBS 启动脚本统一写为 UTF-16 LE + BOM，修复中文用户名或含空格 `TEMP` 路径下 wscript 按 ANSI 误读路径导致更新脚本未启动的问题；新增对应更新器、中文/空格路径与目录替换回归测试。
 - **实际测试修复**：浅色主题预览画布改用浅色 `preview_bg`（原 `_palette_dark` 读取被 QSS 覆盖的控件调色板，恒判为深色）；欢迎引导改为可滚动并按卡片实际宽度补足换行高度（最小窗口 / 错误横幅下不再裁切说明或与按钮重叠）；窗口缩放与欢迎页切换后缩放百分比实时刷新；预设载入遇到类型错误字段会显示失败横幅而不是抛异常，失败后下拉框回退占位项；示例素材保留 sticky 资源回退提示；SDT 包回退以输入框为空时的内置包为当前资产；自动预览失败且无 sticky 提示时显示错误横幅；区域段落纳入与顶层段落相同的对齐 / 缩进 / run 校验；`measure_regions` 文本分页计入逐页上边距、格子测量失败不再被吞成单页可容纳；CLI/MCP 批量 PNG 导出拒绝 `--overwrite` 下输出目录内指向写根外的符号链接；`list-fonts` 在限制读根时过滤系统字体；MCP 响应转义非 UTF-8 可编码字符（孤立代理项不再使服务退出）并校验 `jsonrpc` 字段；`detect-grid` 不再创建 `--allow-write` 目录；JSON 参数 / 预设接受 UTF-8 BOM。新增对应回归测试（`test_preview_zoom.py` / `test_cli_agent.py` / `test_mcp_server.py`）。
 - **审查修复（本轮）**：同页自动重渲染保留缩放 / 平移视口与区域调整框（换页 / 换背景 / 页面尺寸变化才回到适应窗口）；首次引导先选背景或字体时不提前切到空画布，缺字体 / 背景的自动预览给出可操作横幅；自动预览安静失败不再覆盖 sticky 的预设回退提示；MCP 工具超时后向在途任务发取消信号并在其结束前拒绝新调用，避免并发写同一输出；MCP initialize 固定返回实际支持的协议版本；格子多页测量 `document.fits` 正确返回 False；GitHub Actions 发布包携带 handwrite-cli / handwrite-mcp。新增对应回归测试（预览重渲染保留视口、安静失败、MCP 超时串行化、格子测量、CLI 白底清理与打包配置）。
 - **自动预览与手动预览并发覆盖共享缓存**：渲染 worker 忙时，防抖自动预览 / 手动预览此前仍会先执行 `_downsample_preview`，把 `output/.preview_cache/bg_preview.png` 写坏导致正在渲染的线程报 `cannot identify image file`。现在 worker 运行期间直接跳过（手动预览沿用「任务进行中」提示），不在渲染中重算或覆盖共享预览缓存。

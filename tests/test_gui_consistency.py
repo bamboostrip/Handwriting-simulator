@@ -1005,12 +1005,14 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     section.set_collapse_callback(callbacks.append)
 
     assert section.is_collapsed() is False
-    assert section.header_text() == "▼ 测试组"
+    assert section.header_text() == "测试组"
+    assert section.btn_header.property("collapsed") is False
     section.set_count(3)
     assert "测试组（3）" in section.header_text()
 
     section.toggle()
     assert section.is_collapsed() is True
+    assert section.btn_header.property("collapsed") is True
     assert callbacks == [True]
     assert section.body.isHidden() is True
     assert section.body.isAncestorOf(label)  # 折叠不销毁内容控件
@@ -1018,4 +1020,5 @@ def test_collapsible_section_api(panel_window: MainWindow) -> None:
     section.set_collapsed(False)
     assert callbacks == [True, False]
     assert section.body.isHidden() is False
-    assert section.header_text() == "▼ 测试组（3）"
+    assert section.header_text() == "测试组（3）"
+    assert section.btn_header.property("collapsed") is False

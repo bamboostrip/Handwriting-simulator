@@ -4,7 +4,6 @@
 
 QWidget {
     color: ${text};
-    font-family: ${font_stack};
     font-size: 10pt;
 }
 QMainWindow, QDialog, QMessageBox {
@@ -204,6 +203,20 @@ QPushButton[tool="true"]:hover { background: ${btn_hover}; color: ${text}; }
 QPushButton[tool="true"]:pressed { background: ${btn_pressed}; }
 QPushButton[tool="true"]:checked { background: ${accent_soft}; color: ${checked_fg}; }
 QPushButton[tool="true"]:disabled { color: ${text_muted}; background: transparent; }
+/* 图标按钮：用 SVG 替代字体符号，避免 Windows 首次字体回退并保持跨平台清晰 */
+QPushButton#btn_prev {
+    qproperty-icon: url("${arrow_left}");
+    qproperty-iconSize: 12px 12px;
+}
+QPushButton#btn_next {
+    qproperty-icon: url("${arrow_right}");
+    qproperty-iconSize: 12px 12px;
+}
+QPushButton#btn_error_close {
+    padding: 0;
+    qproperty-icon: url("${close_icon}");
+    qproperty-iconSize: 10px 10px;
+}
 QPushButton[collapsible="true"] {
     text-align: left;
     font-weight: 600;
@@ -218,6 +231,14 @@ QPushButton[collapsible="true"] {
 QPushButton[collapsible="true"]:hover {
     background: ${surface_alt};
     border-color: ${border};
+}
+QPushButton[collapsible="true"][collapsed="true"] {
+    qproperty-icon: url("${arrow_right}");
+    qproperty-iconSize: 13px 13px;
+}
+QPushButton[collapsible="true"][collapsed="false"] {
+    qproperty-icon: url("${arrow_down}");
+    qproperty-iconSize: 13px 13px;
 }
 /* 状态栏文字入口（版本 / 关于与更新、主题切换、使用指南）：链接风格 */
 QPushButton[link="true"] {
@@ -366,7 +387,6 @@ QToolTip {
 QMenuBar {
     background: transparent;
     color: ${text};
-    font-family: ${font_stack};
     font-size: 10pt;
 }
 QMenuBar::item {

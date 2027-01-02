@@ -819,7 +819,7 @@ def test_packaging_declares_cli_and_mcp_entries() -> None:
     assert "function Copy-AgentExes" in build_ps1
     assert "Copy-AgentExes $staging" in build_ps1
     assert "Copy-AgentExes $fast" in build_ps1
-    # 保留现有 GUI 单文件 / onedir 流程与产物名
+    # 保留 GUI 单文件 / onedir 两套流程与产物名
     assert "HandWriteSim.exe" in build_ps1
     assert "HANDWRITESIM_ONEDIR" in build_ps1
     assert "HANDWRITESIM_ONEDIR" in spec_text

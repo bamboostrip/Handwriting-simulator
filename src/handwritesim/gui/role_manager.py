@@ -15,6 +15,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.models import HandwritingRole, parse_color
 from ..core.system_fonts import list_system_fonts
+from .resources import resource_path
 from .ui import NoWheelSpinBox, NoWheelDoubleSpinBox, NoWheelComboBox
 
 
@@ -241,9 +242,11 @@ class RoleManagerDialog(QtWidgets.QDialog):
         for r in sorted(self._roles, key=lambda x: x.id):
             bg = role_background(r.id)
             # id 0/1 固定，不可删
-            lock = " 🔒" if r.id in (0,1) else ""
+            lock = "（内置）" if r.id in (0,1) else ""
             item = QtWidgets.QListWidgetItem(f"[{r.id}] {r.name}{' (打印体)' if r.printed else ''}{lock}  颜色:{r.color or '跟随'}  字体:{Path(r.font_path).name if r.font_path else '跟随'}  字号:{r.font_size or '跟随'}")
             item.setData(QtCore.Qt.ItemDataRole.UserRole, r.id)
+            if r.id in (0, 1):
+                item.setIcon(QtGui.QIcon(resource_path("ui", "lock.svg")))
             # 背景色提示
             item.setBackground(QtGui.QColor(bg))
             if r.id == 0:

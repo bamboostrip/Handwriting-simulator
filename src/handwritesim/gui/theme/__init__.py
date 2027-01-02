@@ -5,7 +5,10 @@
 - **单一来源**：颜色只在 :data:`TOKENS` 里定义一次，QSS 模板（``base.qss.tmpl``）
   与 :class:`QPalette` 都从同一份 token 取值，改一处两侧同步。
 - **结构只写一遍**：两套主题共用一份模板，深浅差异只体现在 token 取值
-  （含下拉箭头 svg、字体栈）；两主题 token 键集合一致由 ``tests/test_theme_tokens.py`` 守护。
+  （含下拉 / 翻页 / 折叠箭头与关闭图标 SVG）；两主题 token 键集合一致由
+  ``tests/test_theme_tokens.py`` 守护。
+- **系统原生字体**：模板不写 ``font-family``，界面直接使用 Qt/系统默认 UI 字体
+  （Windows 原生字体回退由系统处理），避免跨平台强制字体栈触发额外字体匹配。
 - **基础色交给 QPalette**：页面底色、正文 / 输入框文字色等同时由调色板下发，
   QSS 未覆盖的原生控件（文件对话框等）因此也能跟随主题。
 - **系统深色判定不被主题回写污染**：``apply_theme`` 会把主题调色板写入
@@ -20,7 +23,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -28,7 +30,7 @@ from string import Template
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ...core.updater import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
+from ...core.app_settings import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
 from ..resources import resource_path
 
 # ----------------------------------------------------------------------
@@ -45,17 +47,6 @@ PANEL_GROUPS: tuple[str, ...] = ("preset", "text", "regions", "roles", "import",
 # 主题三态：auto（跟随系统）/ light / dark
 THEME_PREFERENCES: tuple[str, ...] = ("auto", "light", "dark")
 _THEME_LABELS = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}
-
-# ----------------------------------------------------------------------
-# 界面字体栈：现代无衬线中文优先，避免旧版楷体界面带来的年代感；
-# 字体栈只列各平台自带的常见字体，缺失时由系统回退。
-# ----------------------------------------------------------------------
-if sys.platform == "darwin":
-    _FONT_STACK = '"PingFang SC", "SF Pro Text", "Helvetica Neue"'
-elif sys.platform == "win32":
-    _FONT_STACK = '"Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"'
-else:
-    _FONT_STACK = '"Noto Sans CJK SC", "Noto Sans", "WenQuanYi Micro Hei"'
 
 # ----------------------------------------------------------------------
 # 语义色 token：两套主题必须键集合完全一致（见 tests/test_theme_tokens.py）
@@ -112,7 +103,9 @@ TOKENS: dict[str, dict[str, str]] = {
         "step_number_bg": "#eef2f6",
         "step_number_fg": "#6b7785",
         "arrow_down": resource_path("ui", "arrow_down.svg").replace("\\", "/"),
-        "font_stack": _FONT_STACK,
+        "arrow_left": resource_path("ui", "arrow_left.svg").replace("\\", "/"),
+        "arrow_right": resource_path("ui", "arrow_right.svg").replace("\\", "/"),
+        "close_icon": resource_path("ui", "close.svg").replace("\\", "/"),
     },
     "dark": {
         "bg": "#0a0e13",
@@ -164,7 +157,9 @@ TOKENS: dict[str, dict[str, str]] = {
         "step_number_bg": "#1b2530",
         "step_number_fg": "#8b98a7",
         "arrow_down": resource_path("ui", "arrow_down_dark.svg").replace("\\", "/"),
-        "font_stack": _FONT_STACK,
+        "arrow_left": resource_path("ui", "arrow_left_dark.svg").replace("\\", "/"),
+        "arrow_right": resource_path("ui", "arrow_right_dark.svg").replace("\\", "/"),
+        "close_icon": resource_path("ui", "close_dark.svg").replace("\\", "/"),
     },
 }
 

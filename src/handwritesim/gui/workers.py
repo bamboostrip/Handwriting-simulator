@@ -11,10 +11,6 @@ from typing import Literal
 
 from PySide6.QtCore import QThread, Signal
 
-from PIL import Image
-from PIL import ImageDraw
-from PIL import ImageQt
-
 from ..core.models import HandwritingParams
 
 # 延迟到首次渲染再加载重型引擎；保留模块级名字，既便于测试替换，也避免
@@ -28,6 +24,8 @@ def _bounds_overlay(
     image: Image.Image, params: HandwritingParams, color: tuple[int, int, int]
 ) -> Image.Image:
     """预览专用：非渲染区域半透明着色 + 边距框线，让用户看清渲染边界。"""
+    from PIL import Image, ImageDraw
+
     w, h = image.size
     left, top = int(params.left_margin), int(params.top_margin)
     right, bottom = int(params.right_margin), int(params.bottom_margin)

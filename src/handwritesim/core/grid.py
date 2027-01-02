@@ -13,6 +13,8 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
+from .grid_constants import GRID_REGION_LIMIT
+
 # 收尾标点（不允许出现在行首）；除预设 end_chars 外，常见全角收尾标点一律挤末格。
 CLOSING_PUNCTUATION: str = "，。、；：！？）》」』】”’…—·"
 
@@ -216,7 +218,6 @@ def grid_metrics(grid: GridLayout, width: int, height: int) -> GridMetrics | Non
 # 推荐字号占格高/格宽的比例：留出格线与笔画扰动余量，避免字形溢出格子。
 GRID_FONT_RATIO = 0.75
 # 单次批量生成文字区域的数量上限（防止整页方格一次生成数千个区域拖慢界面）。
-GRID_REGION_LIMIT = 600
 
 
 @dataclass

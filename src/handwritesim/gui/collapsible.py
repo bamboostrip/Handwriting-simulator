@@ -19,9 +19,7 @@ from collections.abc import Callable
 
 from PySide6 import QtCore, QtWidgets
 
-# 折叠态图标：与 Rust 版折叠头一致（展开 ▼ / 折叠 ▶）
-_ARROW_EXPANDED = "▼"
-_ARROW_COLLAPSED = "▶"
+from .theme import set_dynamic_property
 
 
 class CollapsibleSection(QtWidgets.QWidget):
@@ -133,15 +131,16 @@ class CollapsibleSection(QtWidgets.QWidget):
         self._update_header()
 
     def header_text(self) -> str:
-        """标题按钮当前完整文本（箭头 + 标题 + 计数）。"""
+        """标题按钮当前文本（标题 + 计数；折叠图标由 QSS 的 SVG icon 提供）。"""
         return self.btn_header.text()
 
     def _update_header(self) -> None:
         text = self._title
         if self._count is not None:
             text = f"{text}（{self._count}{self._count_suffix}）"
-        arrow = _ARROW_COLLAPSED if self._collapsed else _ARROW_EXPANDED
-        self.btn_header.setText(f"{arrow} {text}")
+        self.btn_header.setText(text)
+        # 折叠态只是动态属性：QSS 按 collapsible + collapsed 选择对应 SVG 箭头
+        set_dynamic_property(self.btn_header, "collapsed", self._collapsed)
         action = "展开" if self._collapsed else "折叠"
         self.btn_header.setToolTip(f"点击{action}「{text}」")
         self.btn_header.setAccessibleName(text)

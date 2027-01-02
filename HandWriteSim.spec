@@ -44,6 +44,13 @@ datas = [
     ("ui/3d.ico", "ui"),
     ("ui/arrow_down.svg", "ui"),
     ("ui/arrow_down_dark.svg", "ui"),
+    ("ui/arrow_left.svg", "ui"),
+    ("ui/arrow_left_dark.svg", "ui"),
+    ("ui/arrow_right.svg", "ui"),
+    ("ui/arrow_right_dark.svg", "ui"),
+    ("ui/close.svg", "ui"),
+    ("ui/close_dark.svg", "ui"),
+    ("ui/lock.svg", "ui"),
     # 主题 QSS 模板（外部资源，运行时经 importlib.resources 读取）
     ("src/handwritesim/gui/theme/base.qss.tmpl", "handwritesim/gui/theme"),
 ]
@@ -163,6 +170,52 @@ a.datas = TOC(
 
 pyz = PYZ(a.pure)
 
+# Windows 单文件版启动画面：onefile 自解压期间立即显示品牌窗口 + Tcl 转圈动画，
+# 解压完成进入主界面后由 app.py 调用 pyi_splash.close() 关闭。
+# 文件夹版（onedir）启动已经很快，不显示 splash；macOS 不支持 PyInstaller splash。
+_SPLASH_SPINNER_TCL = r"""
+set _spinner_angle 0
+.root.canvas create arc 40 227 62 249 -start 0 -extent 100 -style arc -outline "#2ee6a6" -width 2 -tags spinner
+proc _hw_spin {} {
+    global _spinner_angle
+    set _spinner_angle [expr {($_spinner_angle + 30) % 360}]
+    .root.canvas itemconfigure spinner -start $_spinner_angle
+    after 80 _hw_spin
+}
+after 80 _hw_spin
+"""
+
+_splash = None
+if _IS_WIN and not _ONEDIR:
+    try:
+        from PyInstaller.building.splash import Splash
+
+        class _SplashWithSpinner(Splash):
+            """在 PyInstaller splash 的 Tcl 脚本末尾追加转圈动画。"""
+
+            def generate_script(self):
+                script = super().generate_script() + _SPLASH_SPINNER_TCL
+                try:
+                    with open(self.script_name, "w", encoding="utf-8") as _f:
+                        _f.write(script)
+                except OSError:
+                    pass
+                return script
+
+        _splash = _SplashWithSpinner(
+            os.path.join(SPECPATH, "ui", "splash.png"),
+            binaries=a.binaries,
+            datas=a.datas,
+            text_pos=None,
+            always_on_top=True,
+            center="primary",
+            max_img_size=(560, 300),
+        )
+    except SystemExit as exc:
+        # 构建机缺少 Tk 时优雅降级为无启动画面，不让整个打包失败
+        print(f"[spec] splash disabled: {exc}")
+        _splash = None
+
 _exe_kwargs = dict(
     name="HandWriteSim",
     debug=False,
@@ -199,12 +252,14 @@ if _ONEDIR:
         name="HandWriteSim",
     )
 else:
+    _splash_args = [_splash, _splash.binaries] if _splash is not None else []
     exe = EXE(
         pyz,
         a.scripts,
         a.binaries,
         a.zipfiles,
         a.datas,
+        *_splash_args,
         [],
         **_exe_kwargs,
     )

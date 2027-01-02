@@ -22,8 +22,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
 )
-from PIL import Image
-from PIL import ImageQt
 
 from .. import __version__
 from .. import param_spec
@@ -36,38 +34,13 @@ from ..core.models import (
     InkParams,
     default_roles,
 )
-from ..core.grid import (
-    GRID_REGION_LIMIT,
-    GridLayout,
-    calibrate_grid,
-    detect_grid,
-    grid_region_count,
-    regions_from_grid,
-)
-from ..core import doc_render
-from ..core import paper
 from ..core import presets
-from ..core.paper import PaperStyle
+from ..core.grid_constants import GRID_REGION_LIMIT
 from ..core.preset_assets import describe_issues, resolve_asset_fallbacks
 from .role_manager import RoleManagerDialog, role_background
+from .resources import resource_path
 from ..core.paths import assets_root, bundled_sdt_pack_path, ensure_assets_dirs
-from ..core.updater import (
-    GITHUB_REPO_URL,
-    RUST_REPO_URL,
-    UpdateInfo,
-    get_skipped_version,
-    is_auto_check_enabled,
-)
-from .about_dialog import AboutDialog, CheckUpdateWorker
-from .background_dialog import (
-    BackgroundDialog,
-    BackgroundRequest,
-    DocTemplate,
-    document_request,
-    raw_page_path,
-)
 from .region_dialog import RegionDialog
-from .update_dialog import UpdateDialog
 from .viewport import MAX_ABS_SCALE
 from .workers import RenderWorker
 from .ui import (
@@ -79,6 +52,89 @@ from .ui import (
     theme_preference_label,
     token,
 )
+
+
+_LAZY_CLASSES = {
+    "BackgroundDialog": (".background_dialog", "BackgroundDialog"),
+    "AboutDialog": (".about_dialog", "AboutDialog"),
+    "CheckUpdateWorker": (".about_dialog", "CheckUpdateWorker"),
+    "UpdateDialog": (".update_dialog", "UpdateDialog"),
+}
+
+
+def _lazy_class(name: str):
+    """按需导入对话框 / 更新线程类，并允许测试在模块属性上 monkeypatch。"""
+    cls = globals().get(name)
+    if cls is None:
+        import importlib
+
+        module_name, attr = _LAZY_CLASSES[name]
+        cls = getattr(importlib.import_module(module_name, __package__), attr)
+        globals()[name] = cls
+    return cls
+
+
+def _background_dialog_class():
+    return _lazy_class("BackgroundDialog")
+
+
+def is_auto_check_enabled() -> bool:
+    """启动项检查：延迟导入更新器（避免启动时加载 urllib / ssl / zipfile）。"""
+    from ..core.updater import is_auto_check_enabled as _impl
+
+    return _impl()
+
+
+def get_skipped_version() -> str:
+    from ..core.updater import get_skipped_version as _impl
+
+    return _impl()
+
+
+def _doc_render():
+    """首次导入文档时才加载 doc_render（numpy / Pillow 不进入启动路径）。"""
+    mod = globals().get("doc_render")
+    if mod is None:
+        from ..core import doc_render as mod
+
+        globals()["doc_render"] = mod
+    return mod
+
+
+_LAZY_ATTRS = {
+    "doc_render": ("..core.doc_render", None),
+    "paper": ("..core.paper", None),
+    "BackgroundDialog": (".background_dialog", "BackgroundDialog"),
+    "AboutDialog": (".about_dialog", "AboutDialog"),
+    "CheckUpdateWorker": (".about_dialog", "CheckUpdateWorker"),
+    "UpdateDialog": (".update_dialog", "UpdateDialog"),
+    "BackgroundRequest": (".background_dialog", "BackgroundRequest"),
+    "DocTemplate": (".background_dialog", "DocTemplate"),
+    "document_request": (".background_dialog", "document_request"),
+    "raw_page_path": (".background_dialog", "raw_page_path"),
+    "PaperStyle": ("..core.paper", "PaperStyle"),
+    "Image": ("PIL.Image", None),
+    "ImageQt": ("PIL.ImageQt", None),
+    "GridLayout": ("..core.grid", "GridLayout"),
+    "calibrate_grid": ("..core.grid", "calibrate_grid"),
+    "detect_grid": ("..core.grid", "detect_grid"),
+    "grid_region_count": ("..core.grid", "grid_region_count"),
+    "regions_from_grid": ("..core.grid", "regions_from_grid"),
+}
+
+
+def __getattr__(name: str):
+    """兼容旧代码通过 main_window 访问的惰性属性（不改变正常启动导入）。"""
+    spec = _LAZY_ATTRS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = spec
+    import importlib
+
+    module = importlib.import_module(
+        module_name, __package__ if module_name.startswith(".") else None
+    )
+    return module if attr is None else getattr(module, attr)
 
 
 def _is_under_assets(path: Path) -> bool:
@@ -271,10 +327,10 @@ class MainWindow(QMainWindow):
         self._update_page_nav()
         self._update_welcome_state()
 
-        # 启动时后台异步检查更新（延迟 1.5 秒，避免阻塞启动）
-        self._update_check_worker: CheckUpdateWorker | None = None
-        if is_auto_check_enabled():
-            QTimer.singleShot(1500, self._check_update_on_startup)
+        # 启动时后台异步检查更新（延迟 1.5 秒，避免阻塞启动）；
+        # 是否启用自动检查留到定时器触发后再读，启动阶段不导入更新器。
+        self._update_check_worker = None
+        QTimer.singleShot(1500, self._check_update_on_startup)
 
     # ------------------------------------------------------------------
     # 初始化
@@ -592,11 +648,13 @@ class MainWindow(QMainWindow):
         lst.clear()
         for r in sorted(self._roles, key=lambda x: x.id):
             bg = role_background(r.id)
-            tag = " 🔒" if r.id in (0, 1) else ""
+            tag = "（内置）" if r.id in (0, 1) else ""
             col = r.color or "跟随"
             font_name = Path(r.font_path).name if r.font_path else "跟随主字体"
             item = QtWidgets.QListWidgetItem(f"[{r.id}] {r.name}{' (打印)' if r.printed else ''}{tag}  {col}  {font_name}")
             item.setData(QtCore.Qt.ItemDataRole.UserRole, r.id)
+            if r.id in (0, 1):
+                item.setIcon(QtGui.QIcon(resource_path("ui", "lock.svg")))
             item.setBackground(QColor(bg))
             # 根据角色背景设置 tooltip 说明动态映射
             if r.id >= 2:
@@ -1035,6 +1093,7 @@ class MainWindow(QMainWindow):
 
     def _on_region_selected(self, rect) -> None:
         """预览图上框选完成：换算回原始背景坐标并弹出编辑对话框。"""
+        from PIL import Image
         from PySide6.QtWidgets import QDialog
 
         # 预览图坐标 -> 原始背景坐标（scale = 原始/预览，≥1）
@@ -1203,6 +1262,8 @@ class MainWindow(QMainWindow):
         不依赖缓存的 _preview_scale，避免切换背景后比例失准；
         背景不可读时退回最近一次预览记录的比例。
         """
+        from PIL import Image
+
         pm = self._ui.label_11.pixmap()
         bg_path = self._ui.lineEdit_2.text().strip()
         if pm is not None and not pm.isNull() and bg_path:
@@ -1270,6 +1331,8 @@ class MainWindow(QMainWindow):
 
     def _on_region_geometry_changed(self, rect) -> None:
         """预览图上拖动/缩放完成：写回区域坐标并自动刷新预览。"""
+        from PIL import Image
+
         if self._editing_row is None or not 0 <= self._editing_row < len(self._regions):
             return
         scale = self._preview_scale_now()
@@ -1430,7 +1493,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _choose_background_dialog(self) -> None:
         """打开「背景与底图」窗口，应用选中的背景 / 文档模板 / 空白纸张。"""
-        dialog = BackgroundDialog(
+        dialog = _background_dialog_class()(
             self,
             out_dir=self._out_dir,
             initial_path=self._ui.lineEdit_2.text().strip(),
@@ -1448,6 +1511,8 @@ class MainWindow(QMainWindow):
         self, request: BackgroundRequest, *, notify: bool = False
     ) -> None:
         """落地一次背景请求（对话框与旧的直接导入路径共用）。"""
+        from ..core import paper
+
         if request.kind == "document":
             self._paper_style = None
             self._apply_document_request(request, notify=notify)
@@ -1739,6 +1804,8 @@ class MainWindow(QMainWindow):
         ``path`` / ``mode`` 由调用方传入时不再弹确认框与处理方式选择框；
         缺省时保持原有文件选择 + 确认 + 处理方式选择的交互。
         """
+        from .background_dialog import DocTemplate, document_request, raw_page_path
+
         if path is None:
             start_dir = str(Path(assets_root()) / "backgrounds")
             path, _ = QFileDialog.getOpenFileName(
@@ -1756,7 +1823,7 @@ class MainWindow(QMainWindow):
                 return
         out_dir = Path(self._out_dir) / ".preview_cache" / "doc_bg"
         try:
-            pages, regions = doc_render.document_to_page_images_with_regions(
+            pages, regions = _doc_render().document_to_page_images_with_regions(
                 path, out_dir, dpi=200
             )
         except Exception as exc:  # noqa: BLE001
@@ -1914,6 +1981,8 @@ class MainWindow(QMainWindow):
 
     def _grid_from_ui(self) -> GridLayout:
         """读取格子控件为 GridLayout（坐标单位均为背景原图像素）。"""
+        from ..core.grid import GridLayout
+
         ui = self._ui
         return GridLayout(
             x0=float(ui.doubleSpinBox_grid_x0.value()),
@@ -2078,6 +2147,8 @@ class MainWindow(QMainWindow):
 
     def _invalidate_background_grid_state(self) -> bool:
         """当前背景的格子参数 / 逐页上边距失效时复位控件；返回是否做了清理。"""
+        from ..core.grid import GridLayout
+
         if self._grid_background_path is None and self._page_top_margins is None:
             return False
         had_grid = self._grid_background_path is not None
@@ -2117,6 +2188,8 @@ class MainWindow(QMainWindow):
         ``interactive=False`` 用于勾选启用时的自动识别：只更新控件和状态行，
         不弹模态框；手动按钮仍保留失败/低置信度提示。
         """
+        from ..core.grid import detect_grid
+
         path_text = self._ui.lineEdit_2.text().strip()
         if not path_text or not Path(path_text).is_file():
             self._ui.label_grid_info.setText("未找到背景图片：请先选择背景")
@@ -2179,6 +2252,8 @@ class MainWindow(QMainWindow):
 
     def _calibrate_grid_layout(self) -> None:
         """按当前背景（多页逐页）校准格子排版：推荐字号 + 启用格子对齐 + 逐页上边距。"""
+        from ..core.grid import calibrate_grid, detect_grid
+
         pages = self._background_page_paths()
         if not pages or not Path(pages[0]).is_file():
             QMessageBox.information(self, "校准排版", "请先选择有效的背景图片。")
@@ -2233,6 +2308,9 @@ class MainWindow(QMainWindow):
 
     def _generate_grid_regions(self) -> None:
         """按当前格子参数批量生成文字区域（每格 / 每行），替换上次生成的这一批。"""
+        from PIL import Image
+        from ..core.grid import grid_region_count, regions_from_grid
+
         ui = self._ui
         grid = self._grid_from_ui()
         error = grid.validation_error()
@@ -2513,6 +2591,8 @@ class MainWindow(QMainWindow):
             )
         if not 0.0 <= p.miswrite_rate <= 1.0:
             raise HandwritingParams.ValidationError("miswrite_rate 必须在 0~1 之间")
+        from ..core.grid import GridLayout
+
         if p.grid is not None:
             if not isinstance(p.grid, GridLayout):
                 raise HandwritingParams.ValidationError("预设中的 grid 必须是 GridLayout 或 null")
@@ -2596,6 +2676,8 @@ class MainWindow(QMainWindow):
             else:
                 ui.checkBox_grid.setChecked(False)
                 # 旧预设无 grid：清空控件残留，避免用户重新勾选时套用上一份预设的格距。
+                from ..core.grid import GridLayout
+
                 self._set_grid_controls(GridLayout())
                 self._grid_background_path = None
                 ui.label_grid_info.setText("未启用格子对齐")
@@ -2908,6 +2990,8 @@ class MainWindow(QMainWindow):
         不影响导出（导出使用原始参数）。同时记录缩放比例，
         供框选区域在预览坐标与原始背景坐标之间换算。
         """
+        from PIL import Image
+
         bg_path = Path(params.background_path)
         if not bg_path.is_file():
             self._preview_scale = 1.0
@@ -3218,6 +3302,8 @@ class MainWindow(QMainWindow):
         self._status_label.setText("渲染中…" if busy else "就绪")
 
     def _on_preview_ready(self, pages) -> None:
+        from PIL import Image, ImageQt
+
         # 暂缓关闭期间不再刷新预览（窗口即将关闭）
         if self._close_pending:
             return
@@ -3349,7 +3435,7 @@ class MainWindow(QMainWindow):
 
     def _show_about(self) -> None:
         """显示关于对话框。"""
-        dlg = AboutDialog(self)
+        dlg = _lazy_class("AboutDialog")(self)
         dlg.exec()
 
     def _check_update_manually(self) -> None:
@@ -3360,7 +3446,9 @@ class MainWindow(QMainWindow):
         """启动时静默检查更新。"""
         if self._close_pending:
             return  # 窗口正在关闭：不再启动新的后台任务
-        self._update_check_worker = CheckUpdateWorker(__version__)
+        if not is_auto_check_enabled():
+            return
+        self._update_check_worker = _lazy_class("CheckUpdateWorker")(__version__)
         self._update_check_worker.finished.connect(self._on_startup_update_checked)
         self._update_check_worker.start()
 
@@ -3373,5 +3461,5 @@ class MainWindow(QMainWindow):
 
         if compare_versions(info.version, __version__) > 0:
             if info.version != get_skipped_version():
-                dlg = UpdateDialog(info, __version__, self)
+                dlg = _lazy_class("UpdateDialog")(info, __version__, self)
                 dlg.show()

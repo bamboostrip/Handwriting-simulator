@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
 
 from handwritesim import app as app_module
 
@@ -44,3 +46,17 @@ def test_noop_on_other_platforms(monkeypatch) -> None:
     monkeypatch.setattr(app_module.sys, "platform", "linux")
     app_module._silence_macos_panel_log()
     assert "OS_ACTIVITY_MODE" not in os.environ
+
+
+def test_close_splash_calls_pyi_splash(monkeypatch) -> None:
+    """打包单文件启动后关闭 PyInstaller splash，避免启动画面残留。"""
+    calls: list[bool] = []
+    fake = types.SimpleNamespace(close=lambda: calls.append(True))
+    monkeypatch.setitem(sys.modules, "pyi_splash", fake)
+    app_module._close_splash()
+    assert calls == [True]
+
+
+def test_close_splash_is_noop_without_module(monkeypatch) -> None:
+    monkeypatch.delitem(sys.modules, "pyi_splash", raising=False)
+    app_module._close_splash()  # 源码 / 文件夹版不得因缺少 pyi_splash 报错

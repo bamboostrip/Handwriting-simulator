@@ -52,23 +52,73 @@ def test_template_has_no_hardcoded_colors() -> None:
     assert not literals, f"模板里仍有硬编码颜色：{sorted(set(literals))}"
 
 
-def test_font_family_has_platform_fallbacks() -> None:
-    """界面字体必须是跨平台字体栈，且本平台字体排在首位。
+def test_uses_system_native_font_without_fixed_family() -> None:
+    """界面不写 font-family，交给 Qt 使用系统原生 UI 字体（避免固定字体栈回退）。"""
+    for dark in (False, True):
+        qss = build_qss(dark)
+        assert "font-family" not in qss
+        assert "font:" not in qss, "不允许用 font 简写重新引入固定字体"
+    assert "font_stack" not in TOKENS["light"] and "font_stack" not in TOKENS["dark"]
 
-    「楷体」是 Windows 字体名，macOS 对应 Kaiti SC / STKaiti；若把缺失的
-    字体排在首位，macOS 会回退成宋体（笔画发细、与设计不符）。
-    """
-    import sys
 
-    qss = build_qss(False)
-    assert "font-family:" in qss
-    primary = {
-        "darwin": "PingFang SC",
-        "win32": "Microsoft YaHei UI",
-    }.get(sys.platform, "Noto Sans CJK SC")
-    assert qss.split("font-family:", 1)[1].lstrip().startswith(f'"{primary}"')
-    # 不允许再用覆盖整个 font 的简写（会丢掉字体栈）
-    assert 'font: 10pt "楷体"' not in qss
+def test_icon_tokens_resolve_to_existing_theme_assets() -> None:
+    """翻页 / 折叠 / 关闭图标走主题 token，浅色与深色各自指向真实存在的 SVG。"""
+    from pathlib import Path
+
+    for name in ("arrow_down", "arrow_left", "arrow_right", "close_icon"):
+        light = Path(TOKENS["light"][name])
+        dark = Path(TOKENS["dark"][name])
+        assert light.is_file(), f"缺少浅色图标：{light}"
+        assert dark.is_file(), f"缺少深色图标：{dark}"
+        assert light != dark, f"{name} 浅色/深色应使用不同 SVG"
+    light_qss = build_qss(False)
+    dark_qss = build_qss(True)
+    for name in ("arrow_left.svg", "arrow_right.svg", "close.svg"):
+        assert name in light_qss
+    for name in ("arrow_left_dark.svg", "arrow_right_dark.svg", "close_dark.svg"):
+        assert name in dark_qss
+    assert "QPushButton#btn_prev" in light_qss and "QPushButton#btn_next" in light_qss
+    assert "QPushButton#btn_error_close" in light_qss
+    assert 'QPushButton[collapsible="true"][collapsed="true"]' in light_qss
+    assert 'QPushButton[collapsible="true"][collapsed="false"]' in light_qss
+
+
+def test_spec_bundles_svg_icons_used_by_theme() -> None:
+    """主题 QSS / 角色列表引用的 SVG 必须随 PyInstaller 打包，否则打包版图标丢失。"""
+    from pathlib import Path
+
+    spec = (Path(__file__).resolve().parent.parent / "HandWriteSim.spec").read_text(
+        encoding="utf-8"
+    )
+    for name in (
+        "arrow_down.svg",
+        "arrow_down_dark.svg",
+        "arrow_left.svg",
+        "arrow_left_dark.svg",
+        "arrow_right.svg",
+        "arrow_right_dark.svg",
+        "close.svg",
+        "close_dark.svg",
+        "lock.svg",
+    ):
+        assert f'("ui/{name}", "ui")' in spec, f"spec 缺少图标 {name}"
+
+
+def test_spec_configures_windows_splash() -> None:
+    """Windows 单文件版必须配置启动画面与转圈脚本，图片资源必须存在。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    spec = (root / "HandWriteSim.spec").read_text(encoding="utf-8")
+    assert '"ui", "splash.png"' in spec
+    assert "_SPLASH_SPINNER_TCL" in spec
+    assert "_hw_spin" in spec
+    splash = root / "ui" / "splash.png"
+    assert splash.is_file()
+    from PIL import Image
+
+    with Image.open(splash) as image:
+        assert image.size == (560, 300)
 
 
 @pytest.mark.parametrize("dark", [False, True])

@@ -33,12 +33,17 @@ git push origin v0.4.0
 
 - tag 必须打在已推送的 `main` 提交上（先推分支再打 tag）。
 - Action（`.github/workflows/build.yml`）行为：三平台构建 →
-  每平台产出便携 zip + 单文件升级包 → 拼 Release 说明
+  Windows 产出单文件便携 zip + 单文件升级 exe + 快速启动文件夹版 zip
+  （`HandWriteSim-fast-windows-x86_64.zip`），Linux / macOS 产出便携 zip + 单文件升级包 → 拼 Release 说明
   （CHANGELOG 小节 + `packaging/release-body.md`，`{TAG}` 自动替换）
-  → 发布 6 个资产。`files: artifacts/**/*` 缺一不可。
-- Windows 单文件（`HandWriteSim-windows-x86_64.exe`）是应用内自动更新
-  的唯一下载目标（`updater.py` 只匹配 `.exe`，无单文件时回退浏览器下载）。
-  若某次 Release 缺 `.exe` 资产，自动更新即退化——发版后必须验证。
+  → 发布 7 个资产。`files: artifacts/**/*` 缺一不可。
+- Windows 保留两种形态：单文件版（`HandWriteSim-windows-x86_64.exe`，方便携带）与
+  快速启动文件夹版（fast zip，启动更快）。`HandWriteSim-windows-x86_64.exe` 必须继续发布：
+  旧版及单文件版更新器只匹配 `.exe`，用于替换自身；缺少该资产会导致单文件用户自动更新退化。
+- 自动更新按运行形态严格匹配：快速启动版（目录内含 `_internal/`）只匹配
+  `HandWriteSim-fast-windows-x86_64.zip`，校验大小 / SHA-256 / zip 布局后做目录级替换；
+  单文件版只匹配单文件 `.exe`。找不到匹配资产或形态不符时回退浏览器/拒绝替换，
+  绝不跨形态覆盖。任一资产缺失都会让对应形态的自动更新退化——发版后必须分别验证。
 
 ## 发布检查清单
 
@@ -46,9 +51,10 @@ git push origin v0.4.0
 2. 三处版本号一致，且 `CHANGELOG.md` 有对应版本小节。
 3. 推分支、打 tag、推 tag。
 4. Actions 三平台构建全绿（约十几分钟）。
-5. 打开 Release 页确认：更新内容为 CHANGELOG 原文、6 个资产齐全、
+5. 打开 Release 页确认：更新内容为 CHANGELOG 原文、7 个资产齐全、
    下载直链可点（`{TAG}` 已替换）。
-6. 用旧版本点「检查更新」，确认弹窗只显示更新介绍、能下载单文件。
+6. 用旧版单文件/单文件版点「检查更新」，确认只下载单文件 exe 并替换，仍为单文件版。
+7. 用快速启动文件夹版点「检查更新」，确认只下载 fast zip 并正确替换 `_internal/`。
 
 ## 回滚
 

@@ -86,6 +86,16 @@ def _flush_and_hard_exit(code: int, reason: str) -> None:
     os._exit(code)
 
 
+def _close_splash() -> None:
+    """关闭 PyInstaller 单文件版的启动画面；源码 / 文件夹版没有该模块时静默跳过。"""
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        pyi_splash.close()
+    except Exception:  # noqa: BLE001 - splash 关闭失败不影响主界面
+        pass
+
+
 def main() -> int:
     """启动图形界面。"""
     app = QApplication(sys.argv)
@@ -99,6 +109,10 @@ def main() -> int:
         pass
     window = MainWindow()
     window.show()
+    # 单文件版由 PyInstaller bootloader 展示启动画面（splash）：
+    # 先处理一轮绘制事件让主窗口出现，再关闭 splash，避免出现空白间隙。
+    app.processEvents()
+    _close_splash()
     rc = app.exec()
     # 常规关窗已在 closeEvent 中等到后台 worker 结束；这里兜住其余两种结束
     # 事件循环的方式：程序化 quit（不经 closeEvent），以及关窗被暂缓后再次

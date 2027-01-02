@@ -7,15 +7,19 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import threading
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -23,6 +27,7 @@ from typing import Callable
 
 from PySide6.QtCore import QSettings
 
+from .app_settings import _SETTINGS_APPLICATION, _SETTINGS_ORGANIZATION
 from .net import describe_ssl_error, ssl_context
 
 logger = logging.getLogger(__name__)
@@ -42,10 +47,10 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-_SETTINGS_ORGANIZATION = "HandwritingSimulator"
-_SETTINGS_APPLICATION = "Updater"
 _KEY_AUTO_CHECK = "auto_check_update"
 _KEY_SKIPPED_VERSION = "skipped_version"
+INSTALL_MODE_ONEFILE = "onefile"
+INSTALL_MODE_ONEDIR = "onedir"
 
 
 @dataclass
@@ -60,6 +65,71 @@ class UpdateInfo:
     asset_name: str = ""
     asset_url: str = ""
     asset_size: int = 0
+    asset_sha256: str = ""
+    asset_kind: str = ""
+    install_mode: str = INSTALL_MODE_ONEFILE
+
+
+def _digest_sha256(digest: object) -> str:
+    """解析 GitHub Release API 的 ``sha256:<hex>`` 摘要，非法值返回空串。"""
+    if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+        value = digest.split(":", 1)[1].strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            return value
+    return ""
+
+
+def _asset_kind(name: str) -> str:
+    lower = name.lower()
+    if lower.endswith(".zip"):
+        return "zip"
+    if lower.endswith(".exe"):
+        return "exe"
+    return ""
+
+
+def _pick_update_asset(
+    assets: list[tuple[str, str, int, str]],
+    install_mode: str,
+) -> tuple[str, str, int, str]:
+    """按当前安装形态挑选更新资产。
+
+    - 快速启动版（onedir）只能使用包含完整 ``_internal/`` 的 fast 便携 zip，
+      避免把单文件 exe 覆盖进文件夹版目录；找不到时留空，由界面回退浏览器下载。
+    - 单文件版（onefile）沿用历史升级路径，只匹配单文件 .exe；旧版客户端
+      更新器也只认这个资产，必须继续发布。
+    """
+    if install_mode == INSTALL_MODE_ONEDIR:
+        for entry in assets:
+            lower = entry[0].lower()
+            if (
+                lower.endswith(".zip")
+                and "handwritesim" in lower
+                and "windows" in lower
+                and "fast" in lower
+            ):
+                return entry
+        return ("", "", 0, "")
+
+    exes = [
+        entry
+        for entry in assets
+        if entry[0].lower().endswith(".exe")
+        and "handwritesim" in entry[0].lower()
+    ]
+    for entry in exes:
+        if "windows" in entry[0].lower():
+            return entry
+    return exes[0] if exes else ("", "", 0, "")
+
+
+def detect_install_mode() -> str:
+    """检测当前进程来自快速启动文件夹版（onedir）还是单文件版（onefile）。"""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "_internal").is_dir():
+            return INSTALL_MODE_ONEDIR
+    return INSTALL_MODE_ONEFILE
 
 
 def clean_version(v: str) -> str:
@@ -234,8 +304,9 @@ def _attach_expanded_assets(
     repo_url: str,
     tag_name: str,
     timeout: float = 6.0,
-) -> tuple[str, str, int]:
-    """从 Releases expanded_assets 页面提取 Windows .exe 单文件直链。"""
+    install_mode: str = INSTALL_MODE_ONEFILE,
+) -> tuple[str, str, int, str]:
+    """从 Releases expanded_assets 页面提取当前安装形态所需的资产直链。"""
     try:
         url = f"{repo_url}/releases/expanded_assets/{tag_name}"
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
@@ -246,27 +317,23 @@ def _attach_expanded_assets(
             r'href=["\'](/[^"\']+/releases/download/[^"\']+)["\']',
             html_text,
         )
-        exe_assets: list[tuple[str, str]] = []
+        assets: list[tuple[str, str, int, str]] = []
         for path in matches:
             filename = os.path.basename(path)
-            if filename.lower().endswith(".exe"):
+            if filename.lower().endswith((".exe", ".zip")):
                 download_url = f"https://github.com{path}" if path.startswith("/") else path
-                exe_assets.append((filename, download_url))
-
-        for name, d_url in exe_assets:
-            if "windows" in name.lower():
-                return name, d_url, 0
-        if exe_assets:
-            return exe_assets[0][0], exe_assets[0][1], 0
+                assets.append((filename, download_url, 0, ""))
+        return _pick_update_asset(assets, install_mode)
     except Exception as exc:
         logger.debug("attach_expanded_assets 获取直链失败: %s", exc)
-    return "", "", 0
+    return "", "", 0, ""
 
 
 def _fetch_from_api(
     api_url: str,
     current_version: str,
     timeout: float,
+    install_mode: str = INSTALL_MODE_ONEFILE,
 ) -> UpdateInfo | None:
     """第 1 级：查询 GitHub REST API。"""
     try:
@@ -286,18 +353,18 @@ def _fetch_from_api(
         body = trim_release_notes_markdown(data.get("body", "") or "暂无更新说明。")
         html_url = data.get("html_url", GITHUB_REPO_URL)
 
-        assets = data.get("assets", [])
-        asset_name = ""
-        asset_url = ""
-        asset_size = 0
-
-        for a in assets:
+        assets: list[tuple[str, str, int, str]] = []
+        for a in data.get("assets", []):
             name = a.get("name", "")
-            if name.lower().endswith(".exe"):
-                if not asset_name or "windows" in name.lower():
-                    asset_name = name
-                    asset_url = a.get("browser_download_url", "")
-                    asset_size = a.get("size", 0)
+            assets.append(
+                (
+                    name,
+                    a.get("browser_download_url", ""),
+                    int(a.get("size", 0) or 0),
+                    _digest_sha256(a.get("digest")),
+                )
+            )
+        asset_name, asset_url, asset_size, asset_sha256 = _pick_update_asset(assets, install_mode)
 
         return UpdateInfo(
             version=latest_version,
@@ -308,6 +375,9 @@ def _fetch_from_api(
             asset_name=asset_name,
             asset_url=asset_url,
             asset_size=asset_size,
+            asset_sha256=asset_sha256,
+            asset_kind=_asset_kind(asset_name),
+            install_mode=install_mode,
         )
     except Exception as exc:
         logger.warning(
@@ -321,6 +391,7 @@ def _fetch_from_atom_feed(
     repo_url: str,
     current_version: str,
     timeout: float = 8.0,
+    install_mode: str = INSTALL_MODE_ONEFILE,
 ) -> UpdateInfo | None:
     """第 2 级：查询 Releases Atom 订阅源（免 API 60次/小时限制）。"""
     try:
@@ -360,12 +431,17 @@ def _fetch_from_atom_feed(
             title=title_text or f"手写模拟器 {tag_name}",
             body=body,
             html_url=html_url,
+            install_mode=install_mode,
         )
 
-        asset_name, asset_url, asset_size = _attach_expanded_assets(repo_url, tag_name, timeout=timeout)
+        asset_name, asset_url, asset_size, asset_sha256 = _attach_expanded_assets(
+            repo_url, tag_name, timeout=timeout, install_mode=install_mode
+        )
         info.asset_name = asset_name
         info.asset_url = asset_url
         info.asset_size = asset_size
+        info.asset_sha256 = asset_sha256
+        info.asset_kind = _asset_kind(asset_name)
 
         return info
     except Exception as exc:
@@ -380,6 +456,7 @@ def _fetch_from_web_redirect(
     repo_url: str,
     current_version: str,
     timeout: float = 6.0,
+    install_mode: str = INSTALL_MODE_ONEFILE,
 ) -> UpdateInfo | None:
     """第 3 级：网页 302 重定向探测最新 Tag（兜底方案，无 API 限制）。"""
     try:
@@ -398,11 +475,16 @@ def _fetch_from_web_redirect(
                 title=f"手写模拟器 {tag_name}",
                 body=f"发现新版本发布！请前往 GitHub Release 页面查看：\n\n{final_url}",
                 html_url=final_url,
+                install_mode=install_mode,
             )
-            asset_name, asset_url, asset_size = _attach_expanded_assets(repo_url, tag_name, timeout=timeout)
+            asset_name, asset_url, asset_size, asset_sha256 = _attach_expanded_assets(
+                repo_url, tag_name, timeout=timeout, install_mode=install_mode
+            )
             info.asset_name = asset_name
             info.asset_url = asset_url
             info.asset_size = asset_size
+            info.asset_sha256 = asset_sha256
+            info.asset_kind = _asset_kind(asset_name)
             return info
     except Exception as exc:
         logger.warning("网页重定向探测失败: %s", _note_failure("网页重定向探测失败", exc))
@@ -416,6 +498,7 @@ def check_for_updates(
     api_url: str = GITHUB_API_LATEST_RELEASE,
     repo_url: str = GITHUB_REPO_URL,
     cancel_event: threading.Event | None = None,
+    install_mode: str | None = None,
 ) -> UpdateInfo | None:
     """多级容灾检查 GitHub 发布版本。
 
@@ -431,6 +514,8 @@ def check_for_updates(
         api_url: API 请求地址
         repo_url: GitHub 仓库页面主地址
         cancel_event: 可选的取消事件；置位后在各级备用源之间停止继续请求
+        install_mode: 安装形态（onefile / onedir），缺省按当前进程自动检测；
+            快速启动文件夹版只匹配 fast zip，单文件版只匹配单文件 .exe
 
     Returns:
         若有更新（或 check_all=True）且查询成功返回 UpdateInfo，否则返回 None。
@@ -440,13 +525,14 @@ def check_for_updates(
 
     global last_error
     last_error = None
+    mode = install_mode or detect_install_mode()
     if _cancelled():
         return None
-    info = _fetch_from_api(api_url, current_version, timeout)
+    info = _fetch_from_api(api_url, current_version, timeout, install_mode=mode)
     if info is None and repo_url and not _cancelled():
-        info = _fetch_from_atom_feed(repo_url, current_version, timeout)
+        info = _fetch_from_atom_feed(repo_url, current_version, timeout, install_mode=mode)
     if info is None and repo_url and not _cancelled():
-        info = _fetch_from_web_redirect(repo_url, current_version, timeout)
+        info = _fetch_from_web_redirect(repo_url, current_version, timeout, install_mode=mode)
 
     if info is None:
         return None
@@ -477,6 +563,7 @@ def download_file(
     Returns:
         下载是否成功完成
     """
+    global last_error
     try:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         temp_dest = dest_path.with_suffix(dest_path.suffix + ".download")
@@ -507,6 +594,12 @@ def download_file(
                     if progress_callback:
                         progress_callback(received, total_size)
 
+        if total_size > 0 and received != total_size:
+            temp_dest.unlink(missing_ok=True)
+            last_error = f"下载未完成：预期 {total_size} 字节，实际收到 {received} 字节"
+            logger.warning("%s", last_error)
+            return False
+
         if temp_dest.exists():
             if dest_path.exists():
                 dest_path.unlink()
@@ -523,6 +616,262 @@ def download_file(
         logger.warning("%s", _note_failure("下载更新包失败", exc))
         return False
 
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_update_archive(archive_path: Path) -> None:
+    """校验快速启动版更新 zip 的完整性与目录布局，不合法时抛出 ValueError。"""
+    try:
+        with zipfile.ZipFile(archive_path) as zf:
+            names = [name.replace("\\", "/") for name in zf.namelist()]
+            bad = zf.testzip()
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(f"更新包不是有效的 ZIP 压缩包：{exc}") from exc
+    if bad is not None:
+        raise ValueError(f"更新包已损坏（{bad} CRC 校验失败），请重新下载")
+    if "HandWriteSim.exe" not in names:
+        raise ValueError("更新包缺少 HandWriteSim.exe，可能不是快速启动版更新包")
+    if not any(name.startswith("_internal/") for name in names):
+        raise ValueError("更新包缺少 _internal 运行库，可能不是完整的快速启动版更新包")
+
+
+def verify_downloaded_asset(info: UpdateInfo, path: Path) -> str | None:
+    """下载完成后校验大小、SHA-256（若提供）、ZIP/PE 基本格式；通过返回 None。"""
+    try:
+        if not path.is_file():
+            return "下载文件不存在"
+        actual_size = path.stat().st_size
+        if actual_size <= 0:
+            return "下载文件为空"
+        if info.asset_size > 0 and actual_size != info.asset_size:
+            return (
+                f"更新包大小不匹配（预期 {info.asset_size} 字节，"
+                f"实际 {actual_size} 字节），请重试"
+            )
+        if info.asset_sha256 and _sha256_file(path).lower() != info.asset_sha256.lower():
+            return "更新包 SHA-256 校验失败，文件可能不完整或已被替换"
+        name = (info.asset_name or path.name).lower()
+        if name.endswith(".zip"):
+            validate_update_archive(path)
+        elif name.endswith(".exe"):
+            with open(path, "rb") as f:
+                if f.read(2) != b"MZ":
+                    return "更新包不是有效的 Windows 可执行文件"
+    except ValueError as exc:
+        return str(exc)
+    except OSError as exc:
+        return f"读取更新包失败：{exc}"
+    return None
+
+
+def extract_onedir_update_archive(archive_path: Path, dest_dir: Path) -> None:
+    """把快速启动版更新 zip 安全解压到新的临时目录（拒绝越界路径与符号链接）。"""
+    validate_update_archive(archive_path)
+    # 只删除暂存目录本身：若它是符号链接/联接，仅解除链接，不能递归删掉目标目录
+    if dest_dir.is_symlink():
+        dest_dir.unlink()
+    elif dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=False)
+    dest_root = dest_dir.resolve()
+    try:
+        with zipfile.ZipFile(archive_path) as zf:
+            for member in zf.infolist():
+                name = member.filename.replace("\\", "/")
+                if not name or name.endswith("/"):
+                    continue
+                if name.startswith("/") or ":" in name.split("/")[0]:
+                    raise ValueError(f"更新包包含非法路径：{member.filename}")
+                target = (dest_root / name).resolve()
+                if target != dest_root and dest_root not in target.parents:
+                    raise ValueError(f"更新包包含越界路径：{member.filename}")
+                mode = (member.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"更新包包含符号链接：{member.filename}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    except Exception:
+        shutil.rmtree(dest_root, ignore_errors=True)
+        raise
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _write_vbs(path: Path, content: str) -> None:
+    """写入可由 WSH 正确解析的 VBScript。
+
+    wscript 对无 BOM 的 UTF-8 会按系统 ANSI 代码页读取；路径含中文用户名时
+    启动脚本会找不到目标文件，因此统一写 UTF-16 LE + BOM。
+    """
+    path.write_text(content, encoding="utf-16")
+
+
+_ONEDIR_UPDATE_PS1 = r"""$ErrorActionPreference = 'Stop'
+$install = __INSTALL__
+$stage = __STAGE__
+$oldPid = __PID__
+$launcher = __LAUNCHER__
+$backup = Join-Path $install ("_update_backup_" + $oldPid)
+$internal = Join-Path $install '_internal'
+$newInternal = Join-Path $stage '_internal'
+$exe = Join-Path $install 'HandWriteSim.exe'
+$log = Join-Path $env:TEMP 'handwritesim_update_error.log'
+
+# 等待旧进程退出（最多 30 秒）
+for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {
+    Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format s) + "] 更新中止：旧进程 " + $oldPid + " 仍在运行")
+    exit 1
+}
+
+$topFiles = @('HandWriteSim.exe', 'handwrite-cli.exe', 'handwrite-mcp.exe')
+$movedTop = @()
+$internalMoved = $false
+$newInternalPlaced = $false
+try {
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $backup | Out-Null
+    if (Test-Path -LiteralPath $internal) {
+        Move-Item -LiteralPath $internal -Destination (Join-Path $backup '_internal') -Force
+        $internalMoved = $true
+    }
+    foreach ($name in $topFiles) {
+        $path = Join-Path $install $name
+        if (Test-Path -LiteralPath $path) {
+            Move-Item -LiteralPath $path -Destination (Join-Path $backup $name) -Force
+            $movedTop += $name
+        }
+    }
+    Move-Item -LiteralPath $newInternal -Destination $internal -Force
+    $newInternalPlaced = $true
+
+    # 顶层文件（主程序、CLI/MCP 等）
+    Get-ChildItem -LiteralPath $stage -File -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $install $_.Name) -Force
+    }
+
+    # 资源目录合并：新包默认资源覆盖同名文件，用户新增文件保留
+    foreach ($dir in @('fonts', 'backgrounds', 'presets', 'assets')) {
+        $src = Join-Path $stage $dir
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $dst = Join-Path $install $dir
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Get-ChildItem -LiteralPath $src -Recurse -File -Force | ForEach-Object {
+            $rel = $_.FullName.Substring($src.Length).TrimStart('\')
+            $target = Join-Path $dst $rel
+            $parent = Split-Path -Parent $target
+            if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+        }
+    }
+
+    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    if ($env:HANDWRITESIM_NO_RESTART -ne '1') {
+        Start-Process -FilePath $exe -WorkingDirectory $install
+    }
+} catch {
+    Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format s) + "] 更新失败：" + $_.Exception.Message)
+    try {
+        foreach ($name in $topFiles) {
+            $path = Join-Path $install $name
+            if ((Test-Path -LiteralPath $path) -and ($newInternalPlaced -or (Test-Path -LiteralPath (Join-Path $backup $name)))) {
+                Remove-Item -LiteralPath $path -Force
+            }
+        }
+        if ($newInternalPlaced -and (Test-Path -LiteralPath $internal)) {
+            Remove-Item -LiteralPath $internal -Recurse -Force
+        }
+        if ($internalMoved -and (Test-Path -LiteralPath (Join-Path $backup '_internal'))) {
+            Move-Item -LiteralPath (Join-Path $backup '_internal') -Destination $internal -Force
+        }
+        foreach ($name in $movedTop) {
+            $path = Join-Path $backup $name
+            if (Test-Path -LiteralPath $path) {
+                Move-Item -LiteralPath $path -Destination (Join-Path $install $name) -Force
+            }
+        }
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {}
+    if ($env:HANDWRITESIM_NO_RESTART -ne '1' -and (Test-Path -LiteralPath $exe)) {
+        Start-Process -FilePath $exe -WorkingDirectory $install
+    }
+    if (Test-Path -LiteralPath $launcher) { Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue }
+    exit 1
+}
+if (Test-Path -LiteralPath $launcher) { Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue }
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"""
+
+
+def build_onedir_updater_ps1(
+    install_dir: Path,
+    staging_dir: Path,
+    old_pid: int,
+    launcher_vbs_path: Path | None = None,
+) -> str:
+    """生成快速启动版目录级更新脚本（旧进程退出后替换代码并合并资源）。"""
+    text = _ONEDIR_UPDATE_PS1
+    replacements = {
+        "__INSTALL__": _ps_quote(str(install_dir)),
+        "__STAGE__": _ps_quote(str(staging_dir)),
+        "__PID__": str(int(old_pid)),
+        "__LAUNCHER__": _ps_quote(str(launcher_vbs_path)) if launcher_vbs_path else "''",
+    }
+    for key, value in replacements.items():
+        text = text.replace(key, value)
+    return text
+
+
+def apply_onedir_update_and_restart(
+    archive_path: Path,
+    install_dir: Path | None = None,
+    pid: int | None = None,
+) -> None:
+    """准备快速启动版更新：解压校验到暂存目录，启动退出后替换并重启的隐藏脚本。"""
+    if os.name != "nt":
+        raise RuntimeError("快速启动版自动更新目前仅支持 Windows")
+    install = (install_dir or Path(sys.executable).resolve().parent).resolve()
+    if not (install / "HandWriteSim.exe").is_file():
+        raise ValueError("未找到当前安装的 HandWriteSim.exe，无法应用快速启动版更新")
+    old_pid = int(pid if pid is not None else os.getpid())
+    staging = install / f".update_staging_{old_pid}"
+    extract_onedir_update_archive(Path(archive_path), staging)
+
+    temp_dir = Path(os.environ.get("TEMP", os.getcwd()))
+    ps1 = temp_dir / f"handwritesim_update_{old_pid}.ps1"
+    launcher_vbs = temp_dir / f"handwritesim_launcher_{old_pid}.vbs"
+    try:
+        ps_content = build_onedir_updater_ps1(install, staging, old_pid, launcher_vbs)
+        ps1.write_text(ps_content, encoding="utf-8-sig")
+        launcher_code = (
+            'Set WshShell = CreateObject("WScript.Shell")\r\n'
+            'WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " '
+            '& Chr(34) & "' + str(ps1) + '" & Chr(34), 0, False\r\n'
+        )
+        _write_vbs(launcher_vbs, launcher_code)
+        subprocess.Popen(
+            ["wscript.exe", "//B", "//Nologo", str(launcher_vbs)],
+            close_fds=True,
+        )
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        ps1.unlink(missing_ok=True)
+        launcher_vbs.unlink(missing_ok=True)
+        raise
 
 def build_updater_bat_content(
     new_file_path: Path,
@@ -580,7 +929,7 @@ def apply_portable_update_and_restart(new_file_path: Path, target_exe_path: Path
     bat_file = temp_dir / f"handwritesim_updater_{pid}.bat"
     # 500ms 无窗口延时脚本（wscript 为 windows GUI 子系统，不分配任何终端控制台）
     sleep_vbs = temp_dir / f"handwritesim_sleep_{pid}.vbs"
-    sleep_vbs.write_text("WScript.Sleep 500\r\n", encoding="utf-8")
+    _write_vbs(sleep_vbs, "WScript.Sleep 500\r\n")
     launcher_vbs = temp_dir / f"handwritesim_launcher_{pid}.vbs"
 
     bat_content = build_updater_bat_content(
@@ -594,7 +943,7 @@ def apply_portable_update_and_restart(new_file_path: Path, target_exe_path: Path
         f'Set WshShell = CreateObject("WScript.Shell")\r\n'
         f'WshShell.Run "cmd.exe /c " & Chr(34) & "{bat_file}" & Chr(34), 0, False\r\n'
     )
-    launcher_vbs.write_text(launcher_code, encoding="utf-8")
+    _write_vbs(launcher_vbs, launcher_code)
 
     subprocess.Popen(
         ["wscript.exe", "//B", "//Nologo", str(launcher_vbs)],
