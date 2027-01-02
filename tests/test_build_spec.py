@@ -99,6 +99,15 @@ def test_only_single_file_build_is_configured() -> None:
     assert "HandWriteSim-windows-x86_64.exe" in release_body
 
 
+def test_build_ps1_keeps_utf8_bom_for_windows_powershell() -> None:
+    """build.ps1 含中文字符串：必须带 UTF-8 BOM，Windows PowerShell 5.1 才能正确读取。"""
+    root = Path(__file__).resolve().parent.parent
+    raw = (root / "build.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "build.ps1 缺少 UTF-8 BOM（PowerShell 5.1 会按 ANSI 误读中文）"
+    text = raw.decode("utf-8-sig")
+    assert "HandWriteSim.exe" in text and "HandWriteSim-fast" not in text
+
+
 def test_spec_keeps_qt_svg_and_filters_plugin_binaries() -> None:
     """打包版必须保留 Qt6Svg.dll 与 qsvg/qsvgicon 插件，否则主题里的 SVG 箭头全部消失。
 

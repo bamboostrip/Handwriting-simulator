@@ -1,4 +1,4 @@
-# Build the GUI as a Windows single-file executable (onefile) plus a portable zip.
+﻿# Build the GUI as a Windows single-file executable (onefile) plus a portable zip.
 # Usage: powershell -ExecutionPolicy Bypass -File build.ps1
 # Output:
 #   dist/HandWriteSim.exe                       (single file; startup unpack bundled files with splash)
